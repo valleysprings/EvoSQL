@@ -1,16 +1,16 @@
 # Folders
 data/
+doc/
+*/__init__.py
 models/
-logs/
+logs*/
 outputs/
 results/
-wandb/
+wandb*/
 # sh/
-*verl/models/
 openr1_ckpts/
 *.wandb
 *.out
-
 core
 test_all.ipynb
 
@@ -89,4 +89,8 @@ tmp/
 temp/
 .temp/
 *.tmp
-verl/
+verl*/
+eval/
+!eval/**/*.sh
+checkpoints/
+sh/old_inference/

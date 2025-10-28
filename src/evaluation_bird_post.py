@@ -148,23 +148,23 @@ def execute_sqls_parallel(db_files, sqls, num_cpus=1, timeout=1):
     pool.close()
     pool.join()
 
-def mark_invalid_sqls(db_files, sqls):
+def mark_invalid_sqls(db_files, sqls, num_cpus=32, timeout=60):
     global execution_results
     execution_results = []
-    execute_sqls_parallel(db_files, sqls, num_cpus=20, timeout=10)
+    execute_sqls_parallel(db_files, sqls, num_cpus=num_cpus, timeout=timeout)
     execution_results = sorted(execution_results, key=lambda x:x['data_idx'])
-    
+
     for idx, res in enumerate(execution_results):
         if res["valid"] == 0:
             sqls[idx] = "Error SQL"
     return sqls
 
-def major_voting(db_files, pred_sqls, sampling_num, return_random_one_when_all_errors=True):
+def major_voting(db_files, pred_sqls, sampling_num, return_random_one_when_all_errors=True, num_cpus=32, timeout=60):
     global execution_results
     mj_pred_sqls = []
     execution_results = []
     # execute all sampled SQL queries to obtain their execution results
-    execute_sqls_parallel(db_files, pred_sqls, num_cpus=20, timeout=10)
+    execute_sqls_parallel(db_files, pred_sqls, num_cpus=num_cpus, timeout=timeout)
     execution_results = sorted(execution_results, key=lambda x:x['data_idx'])
     print("len(execution_results):", len(execution_results))
 
@@ -291,7 +291,7 @@ def pass_at_k_evaluation(db_files, questions, per_question_pred_sqls, ground_tru
 
     return pass_k_results, pass_k_accuracy
 
-def run_eval(gold_file, pred_file, db_path, mode, save_pred_sqls, num_cpus=64, timeout=10, sampling_num=None, k=None):
+def run_eval(gold_file, pred_file, db_path, mode, save_pred_sqls, num_cpus=32, timeout=60, sampling_num=None, k=None):
     global evaluation_results
     gold = json.load(open(gold_file))
     pred_results = json.load(open(pred_file))
@@ -352,7 +352,7 @@ def run_eval(gold_file, pred_file, db_path, mode, save_pred_sqls, num_cpus=64, t
             pred_sqls.extend(pred_data[pred_sql_key][:sampling_num])
         assert len(pred_sqls) == len(db_files)
 
-        mj_pred_sqls = major_voting(db_files, pred_sqls, sampling_num)
+        mj_pred_sqls = major_voting(db_files, pred_sqls, sampling_num, num_cpus=num_cpus, timeout=timeout)
 
         # save the (major-voting) predicted SQL so we can check it out later
         if save_pred_sqls:
@@ -407,7 +407,7 @@ def run_eval(gold_file, pred_file, db_path, mode, save_pred_sqls, num_cpus=64, t
         # Perform pass@k evaluation without assuming equal-length sampling across questions
         pass_k_results, pass_k_accuracy = pass_at_k_evaluation(
             db_files, questions, per_question_pred_sqls, ground_truth_sqls,
-            sampling_num, k, num_cpus=16, timeout=timeout
+            sampling_num, k, num_cpus=num_cpus, timeout=timeout
         )
 
         # Save detailed results
@@ -437,6 +437,167 @@ def run_eval(gold_file, pred_file, db_path, mode, save_pred_sqls, num_cpus=64, t
 
         # Return the accuracy and pass@k results
         return pass_k_accuracy, pass_k_results
+    elif mode == "all_metrics":
+        """
+        All-in-one evaluation mode: runs greedy, major_voting, and pass@k for multiple k values
+        using a single execution of all 16 samples to maximize efficiency.
+        """
+        total_sampling_num = len(pred_results[0][pred_sql_key])
+        print(f"total_sampling_num: {total_sampling_num}")
+
+        # Default to using all 16 samples
+        if sampling_num is None:
+            sampling_num = min(16, total_sampling_num)
+        else:
+            sampling_num = min(sampling_num, total_sampling_num)
+
+        print(f"\n{'='*80}")
+        print(f"Running ALL METRICS evaluation with sampling_num={sampling_num}")
+        print(f"This will compute: greedy, major_voting(4,8,16), pass@k(1,4,8,16)")
+        print(f"{'='*80}\n")
+
+        # Prepare data structures
+        db_files_single = [os.path.join(db_path, data["db_id"], data["db_id"] + ".sqlite") for data in gold]
+        db_files_repeated = []
+        for gold_data in gold:
+            db_files_repeated.extend([os.path.join(db_path, gold_data["db_id"], gold_data["db_id"] + ".sqlite")] * sampling_num)
+
+        pred_sqls_all = []
+        for pred_data in pred_results:
+            pred_sqls_all.extend(pred_data[pred_sql_key][:sampling_num])
+
+        per_question_pred_sqls = []
+        for pred_data in pred_results:
+            per_question_pred_sqls.append(pred_data[pred_sql_key][:sampling_num])
+
+        # Execute all SQLs once and cache results
+        print(f"\n[1/3] Executing all {len(pred_sqls_all)} SQL queries in parallel...")
+        global execution_results
+        execution_results = []
+        execute_sqls_parallel(db_files_repeated, pred_sqls_all, num_cpus=num_cpus, timeout=timeout)
+        execution_results = sorted(execution_results, key=lambda x:x['data_idx'])
+        print(f"Completed {len(execution_results)} executions")
+
+        # Store execution results for reuse
+        cached_execution_results = execution_results.copy()
+
+        results_summary = {}
+
+        # 1. Greedy Search (first SQL of each question)
+        print(f"\n[2/3] Computing Greedy Search accuracy...")
+        pred_sqls_greedy = [per_question_pred_sqls[i][0] for i in range(len(per_question_pred_sqls))]
+        evaluation_results = []
+        evaluate_sqls_parallel(db_files_single, questions, pred_sqls_greedy, ground_truth_sqls, num_cpus=num_cpus, timeout=timeout)
+        evaluation_results = sorted(evaluation_results, key=lambda x:x['question_id'])
+        greedy_accuracy = sum(res["correctness"] for res in evaluation_results) / len(evaluation_results)
+        results_summary['greedy'] = greedy_accuracy
+        print(f"✓ Greedy Search Accuracy: {greedy_accuracy:.4f} ({greedy_accuracy*100:.2f}%)")
+
+        # 2. Major Voting for k=[4, 8, 16]
+        print(f"\n[2/3] Computing Major Voting for k=4,8,16...")
+        for k_val in [4, 8, 16]:
+            if k_val > sampling_num:
+                continue
+            execution_results = cached_execution_results.copy()
+
+            # Extract top-k results for each question
+            k_db_files = []
+            k_pred_sqls = []
+            for q_idx in range(len(gold)):
+                start_idx = q_idx * sampling_num
+                k_db_files.extend(db_files_repeated[start_idx:start_idx + k_val])
+                k_pred_sqls.extend(pred_sqls_all[start_idx:start_idx + k_val])
+
+            # Reuse cached execution results for top-k
+            k_execution_results = []
+            for q_idx in range(len(gold)):
+                start_idx = q_idx * sampling_num
+                k_execution_results.extend(cached_execution_results[start_idx:start_idx + k_val])
+
+            execution_results = k_execution_results
+
+            # Perform major voting
+            mj_pred_sqls = []
+            for result_idx in range(0, len(execution_results), k_val):
+                major_voting_counting = dict()
+                execution_results_of_one_sample = execution_results[result_idx: result_idx + k_val]
+
+                if sum([res["valid"] for res in execution_results_of_one_sample]) == 0:
+                    mj_pred_sql = random.choice(execution_results_of_one_sample)["sql"]
+                    mj_pred_sqls.append(mj_pred_sql)
+                    continue
+
+                for res in execution_results_of_one_sample:
+                    if res["valid"] == 1:
+                        if res["query_result"] in major_voting_counting:
+                            major_voting_counting[res["query_result"]]["votes"] += 1
+                        else:
+                            major_voting_counting[res["query_result"]] = {"votes": 1, "sql": res["sql"]}
+
+                major_vote = max(major_voting_counting.values(), key=lambda x: x["votes"])
+                mj_pred_sqls.append(major_vote["sql"])
+
+            # Evaluate major voting results
+            evaluation_results = []
+            evaluate_sqls_parallel(db_files_single, questions, mj_pred_sqls, ground_truth_sqls, num_cpus=num_cpus, timeout=timeout)
+            evaluation_results = sorted(evaluation_results, key=lambda x:x['question_id'])
+            mv_accuracy = sum(res["correctness"] for res in evaluation_results) / len(evaluation_results)
+            results_summary[f'major_voting_{k_val}'] = mv_accuracy
+            print(f"✓ Major Voting (k={k_val:2d}) Accuracy: {mv_accuracy:.4f} ({mv_accuracy*100:.2f}%)")
+
+        # 3. Pass@k for k=[1, 4, 8, 16]
+        print(f"\n[3/3] Computing Pass@k for k=1,4,8,16...")
+        for k_val in [1, 4, 8, 16]:
+            if k_val > sampling_num:
+                continue
+
+            pass_k_results, pass_k_accuracy = pass_at_k_evaluation(
+                db_files_single, questions, per_question_pred_sqls, ground_truth_sqls,
+                sampling_num, k_val, num_cpus=num_cpus, timeout=timeout
+            )
+            results_summary[f'pass_at_{k_val}'] = pass_k_accuracy
+            print(f"✓ Pass@{k_val:2d} Accuracy: {pass_k_accuracy:.4f} ({pass_k_accuracy*100:.2f}%)")
+
+        # Print final summary
+        print(f"\n{'='*80}")
+        print(f"FINAL RESULTS SUMMARY (sampling_num={sampling_num})")
+        print(f"{'='*80}")
+        print(f"Greedy Search:        {results_summary['greedy']:.4f} ({results_summary['greedy']*100:.2f}%)")
+        print(f"-"*80)
+        for k_val in [4, 8, 16]:
+            if f'major_voting_{k_val}' in results_summary:
+                acc = results_summary[f'major_voting_{k_val}']
+                print(f"Major Voting (k={k_val:2d}):  {acc:.4f} ({acc*100:.2f}%)")
+        print(f"-"*80)
+        for k_val in [1, 4, 8, 16]:
+            if f'pass_at_{k_val}' in results_summary:
+                acc = results_summary[f'pass_at_{k_val}']
+                print(f"Pass@{k_val:2d}:              {acc:.4f} ({acc*100:.2f}%)")
+        print(f"{'='*80}\n")
+
+        # Save summary to file
+        summary_file = pred_file.rsplit('.', 1)[0] + "_all_metrics_summary.txt"
+        with open(summary_file, 'w') as f:
+            f.write(f"ALL METRICS EVALUATION SUMMARY\n")
+            f.write(f"{'='*80}\n")
+            f.write(f"Sampling number: {sampling_num}\n")
+            f.write(f"Total questions: {len(gold)}\n")
+            f.write(f"{'='*80}\n\n")
+            f.write(f"Greedy Search:        {results_summary['greedy']:.4f} ({results_summary['greedy']*100:.2f}%)\n")
+            f.write(f"\nMajor Voting:\n")
+            for k_val in [4, 8, 16]:
+                if f'major_voting_{k_val}' in results_summary:
+                    acc = results_summary[f'major_voting_{k_val}']
+                    f.write(f"  k={k_val:2d}:  {acc:.4f} ({acc*100:.2f}%)\n")
+            f.write(f"\nPass@k:\n")
+            for k_val in [1, 4, 8, 16]:
+                if f'pass_at_{k_val}' in results_summary:
+                    acc = results_summary[f'pass_at_{k_val}']
+                    f.write(f"  k={k_val:2d}:  {acc:.4f} ({acc*100:.2f}%)\n")
+
+        print(f"Summary saved to: {summary_file}\n")
+
+        return results_summary, None
 
 if __name__ == "__main__":
     opt = parse_option()
@@ -451,4 +612,4 @@ if __name__ == "__main__":
     # Flush output immediately for logging
     sys.stdout.flush()
 
-    run_eval(opt.gold, opt.pred, opt.db_path, opt.mode, False, num_cpus=16, timeout=30, sampling_num=opt.sampling_num, k=opt.k)
+    run_eval(opt.gold, opt.pred, opt.db_path, opt.mode, False, num_cpus=32, timeout=60, sampling_num=opt.sampling_num, k=opt.k)

@@ -1,3 +1,8 @@
+import multiprocessing
+# CRITICAL: Set multiprocessing start method BEFORE any CUDA-related imports
+# This must be done at module level, not inside if __name__ == '__main__'
+multiprocessing.set_start_method('spawn', force=True)
+
 import argparse
 import json
 import re
@@ -34,7 +39,7 @@ if __name__ == '__main__':
     parser.add_argument("--input_file", type = str, help = "the input file path (prompts)")
     parser.add_argument("--output_file", type = str, help = "the output file path (results)")
     parser.add_argument("--database_path", type = str, help = "the path of the database")
-    parser.add_argument("--tensor_parallel_size", type = int, help = "the number of used GPUs", default = 4)
+    parser.add_argument("--tensor_parallel_size", type = int, help = "the number of used GPUs", default = 1)
     parser.add_argument("--n", type = int, help = "the number of generated responses", default = 4)
     parser.add_argument("--temperature", type = float, help = "temperature of llm's sampling", default = 1.0)
     parser.add_argument("--output_format", type = str, help = "the format of the output file", default = "json")
