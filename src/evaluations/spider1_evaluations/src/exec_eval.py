@@ -198,7 +198,7 @@ def eval_exec_match(db: str, p_str: str, g_str: str, plug_value: bool, keep_dist
 
     # find all databases in the same directory
     db_dir = os.path.dirname(db)
-    db_paths = [os.path.join(db_dir, basename) for basename in os.listdir(db_dir) if '.sqlite' in basename]
+    db_paths = [os.path.join(db_dir, basename) for basename in os.listdir(db_dir) if basename.endswith('.sqlite')]
 
     preds = [p_str]
     # if plug in value (i.e. we do not consider value prediction correctness)

@@ -10,6 +10,22 @@ echo ""
 
 # Define checkpoints to merge (step 15, 30, and 90)
 CHECKPOINTS=(
+    # DAPO Qwen2.5 Coder 3B
+    "checkpoints/8GPU-Qwen2.5-Coder-3B-Instruct-DAPO-BASE/global_step_15"
+    "checkpoints/8GPU-Qwen2.5-Coder-3B-Instruct-DAPO-BASE/global_step_30"
+
+    # DAPO Qwen2.5 Coder 7B
+    "checkpoints/8GPU-Qwen2.5-Coder-7B-Instruct-DAPO-BASE/global_step_15"
+    "checkpoints/8GPU-Qwen2.5-Coder-7B-Instruct-DAPO-BASE/global_step_30"
+
+    # DAPO Qwen3 4B
+    "checkpoints/8GPU-qwen3-4b-DAPO-BASE/global_step_15"
+    "checkpoints/8GPU-qwen3-4b-DAPO-BASE/global_step_30"
+
+    # DAPO Qwen3 30B
+    "checkpoints/8GPU-qwen3-30b-DAPO-BASE/global_step_15"
+    "checkpoints/8GPU-qwen3-30b-DAPO-BASE/global_step_30"
+
     # DRGRPO 3B
     # "checkpoints/8GPU-Qwen2.5-Coder-3B-Instruct-DRGRPO-BASE/global_step_15"
     # "checkpoints/8GPU-Qwen2.5-Coder-3B-Instruct-DRGRPO-BASE/global_step_30"
@@ -31,21 +47,20 @@ CHECKPOINTS=(
     # "checkpoints/8GPU-Qwen2.5-Coder-7B-Instruct-GRPO-BASE/global_step_90"
 
     # DRGRPO Qwen3 4B
-    "checkpoints/8GPU-qwen3-4b-DRGRPO-BASE/global_step_15"
-    "checkpoints/8GPU-qwen3-4b-DRGRPO-BASE/global_step_30"
+    # "checkpoints/8GPU-qwen3-4b-DRGRPO-BASE/global_step_15"
+    # "checkpoints/8GPU-qwen3-4b-DRGRPO-BASE/global_step_30"
 
     # GRPO Qwen3 4B
-    "checkpoints/8GPU-qwen3-4b-GRPO-BASE/global_step_15"
-    "checkpoints/8GPU-qwen3-4b-GRPO-BASE/global_step_30"
+    # "checkpoints/8GPU-qwen3-4b-GRPO-BASE/global_step_15"
+    # "checkpoints/8GPU-qwen3-4b-GRPO-BASE/global_step_30"
 
     # DRGRPO Qwen3 30B
-    "checkpoints/8GPU-qwen3-30b-DRGRPO-BASE/global_step_15"
-    "checkpoints/8GPU-qwen3-30b-DRGRPO-BASE/global_step_30"
+    # "checkpoints/8GPU-qwen3_30b-DRGRPO-BASE/global_step_15"
+    # "checkpoints/8GPU-qwen3_30b-DRGRPO-BASE/global_step_30"
 
     # GRPO Qwen3 30B
-    "checkpoints/8GPU-qwen3-30b-GRPO-BASE/global_step_15"
-    "checkpoints/8GPU-qwen3-30b-GRPO-BASE/global_step_30"
-    
+    # "checkpoints/8GPU-qwen3_30b-GRPO-BASE/global_step_15"
+    # "checkpoints/8GPU-qwen3_30b-GRPO-BASE/global_step_30"
 )
 
 # Function to merge a single checkpoint

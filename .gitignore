@@ -90,7 +90,9 @@ temp/
 .temp/
 *.tmp
 verl*/
-eval/
-!eval/**/*.sh
+sh/eval/log/
+sh/eval/spider/
+eval/*
+*/eval/old/
 checkpoints/
 sh/old_inference/
