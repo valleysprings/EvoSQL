@@ -1,5 +1,14 @@
 #!/bin/bash
 # ============================================================================
+# Ensure running from project root
+# ============================================================================
+if [ ! -f "src/eval/evaluation_spider_post.py" ] && [ ! -f "src/eval/evaluation_bird_post.py" ]; then
+    echo "ERROR: Please run this script from the project root directory"
+    echo "Usage: bash sh/eval/script/.../script_name.sh"
+    exit 1
+fi
+
+# ============================================================================
 # OPTIMIZED BIRD Evaluation Script Template
 # ============================================================================
 # This script uses the new "all_metrics" mode to efficiently compute all
@@ -24,10 +33,10 @@ ALGO="grpo"                      # e.g., grpo, drgrpo, dapo
 STEP="step15"                    # e.g., step15, step30, step90
 
 # Construct paths
-PRED_SQL_PATH="../../../../results/birddev-dp-${MODEL_NAME}_${ALGO}_${STEP}-generated_sql.json"
-GROUND_TRUTH_JSON_PATH="../../../../data/BIRD/dev.json"
-DB_ROOT_PATH="../../../../data/BIRD/database"
-LOG_DIR="log/bird/${ALGO}/${STEP}"
+PRED_SQL_PATH="results/birddev-dp-${MODEL_NAME}_${ALGO}_${STEP}-generated_sql.json"
+GROUND_TRUTH_JSON_PATH="data/BIRD/dev.json"
+DB_ROOT_PATH="data/BIRD/database"
+LOG_DIR="eval_res/bird/${ALGO}/${STEP}"
 
 # ============================================================================
 # DO NOT MODIFY BELOW THIS LINE
@@ -66,7 +75,7 @@ fi
 
 # Run evaluation
 echo "Starting evaluation..."
-nohup python ../../../../src/evaluation_bird_post.py \
+nohup python src/eval/evaluation_bird_post.py \
     --pred $PRED_SQL_PATH \
     --gold $GROUND_TRUTH_JSON_PATH \
     --db_path $DB_ROOT_PATH \

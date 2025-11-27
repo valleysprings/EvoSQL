@@ -55,6 +55,7 @@ venv.bak/
 
 # 日志和缓存
 *.log
+*.claude/
 logs/
 .cache
 .pytest_cache/
@@ -90,9 +91,11 @@ temp/
 .temp/
 *.tmp
 verl*/
-sh/eval/log/
-sh/eval/spider/
-eval/*
-*/eval/old/
 checkpoints/
 sh/old_inference/
+eval_res/
+sh/eval/bird/
+sh/eval/spider/
+sh/eval/log/
+backup/
+analysis*/

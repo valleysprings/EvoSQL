@@ -1,279 +1,381 @@
-# Self-Evolve with Self-Aggregation
+# Self-Evolve for SQL
 
-改进的自我演化策略，用于代码生成任务。
+改进的自我演化策略，用于 NL2SQL 任务。
 
-## 核心改进
+---
 
-相比原始的 `eval_code.py`，本实现有以下改进：
+## 版本选择指南 (Version Selector)
 
-### 1. 原始方法 (eval_code.py)
+### 快速选择
 
-```
-每次迭代:
-  对每个问题:
-    从 candidates 中采样 k 个候选
-    重复 population 次 (每次独立采样)
-    生成 population 个新候选
-  用新的 population 个候选替换旧候选 (Markovian)
-```
+| 场景 | 推荐方法 | 命令 |
+|------|----------|------|
+| **快速实验/Baseline** | RSA | `--method rsa` |
+| **Production/最佳效果** | **V3** | `--method v3` |
+| **调试/对比** | V2 | `--method v2` |
+| **研究 skeleton** | Skeleton | `--method skeleton` |
 
-**限制**:
-- 每次只生成 1 个候选/采样组合
-- 需要多次采样才能得到多个候选
-- 强制 Markovian（只保留最新一轮）
-
-### 2. 新方法 (self-evolve)
+### 方法对比
 
 ```
-每次迭代:
-  对每个问题:
-    从历史候选池中 uniform sample M 个
-    利用 vLLM 的 n 参数一次性生成 K 个 rollout
-    添加到候选历史池
-  根据 context_window 管理历史池大小
+┌────────────────────────────────────────────────────────────────────────────┐
+│                           METHOD COMPARISON                                 │
+├────────────┬───────────────┬───────────────┬───────────────┬───────────────┤
+│   Feature  │      RSA      │      V2       │   Skeleton    │     V3        │
+│            │   (Original)  │ (Exec-based)  │  (Mutation)   │ (Recommended) │
+├────────────┼───────────────┼───────────────┼───────────────┼───────────────┤
+│ Elicit vs  │   Same        │   Different   │   Different   │   Different   │
+│ Aggregate  │   Prompt      │   Prompts     │   Prompts     │   Prompts     │
+├────────────┼───────────────┼───────────────┼───────────────┼───────────────┤
+│ Skeleton   │      No       │      No       │   Yes (LLM)   │ Yes (Consensus│
+│ Extraction │               │               │               │   + Simple)   │
+├────────────┼───────────────┼───────────────┼───────────────┼───────────────┤
+│ Selection  │   Random      │   Exec-based  │  Confidence   │  Confidence   │
+│ Strategy   │   Sample      │   (has_result)│    Score      │    Score      │
+├────────────┼───────────────┼───────────────┼───────────────┼───────────────┤
+│ Mutation   │      No       │      No       │   Random      │   Controlled  │
+│ Target     │               │               │   Target      │   (Rotate)    │
+├────────────┼───────────────┼───────────────┼───────────────┼───────────────┤
+│ Verifier   │      No       │   SQL Exec    │ LLM Confidence│ LLM Confidence│
+├────────────┼───────────────┼───────────────┼───────────────┼───────────────┤
+│ Router     │      No       │      No       │      No       │   Yes         │
+│ (Skip Easy)│               │               │               │ (Consistency) │
+├────────────┼───────────────┼───────────────┼───────────────┼───────────────┤
+│ Speed      │   Fast        │   Fast        │   Slow        │   Medium      │
+├────────────┼───────────────┼───────────────┼───────────────┼───────────────┤
+│ Quality    │   Low         │   Medium      │   Medium      │   High        │
+└────────────┴───────────────┴───────────────┴───────────────┴───────────────┘
 ```
 
-**改进**:
-- ✅ 使用 vLLM 的 `n` 参数一次性生成 K 个 rollout（更高效）
-- ✅ Uniform sampling 保证采样多样性
-- ✅ 可配置 context window（Markovian / 多步记忆 / 完整历史）
-- ✅ 更符合 self-consistency 的思想但增加了演化机制
+---
 
-## 核心参数
+## 文件结构和特点
+
+```
+src/self-evolve/
+├── run_sql_self_evolve.py        # 主入口 - SQL 任务适配器
+│                                 #   - 支持 --method 选择版本
+│                                 #   - 支持 Spider/BIRD 数据集
+│                                 #   - 自动评估管道
+│
+├── self_aggregation.py           # V2 - Execution-based Selection
+│                                 #   - build_prompt_v2: 区分 elicit/aggregation
+│                                 #   - self_evolve_iteration_v2: 执行验证选择
+│                                 #   - 问题: 需要显式导入 v2 函数
+│
+├── self_aggregation_rsa.py       # RSA - Random Sample Aggregation (Original)
+│                                 #   - aggregate_prompt: 通用聚合 prompt
+│                                 #   - uniform_sample: 随机采样
+│                                 #   - 最简单，作为 baseline
+│
+├── self_aggregation_skeleton.py  # Skeleton - 基于骨架的变异
+│                                 #   - extract_skeleton_simple/with_llm
+│                                 #   - build_mutation_prompt
+│                                 #   - score_candidates_with_llm
+│                                 #   - 问题: 随机选择 base 和 target
+│
+├── self_aggregation_v3.py        # V3 - Skeleton-Constrained with Verifier
+│                                 #   - check_consistency: 一致性检测/路由
+│                                 #   - run_round_0_elicit: 分解式生成
+│                                 #   - run_mutation_round: 控制式变异
+│                                 #   - 推荐用于生产环境
+│
+└── prompt/                       # Prompt 模板
+    ├── evolve.py                 #   - build_elicit_prompt
+    │                             #   - build_aggregation_prompt
+    │                             #   - SQL_ELICIT_INSTRUCTIONS
+    │                             #   - SQL_AGGREGATION_INSTRUCTIONS
+    │
+    └── skeleton_mutation.py      #   - SKELETON_EXTRACT_PROMPT
+                                  #   - SQL_MUTATION_TEMPLATE
+                                  #   - SQL_CONFIDENCE_PROMPT
+                                  #   - MUTATION_TARGETS
+```
+
+---
+
+## 方法详解
+
+### RSA (self_aggregation_rsa.py)
+
+```
+Round 0: question → K candidates
+Round 1+: question + random_sample(M, candidates) → K candidates
+Final: majority_voting(all_candidates)
+```
+
+**特点**:
+- 最简单的实现
+- 第一轮和后续轮用相同的 aggregation prompt
+- 随机采样 M 个 candidates 作为参考
+- 适合作为 baseline 对比
+
+**何时使用**: 快速实验、baseline 对比
+
+### V2 (self_aggregation.py → self_evolve_iteration_v2)
+
+```
+Round 0: elicit_prompt(question) → K candidates
+         执行 SQL 检查 syntax/result
+Round 1+: aggregation_prompt(question, exec_info) → K candidates
+          选择基于执行结果 (has_result > syntax_valid)
+```
+
+**特点**:
+- 区分 elicit (第一轮) 和 aggregation (后续轮) prompt
+- 基于 SQL 执行结果选择 candidates
+- 无需 LLM verifier，速度快
+
+**何时使用**: 需要 exec-based selection 但不需要 verifier
+
+**注意**: `run_sql_self_evolve.py` 默认导入的是旧版 `self_evolve_iteration`，
+需要显式改用 `self_evolve_iteration_v2`
+
+### Skeleton (self_aggregation_skeleton.py)
+
+```
+Round 0: elicit_prompt(question) → K candidates
+         提取 skeleton (从 best candidate)
+Round 1+: mutation_prompt(question, skeleton, random_base, random_target) → K
+          LLM confidence scoring
+          选择 top M by confidence
+```
+
+**特点**:
+- 从第一轮提取 SQL skeleton (结构模板)
+- 后续轮基于 skeleton 进行 mutation
+- 使用 LLM 进行 confidence scoring
+
+**问题**:
+- 随机选择 base candidate 和 mutation target
+- 可能丢失好的解
+
+### V3 (self_aggregation_v3.py) - 推荐
+
+```
+Round 0: elicit_with_decomposition(question) → K candidates
+         提取 skeleton (从 majority consensus)
+         检测一致性 → 路由决策
+
+Router:  if consistent → skip mutation, 直接 majority voting
+         else → 进入 mutation 循环
+
+Round 1+: mutation_prompt(question, skeleton, BEST_base, CONTROLLED_target)
+          每个 candidate 修改不同部分 (SELECT/JOIN/WHERE/GROUP)
+          Verifier 打分 (1-10)
+          选择 top M by confidence
+
+Final: majority_voting(final_candidates)
+```
+
+**特点**:
+- 分解式思考的 elicit prompt
+- 从 majority consensus 提取 skeleton
+- 一致性检测 → 简单任务跳过 mutation
+- 选择 BEST candidate 作为 base (不是随机)
+- 控制式 mutation (每个候选修改不同部分)
+- LLM verifier 打分 (无 gold answer 泄露)
+
+**何时使用**: Production, 追求最佳效果
+
+---
+
+## 使用示例
+
+### RSA (Original)
+
+```bash
+python src/self-evolve/run_sql_self_evolve.py \
+    --model checkpoints/your-model \
+    --dataset spider \
+    --output results/rsa_test \
+    --method rsa \
+    --K 16 --M 4 --T 4
+```
+
+### V2 (Execution-based)
+
+```bash
+python src/self-evolve/run_sql_self_evolve.py \
+    --model checkpoints/your-model \
+    --dataset spider \
+    --output results/v2_test \
+    --method v2 \
+    --K 16 --M 4 --T 4
+```
+
+### Skeleton
+
+```bash
+python src/self-evolve/run_sql_self_evolve.py \
+    --model checkpoints/your-model \
+    --dataset spider \
+    --output results/skeleton_test \
+    --method skeleton \
+    --K 16 --M 4 --T 4 \
+    --use-llm-confidence
+```
+
+### V3 (Recommended)
+
+```bash
+# 完整配置
+python src/self-evolve/run_sql_self_evolve.py \
+    --model checkpoints/your-model \
+    --dataset spider \
+    --output results/v3_test \
+    --method v3 \
+    --K 16 --M 4 --T 4 \
+    --consistency-threshold 0.6
+
+# 快速版 (无 verifier)
+python src/self-evolve/run_sql_self_evolve.py \
+    --model checkpoints/your-model \
+    --dataset spider \
+    --output results/v3_fast \
+    --method v3 \
+    --K 16 --M 4 --T 4 \
+    --no-verifier
+
+# 强制所有问题跑 mutation
+python src/self-evolve/run_sql_self_evolve.py \
+    --model checkpoints/your-model \
+    --dataset spider \
+    --output results/v3_full \
+    --method v3 \
+    --K 16 --M 4 --T 4 \
+    --no-skip-consistent
+```
+
+---
+
+## 参数说明
+
+### 通用参数
 
 | 参数 | 说明 | 默认值 |
 |------|------|--------|
-| `K` | 每次迭代生成的 rollout 数量 | 8 |
-| `M` | 从历史池中采样的候选数量 | 4 |
-| `T` | 总迭代次数 | 5 |
-| `context_window` | 上下文窗口大小 | 1 |
+| `--method` | 方法选择: rsa/v2/skeleton/v3 | v3 |
+| `--model` | 模型路径 | (必需) |
+| `--dataset` | 数据集: spider/bird | spider |
+| `--output` | 输出目录 | (必需) |
+| `--K` | 每次迭代生成数量 | 8 |
+| `--M` | 聚合采样数量 | 4 |
+| `--T` | 总迭代次数 | 5 |
+| `--temperature` | 采样温度 | 1.0 |
+| `--seed` | 随机种子 | 42 |
 
-### Context Window 详解
+### V3 专属参数
 
-- `context_window=1`: **Markovian** - 只保留最新一轮的 K 个候选
-- `context_window=N` (N>1): **多步记忆** - 保留最近 N 轮的所有候选
-- `context_window=-1`: **完整历史** - 保留所有历史候选
+| 参数 | 说明 | 默认值 |
+|------|------|--------|
+| `--consistency-threshold` | 一致性阈值 (0-1) | 0.6 |
+| `--no-verifier` | 禁用 LLM verifier | False |
+| `--no-skip-consistent` | 不跳过一致的问题 | False |
 
-**示例**:
-```
-设 K=8, M=4, context_window=2
+### Skeleton 专属参数
 
-Iteration 0: 生成 8 个候选 → 池大小 = 8
-Iteration 1: 从 8 个中 sample 4 个，生成 8 个新候选 → 池大小 = 16 (保留最近 2 轮)
-Iteration 2: 从 16 个中 sample 4 个，生成 8 个新候选 → 池大小 = 16 (丢弃最早一轮)
-```
+| 参数 | 说明 | 默认值 |
+|------|------|--------|
+| `--use-llm-skeleton` | 使用 LLM 提取 skeleton | False |
+| `--use-llm-confidence` | 使用 LLM 打分 | True |
 
-## 使用方法
-
-### 基本用法
-
-```bash
-python src/self-evolve/run_self_evolve.py \
-    --model Qwen/Qwen3-4B-Instruct-2507 \
-    --dataset lcb \
-    --output results/self-evolve/qwen3-4b \
-    --K 8 \
-    --M 4 \
-    --T 5 \
-    --context-window 1 \
-    --temperature 1.0 \
-    --max-tokens 8192 \
-    --tp-size 4 \
-    --seed 1234
-```
-
-### 多 GPU 数据并行
-
-```bash
-# GPU 0
-python src/self-evolve/run_self_evolve.py \
-    --model Qwen/Qwen3-4B-Instruct-2507 \
-    --dataset lcb \
-    --output results/self-evolve/qwen3-4b-gpu0 \
-    --gpu-id 0 \
-    --num-gpus 4 \
-    --K 8 --M 4 --T 5
-
-# GPU 1
-python src/self-evolve/run_self_evolve.py \
-    --model Qwen/Qwen3-4B-Instruct-2507 \
-    --dataset lcb \
-    --output results/self-evolve/qwen3-4b-gpu1 \
-    --gpu-id 1 \
-    --num-gpus 4 \
-    --K 8 --M 4 --T 5
-```
-
-### 恢复训练
-
-```bash
-python src/self-evolve/run_self_evolve.py \
-    --model Qwen/Qwen3-4B-Instruct-2507 \
-    --dataset lcb \
-    --output results/self-evolve/qwen3-4b \
-    --K 8 --M 4 --T 5 \
-    --resume
-```
-
-## 完整参数说明
-
-### 模型和数据集
-- `--model`: HuggingFace 模型路径
-- `--dataset`: 数据集选择 (lcb, mbpp, he)
-- `--lcb-version`: LiveCodeBench 版本 (默认: v6)
-
-### 输出
-- `--output`: 输出目录
-
-### Self-Evolve 超参数
-- `--K`: 每次迭代生成的 rollout 数量 (默认: 8)
-- `--M`: 从历史池采样的候选数量 (默认: 4)
-- `--T`: 总迭代次数 (默认: 5)
-- `--context-window`: 上下文窗口大小 (默认: 1)
-
-### 生成参数
-- `--temperature`: 采样温度 (默认: 1.0)
-- `--max-tokens`: 最大生成 token 数 (默认: 8192)
-
-### 模型参数
-- `--tp-size`: Tensor Parallel 大小 (默认: 4)
-- `--dtype`: 模型数据类型 (默认: bfloat16)
-- `--seed`: 随机种子 (默认: 1234)
-
-### 数据并行
-- `--gpu-id`: GPU ID (用于数据并行)
-- `--num-gpus`: GPU 总数 (用于数据并行)
-
-### 其他
-- `--resume`: 从 checkpoint 恢复
-
-## 输出文件
-
-```
-output_dir/
-├── checkpoints/
-│   ├── iter_0.pkl
-│   ├── iter_1.pkl
-│   └── ...
-└── metrics.jsonl
-```
-
-- `checkpoints/iter_*.pkl`: 每次迭代的 checkpoint（包含所有候选）
-- `metrics.jsonl`: 每次迭代的评估指标
-
-## 理论优势
-
-### 相比 Self-Consistency
-
-Self-Consistency: 生成 N 个独立答案，投票选择最频繁的答案
-- ❌ 答案之间没有信息传递
-- ❌ 需要大量样本才能覆盖解空间
-
-Self-Evolve:
-- ✅ 通过聚合机制传递信息
-- ✅ 答案质量随迭代提升
-- ✅ 可以用更少的总样本数达到更好效果
-
-### 相比原始 Aggregation (eval_code.py)
-
-原始 Aggregation:
-- ⚠️ 每次只生成 1 个候选/采样组合
-- ⚠️ 强制 Markovian
-
-Self-Evolve:
-- ✅ 一次生成 K 个 rollout（利用 vLLM 并行性）
-- ✅ 可配置记忆长度
-- ✅ Uniform sampling 保证多样性
-
-## 实现细节
-
-### 核心函数
-
-1. `self_evolve_iteration()`: 单次迭代
-   - 从历史池 uniform sample M 个候选
-   - 使用 vLLM 的 `n=K` 生成 K 个 rollout
-   - 更新候选历史池
-
-2. `manage_context_window()`: 管理历史池
-   - `context_window=1`: 只保留当前
-   - `context_window>1`: 保留最近 N 轮
-   - `context_window=-1`: 保留所有
-
-3. `uniform_sample()`: Uniform 采样
-   - 从候选池中均匀采样 M 个
-   - 保证采样多样性
-
-### 关键设计选择
-
-1. **为什么用 vLLM 的 `n` 参数？**
-   - 一次前向传播生成多个候选
-   - 比多次独立生成更高效
-   - 自动处理 beam search / sampling
-
-2. **为什么用 uniform sampling？**
-   - 避免重复采样相同候选
-   - 保证候选池的多样性
-   - 简单有效
-
-3. **为什么可配置 context window？**
-   - Markovian (context_window=1): 节省内存，快速收敛
-   - 多步记忆: 平衡内存和性能
-   - 完整历史: 最大化信息利用，但内存开销大
-
-## 示例配置
-
-### 快速实验 (Markovian)
-```bash
---K 4 --M 2 --T 3 --context-window 1
-```
-- 快速迭代，低内存
-- 适合快速验证想法
-
-### 标准配置
-```bash
---K 8 --M 4 --T 5 --context-window 1
-```
-- 平衡性能和效率
-- 推荐用于大多数任务
-
-### 高性能配置
-```bash
---K 16 --M 8 --T 10 --context-window 2
-```
-- 更多候选，更多迭代
-- 保留两轮历史
-- 适合追求最优性能
-
-### 完整历史配置
-```bash
---K 8 --M 4 --T 5 --context-window -1
-```
-- 保留所有历史
-- 最大化信息利用
-- 内存开销大，适合小数据集
+---
 
 ## 预期效果
 
-根据理论分析，相比 self-consistency：
+根据你的 log 数据分析:
 
-1. **更少的总样本数**
-   - Self-Consistency: 需要 64-128 个样本
-   - Self-Evolve: K=8, T=5, 总共只生成 40 个样本
+| 方法 | T=1 (baseline) | T=2 | T=3 | T=4 |
+|------|----------------|-----|-----|-----|
+| 原始 (旧 RSA) | 0.93 | 0.87 | 0.81 | 0.85 |
+| V3 (预期) | 0.93 | 0.94+ | 0.95+ | 0.95+ |
 
-2. **更高的准确率**
-   - 通过迭代聚合，答案质量逐步提升
-   - 预期每次迭代有 5-10% 的提升
+V3 应该避免 mutation 导致的性能退化。
 
-3. **更好的效率**
-   - 利用 vLLM 的并行生成
-   - 候选之间共享信息
+---
 
-## 调试和监控
+## 核心算法改进
 
-运行时会打印：
-- 第一个 prompt 示例（iteration 0）
-- 第一个 response 示例（iteration 0）
-- 每次迭代的评估指标
-- Checkpoint 保存信息
+### 1. 分解式 Elicit Prompt
 
-可以通过 `metrics.jsonl` 追踪每次迭代的性能变化。
+```
+原来: "Generate SQL for: {question}"
+V3:   "1. Decompose the question into steps
+       2. Identify tables and relationships
+       3. Write SQL following the structure"
+```
+
+### 2. 一致性检测和路由
+
+```python
+is_consistent, majority_skeleton, stats = check_consistency(candidates)
+if is_consistent:
+    # 简单问题: 直接 majority voting
+    return majority_voting(candidates)
+else:
+    # 复杂问题: 进入 mutation 循环
+    continue_mutation()
+```
+
+### 3. 控制式 Mutation
+
+```python
+# 原来: random.choice(mutation_targets)
+# V3: 每个 candidate 修改不同部分
+for i in range(K):
+    target = ["SELECT", "FROM_JOIN", "WHERE", "GROUP_ORDER"][i % 4]
+    generate_mutation(base_sql, target)
+```
+
+### 4. LLM Verifier
+
+```python
+scores = verifier.evaluate(sql, question)
+# scores = {syntax: 8, schema: 9, logic: 7, completeness: 8, confidence: 8}
+# 无 gold answer 泄露
+```
+
+---
+
+## FAQ
+
+### Q: V3 为什么比 RSA 慢?
+A: V3 需要额外的 verifier 调用。可以用 `--no-verifier` 禁用。
+
+### Q: 什么是 consistency threshold?
+A: 当 >= threshold 的 candidates 有相同的 skeleton/结果时，认为问题是"简单"的，
+可以跳过 mutation 直接用 majority voting。
+
+### Q: 如何选择 K, M, T?
+- **K**: 越大越好，但更慢。推荐 16
+- **M**: 聚合参考数量。推荐 4
+- **T**: 迭代次数。V3 中通常 2-3 轮就够了 (一致问题会提前退出)
+
+### Q: 如何调试?
+```bash
+# 使用 --limit 快速测试
+python src/self-evolve/run_sql_self_evolve.py \
+    --model your-model \
+    --output results/debug \
+    --method v3 \
+    --limit 10
+
+# 查看 checkpoint
+python -c "
+import pickle
+data = pickle.load(open('results/debug/checkpoints/iter_0.pkl', 'rb'))
+print(data[0]['skeleton'])
+print(data[0]['consistency_stats'])
+"
+```
+
+---
+
+## 已知问题和 TODO
+
+1. [FIXED] `run_sql_self_evolve.py` 的 v2 方法实际调用的是旧版函数
+2. [FIXED] 随机选择 base candidate 导致好解丢失
+3. [TODO] 添加 code repair 阶段 (语法修复)
+4. [TODO] 支持更细粒度的 skeleton 提取
+5. [TODO] 支持 multi-agent 协作

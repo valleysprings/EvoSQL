@@ -58,7 +58,7 @@ echo "--------------------------------------------------"
 
 # 启动任务 1: Spider Test
 echo "Starting Task 1: Spider Test"
-nohup python src/inference_dp.py \
+nohup python src/inference/inference_dp.py \
     --nl2sql_ckpt_path $MODEL_ENV \
     --dataset_name spider \
     --input_file $INPUT_FILE_1 \
@@ -85,7 +85,7 @@ echo "✅ Task 1 done."
 
 # 启动任务 2: Spider Dev
 echo "Starting Task 2: Spider Dev"
-nohup python src/inference_dp.py \
+nohup python src/inference/inference_dp.py \
     --nl2sql_ckpt_path $MODEL_ENV \
     --dataset_name spider \
     --input_file $INPUT_FILE_2 \
@@ -112,7 +112,7 @@ echo "✅ Task 2 done."
 
 # 启动任务 3: BIRD Dev
 echo "Starting Task 3: BIRD Dev"
-nohup python src/inference_dp.py \
+nohup python src/inference/inference_dp.py \
     --nl2sql_ckpt_path $MODEL_ENV \
     --dataset_name bird \
     --input_file $INPUT_FILE_3 \

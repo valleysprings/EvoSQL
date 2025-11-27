@@ -1,0 +1,25 @@
+# LLM Configuration for Self-Evolve SQL
+# All vLLM engine parameters are centralized here
+
+vllm:
+  # Model length settings
+  max_model_len: 32768
+
+  # Memory settings
+  gpu_memory_utilization: 0.92
+  swap_space: 42
+
+  # Execution settings
+  enforce_eager: true
+  disable_custom_all_reduce: true
+  trust_remote_code: true
+
+# Default sampling parameters
+sampling:
+  temperature: 0.8
+  max_tokens: 2048
+
+# SQL execution settings
+sql_execution:
+  timeout: 30.0
+  num_workers: 8

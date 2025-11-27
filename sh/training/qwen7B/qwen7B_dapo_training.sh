@@ -68,6 +68,10 @@ set -x
 
 # ====== 公共参数（续训与新训共用） ======
 COMMON_ARGS=(
+  # 禁用 Hydra 的 outputs 目录
+  hydra.run.dir=.
+  hydra.output_subdir=null
+
   # ---- 数据配置 ----
   data.train_files=$DATA_DIR_PATH/train.parquet
   data.val_files=$DATA_DIR_PATH/test.parquet

@@ -1,5 +1,14 @@
 #!/bin/bash
 # ============================================================================
+# Ensure running from project root
+# ============================================================================
+if [ ! -f "src/eval/evaluation_spider_post.py" ] && [ ! -f "src/eval/evaluation_bird_post.py" ]; then
+    echo "ERROR: Please run this script from the project root directory"
+    echo "Usage: bash sh/eval/script/.../script_name.sh"
+    exit 1
+fi
+
+# ============================================================================
 # Optimized BIRD Evaluation - omni7B origin
 # ============================================================================
 # Uses all_metrics mode to compute all metrics in one efficient run:
@@ -14,10 +23,10 @@ MODEL_NAME="omni7B"
 ALGO="origin"
 STEP=""
 
-PRED_SQL_PATH="../../../../results/birddev-dp-${MODEL_NAME}_origin-generated_sql.json"
-GROUND_TRUTH_JSON_PATH="../../../../data/BIRD/dev.json"
-DB_ROOT_PATH="../../../../data/BIRD/database"
-LOG_DIR="log/bird/origin/omni7B"
+PRED_SQL_PATH="results/birddev-dp-${MODEL_NAME}_origin-generated_sql.json"
+GROUND_TRUTH_JSON_PATH="data/BIRD/dev.json"
+DB_ROOT_PATH="data/BIRD/database"
+LOG_DIR="eval_res/bird/origin/omni7B"
 
 mkdir -p $LOG_DIR
 
@@ -38,10 +47,11 @@ if [ ! -f "$PRED_SQL_PATH" ]; then
     exit 1
 fi
 
-nohup python ../../../../src/evaluation_bird_post.py \
+nohup python src/eval/evaluation_bird_post.py \
     --pred $PRED_SQL_PATH \
     --gold $GROUND_TRUTH_JSON_PATH \
     --db_path $DB_ROOT_PATH \
+    --save_dir sh/eval/bird \
     --mode all_metrics \
     --sampling_num 16 \
     >> $LOG_DIR/bird-${MODEL_NAME}-all_metrics.log 2>&1 < /dev/null &
