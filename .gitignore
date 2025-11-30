@@ -3,6 +3,7 @@ data/
 doc/
 */__init__.py
 models/
+models
 logs*/
 outputs/
 results/

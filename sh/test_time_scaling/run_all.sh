@@ -14,7 +14,7 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LIMIT=${LIMIT:-999999}
+LIMIT=${LIMIT:-0}
 DELAY=${DELAY:-0}
 
 # 解析版本参数
