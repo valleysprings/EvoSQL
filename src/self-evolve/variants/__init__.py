@@ -2,20 +2,17 @@
 Self-Evolve Variants.
 
 Provides different implementations of the self-evolve algorithm:
-- RSA: Random Sample Aggregation (baseline)
-- ExecutionBased: Selection based on SQL execution results (V2)
-- Skeleton: Skeleton-based mutation with LLM confidence
-- Constrained: Skeleton-constrained with verifier (V3)
+- V1 (RSA): Random Sample Aggregation (baseline)
+- V2 (Execution): Selection based on SQL execution results
+- V3 (Skeleton): Skeleton-based mutation with LLM verifier (recommended)
 """
 
-from .rsa import RSASelfEvolve
-from .execution_based import ExecutionBasedSelfEvolve
-from .skeleton import SkeletonSelfEvolve
-from .constrained import ConstrainedSelfEvolve
+from .v1_rsa import RSASelfEvolve
+from .v2_execution import ExecutionBasedSelfEvolve
+from .v3_skeleton import SkeletonSelfEvolve
 
 __all__ = [
     'RSASelfEvolve',
     'ExecutionBasedSelfEvolve',
     'SkeletonSelfEvolve',
-    'ConstrainedSelfEvolve',
 ]

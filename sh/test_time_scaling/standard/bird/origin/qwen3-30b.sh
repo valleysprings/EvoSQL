@@ -11,7 +11,7 @@ source "${SCRIPT_DIR}/../../../common_config.sh"
 # ============================================================
 # Model-specific configuration
 # ============================================================
-MODEL_PATH="models/Qwen3-30B-A3B"
+MODEL_PATH="models/qwen3-30b"
 MODEL_TAG="qwen3-30b"
 METHOD_TAG="origin"
 DATASET="bird"

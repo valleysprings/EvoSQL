@@ -1,6 +1,25 @@
 # Prompt templates for SQL generation
+#
+# File naming convention: v{version}_{variant}.py
+# - v1_rsa.py         : V1 RSA (Random Sample Aggregation) - baseline
+# - v2_execution.py   : V2 Execution-Based (Elicit + Aggregation with exec info)
+# - v3_skeleton.py    : V3 Skeleton (skeleton extraction + mutation + verifier)
+# - inference.py      : Inference/Evaluation prompts (all variants)
 
-from .evolve import (
+# ==============================================================================
+# V1 RSA prompts (baseline variant)
+# ==============================================================================
+from .v1_rsa import (
+    build_rsa_aggregate_prompt,
+    aggregate_prompt,  # Legacy alias
+    RSA_SQL_SYSTEM,
+    RSA_SQL_INSTRUCTIONS,
+)
+
+# ==============================================================================
+# V2 Execution-Based prompts (Elicit + Aggregation)
+# ==============================================================================
+from .v2_execution import (
     build_elicit_prompt,
     build_aggregation_prompt,
     build_sql_evolve_prompt,  # Legacy
@@ -10,18 +29,41 @@ from .evolve import (
     SQL_AGGREGATION_INSTRUCTIONS,
 )
 
-from .skeleton_mutation import (
+# ==============================================================================
+# V3 Skeleton prompts (skeleton extraction + mutation + verifier)
+# ==============================================================================
+from .v3_skeleton import (
     build_skeleton_extract_prompt,
     build_mutation_prompt,
-    build_confidence_prompt,
-    build_aggregate_with_confidence_prompt,
-    get_mutation_targets_for_iteration,
-    parse_confidence_score,
+    build_verifier_prompt,
+    build_target_selection_prompt,
+    parse_target_selection,
+    parse_verifier_score,
     MUTATION_TARGETS,
+    MUTATION_INSTRUCTIONS,
+    SKELETON_EXTRACT_PROMPT,
+    SQL_MUTATION_SYSTEM,
+    SQL_MUTATION_TEMPLATE,
+    SQL_VERIFIER_PROMPT,
 )
 
+# ==============================================================================
+# Inference prompts (for model inference/evaluation - all variants)
+# ==============================================================================
+from .inference import (
+    INPUT_PROMPT_TEMPLATE,
+    build_inference_prompt,
+)
+
+
 __all__ = [
-    # Elicit/Aggregation prompts
+    # ===== V1 RSA prompts =====
+    'build_rsa_aggregate_prompt',
+    'aggregate_prompt',
+    'RSA_SQL_SYSTEM',
+    'RSA_SQL_INSTRUCTIONS',
+
+    # ===== V2 Execution-Based prompts =====
     'build_elicit_prompt',
     'build_aggregation_prompt',
     'build_sql_evolve_prompt',
@@ -29,12 +71,22 @@ __all__ = [
     'SQL_ELICIT_INSTRUCTIONS',
     'SQL_AGGREGATION_SYSTEM',
     'SQL_AGGREGATION_INSTRUCTIONS',
-    # Skeleton mutation prompts
+
+    # ===== V3 Skeleton prompts =====
     'build_skeleton_extract_prompt',
     'build_mutation_prompt',
-    'build_confidence_prompt',
-    'build_aggregate_with_confidence_prompt',
-    'get_mutation_targets_for_iteration',
-    'parse_confidence_score',
+    'build_verifier_prompt',
+    'build_target_selection_prompt',
+    'parse_target_selection',
+    'parse_verifier_score',
     'MUTATION_TARGETS',
+    'MUTATION_INSTRUCTIONS',
+    'SKELETON_EXTRACT_PROMPT',
+    'SQL_MUTATION_SYSTEM',
+    'SQL_MUTATION_TEMPLATE',
+    'SQL_VERIFIER_PROMPT',
+
+    # ===== Inference prompts =====
+    'INPUT_PROMPT_TEMPLATE',
+    'build_inference_prompt',
 ]

@@ -13,19 +13,15 @@
 # ============================================================
 # VERSION SELECTOR - 在这里统一选择版本
 # ============================================================
-# VERSION: rsa / v2 / skeleton / v3
+# VERSION: v1 / v2 / v3
 #
-#   rsa      - Random Sample Aggregation (baseline, fast)
+#   v1       - Random Sample Aggregation (baseline)
 #              第一轮和后续轮用相同 prompt，随机采样
 #
 #   v2       - Execution-based Selection
 #              区分 elicit/aggregation prompt，基于 SQL 执行结果选择
 #
-#   skeleton - Skeleton-based Mutation
-#              提取 skeleton，随机目标 mutation，LLM confidence
-#              问题：随机选择 base 和 target
-#
-#   v3       - Skeleton-Constrained with Verifier (RECOMMENDED)
+#   v3       - Skeleton-based with LLM Verifier (RECOMMENDED)
 #              分解式 elicit + 一致性路由 + 控制式 mutation + LLM verifier
 #              推荐用于生产环境
 #
@@ -46,22 +42,15 @@ export VERSION LIMIT DELAY
 # ============================================================
 get_method_args() {
     case $VERSION in
-        rsa)
-            echo "--method rsa"
+        v1)
+            echo "--method v1"
             ;;
         v2)
             echo "--method v2"
             ;;
-        skeleton)
-            echo "--method skeleton --use-llm-confidence"
-            ;;
         v3)
-            # Default v3: force first round mutation, lower temp for round 0
-            echo "--method v3 --consistency-threshold 0.6 --min-mutation-rounds 1 --first-round-temperature 0.6"
-            ;;
-        v3-no-force)
-            # V3 without forced mutation (original behavior after bug fix)
-            echo "--method v3 --consistency-threshold 0.6"
+            # Default v3: with verifier, consistency check, lower temp for round 0
+            echo "--method v3 --consistency-threshold 0.6 --first-round-temperature 0.6"
             ;;
         v3-fast)
             echo "--method v3 --no-verifier"
@@ -71,7 +60,7 @@ get_method_args() {
             ;;
         *)
             echo "Unknown VERSION: $VERSION" >&2
-            echo "Valid options: rsa, v2, skeleton, v3, v3-no-force, v3-fast, v3-full" >&2
+            echo "Valid options: v1, v2, v3, v3-fast, v3-full" >&2
             exit 1
             ;;
     esac

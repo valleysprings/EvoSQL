@@ -53,10 +53,9 @@ from variants import (
     RSASelfEvolve,
     ExecutionBasedSelfEvolve,
     SkeletonSelfEvolve,
-    ConstrainedSelfEvolve,
 )
-from variants.rsa import self_evolve_loop
-from variants.execution_based import self_evolve_loop_v2
+from variants.v1_rsa import self_evolve_loop
+from variants.v2_execution import self_evolve_loop_v2
 
 # Import dataset preparation utilities
 from utils.prepare_input_seq import get_input_seq
@@ -77,23 +76,20 @@ def load_spider(
     Load Spider dataset.
 
     Args:
-        split: 'dev' or 'train'
+        split: 'dev' or 'test'
         data_dir: Spider data directory
         database_path: Path to databases
         limit: Limit number of samples (for testing)
     """
     if split == 'dev':
         data_file = os.path.join(data_dir, 'dev.json')
-    elif split == 'train':
-        data_file = os.path.join(data_dir, 'train_spider.json')
+    elif split == 'test':
+        data_file = os.path.join(data_dir, 'test.json')
     else:
         raise ValueError(f"Unknown split: {split}")
 
     if database_path is None:
-        if split == 'dev':
-            database_path = os.path.join(data_dir, 'test_database')
-        else:
-            database_path = os.path.join(data_dir, 'database')
+        database_path = os.path.join(data_dir, 'test_database')
 
     table_value_cache_path = os.path.join(data_dir, f'spider{split}_db_id2sampled_db_values.json')
     table_info_cache_path = os.path.join(data_dir, f'spider{split}_db_id2db_info.json')
@@ -113,7 +109,7 @@ def load_spider(
         input_seq = get_input_seq(
             data=example,
             database_path=database_path,
-            dataset_name='spider',
+            dataset_name=f'spider-{split}',
             table_value_cache_path=table_value_cache_path,
             table_info_cache_path=table_info_cache_path
         )
@@ -243,7 +239,7 @@ def sql_evaluator_wrapper(candidates: List[str], ground_truth: Dict, data_source
     db_name = ground_truth.get('db_id', '').replace('\n', '').strip()
     gold_sql = re.sub(r'\s+', ' ', ground_truth.get('sql', ''))
 
-    if data_source.lower() == 'spider':
+    if data_source.lower() in ['spider-dev', 'spider-test']:
         # For Spider dataset, check both test_database (dev) and database (train)
         test_db_path = os.path.join('data/Spider/test_database', db_name, db_name + '.sqlite')
         train_db_path = os.path.join('data/Spider/database', db_name, db_name + '.sqlite')
@@ -391,16 +387,27 @@ def export_results_to_json(
         extracted_sqls = []
         for candidate in all_candidates:
             try:
+                # Handle dict format (V2/V3 style) vs string format (RSA style)
+                if isinstance(candidate, dict):
+                    # V2/V3 stores candidates as dicts with 'sql' or 'raw_response'
+                    candidate_text = candidate.get('raw_response', candidate.get('sql', ''))
+                else:
+                    candidate_text = candidate
+
+                if not candidate_text:
+                    extracted_sqls.append("")
+                    continue
+
                 # Simple extraction using regex (same as extract_solution logic)
                 sql_pattern = r'```(?:sql)?\s*(.*?)\s*```'
-                sql_matches = list(re.finditer(sql_pattern, candidate, re.DOTALL))
+                sql_matches = list(re.finditer(sql_pattern, candidate_text, re.DOTALL))
                 if sql_matches:
                     sql_code = sql_matches[-1].group(1).strip()
                     extracted_sqls.append(sql_code)
                 else:
                     # If no SQL block found, try to extract from answer tags
                     answer_pattern = r'<answer>(.*?)</answer>'
-                    answer_matches = list(re.finditer(answer_pattern, candidate, re.DOTALL))
+                    answer_matches = list(re.finditer(answer_pattern, candidate_text, re.DOTALL))
                     if answer_matches:
                         answer_text = answer_matches[-1].group(1).strip()
                         sql_matches2 = list(re.finditer(sql_pattern, answer_text, re.DOTALL))
@@ -439,111 +446,6 @@ def export_results_to_json(
     print(f"Exported {len(results)} results to: {output_file}")
 
 
-def run_final_evaluation(
-    pred_file: str,
-    data_source: str = 'spider',
-    split: str = 'dev',
-    data_dir: str = None,
-    sampling_num: int = 16,
-) -> str:
-    """
-    Run final evaluation using standard evaluation scripts.
-
-    Args:
-        pred_file: Path to prediction JSON file
-        data_source: Dataset name ('spider' or 'bird')
-        split: Dataset split ('dev' or 'test')
-        data_dir: Dataset directory
-        sampling_num: Number of samples for Pass@k evaluation
-
-    Returns:
-        Summary text of evaluation results
-    """
-    import subprocess
-
-    # Set default data directories
-    if data_dir is None:
-        if data_source == 'spider':
-            data_dir = 'data/Spider'
-        elif data_source == 'bird':
-            data_dir = 'data/BIRD'
-
-    # Prepare evaluation command based on dataset
-    if data_source == 'spider':
-        if split == 'dev':
-            db_path = os.path.join(data_dir, 'database')
-            gold_sql = os.path.join(data_dir, 'dev_gold.sql')
-            table = os.path.join(data_dir, 'tables.json')
-        else:
-            db_path = os.path.join(data_dir, 'test_database')
-            gold_sql = os.path.join(data_dir, 'test_gold.sql')
-            table = os.path.join(data_dir, 'test_tables.json')
-
-        cmd = [
-            'python', 'src/evaluation_spider_post.py',
-            '--pred', pred_file,
-            '--gold', gold_sql,
-            '--db_path', db_path + '/',
-            '--table', table,
-            '--mode', 'all_metrics',
-            '--save_pred_sqls', 'False',
-            '--sampling_num', str(sampling_num),
-            '--save_dir', 'sh/eval/spider',
-        ]
-
-    elif data_source == 'bird':
-        if split == 'dev':
-            gold_json = os.path.join(data_dir, 'dev.json')
-        else:
-            gold_json = os.path.join(data_dir, 'train.json')
-        db_path = os.path.join(data_dir, 'database')
-
-        cmd = [
-            'python', 'src/evaluation_bird_post.py',
-            '--pred', pred_file,
-            '--gold', gold_json,
-            '--db_path', db_path,
-            '--save_dir', 'sh/eval/bird',
-            '--mode', 'all_metrics',
-            '--sampling_num', str(sampling_num),
-        ]
-
-    else:
-        raise ValueError(f"Unknown data source: {data_source}")
-
-    print(f"\n{'='*60}")
-    print(f"Running final evaluation...")
-    print(f"Command: {' '.join(cmd)}")
-    print(f"{'='*60}\n")
-
-    # Run evaluation
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
-
-        # Print output
-        print(result.stdout)
-        if result.stderr:
-            print("STDERR:", result.stderr)
-
-        # Try to find summary file
-        summary_file = pred_file.replace('.json', '_all_metrics_summary.txt')
-        if os.path.exists(summary_file):
-            with open(summary_file, 'r') as f:
-                summary = f.read()
-            print(f"\n{'='*60}")
-            print(f"Evaluation Summary:")
-            print(f"{'='*60}")
-            print(summary)
-            return summary
-        else:
-            return "Evaluation completed but summary file not found."
-
-    except subprocess.TimeoutExpired:
-        return "Evaluation timed out after 1 hour."
-    except Exception as e:
-        return f"Evaluation failed: {e}"
-
-
 # ========== Custom SQL Self-Evolve Loop ==========
 
 def sql_self_evolve_loop(
@@ -562,14 +464,13 @@ def sql_self_evolve_loop(
     dtype: str = "bfloat16",
     seed: int = 1234,
     resume: bool = False,
-    enable_iter_eval: bool = False,  # Enable evaluation during iterations
-    enable_final_eval: bool = True,  # Enable final evaluation with standard scripts
     **dataset_kwargs
 ):
     """
     SQL-specific self-evolve loop.
 
     Uses ExecutionBasedSelfEvolve (V2) with SQL-specific configurations.
+    Note: Evaluation is handled externally by evaluate_grid_search.sh
     """
     # Use the refactored ExecutionBasedSelfEvolve class
     evolve = ExecutionBasedSelfEvolve(
@@ -593,7 +494,6 @@ def sql_self_evolve_loop(
         temperature=temperature,
         max_tokens=max_tokens,
         resume=resume,
-        seed=seed,
         **dataset_kwargs
     )
 
@@ -601,47 +501,12 @@ def sql_self_evolve_loop(
     output_json = os.path.join(output_dir, f'{data_source}_self_evolve_results.json')
     export_results_to_json(problems, output_json, data_source=data_source)
 
-    # Run final evaluation using standard evaluation scripts (if enabled)
-    if enable_final_eval:
-        print(f"\n{'='*60}")
-        print(f"Running final evaluation with all metrics...")
-        print(f"{'='*60}\n")
-
-        # Determine split based on dataset_kwargs
-        split = dataset_kwargs.get('split', 'dev')
-        final_k = final_K if final_K else K
-
-        summary = run_final_evaluation(
-            pred_file=output_json,
-            data_source=data_source,
-            split=split,
-            data_dir=dataset_kwargs.get('data_dir', None),
-            sampling_num=final_k,
-        )
-
-        # Save summary
-        summary_file = os.path.join(output_dir, 'evaluation_summary.txt')
-        with open(summary_file, 'w') as f:
-            f.write(summary)
-
-        print(f"\n{'='*60}")
-        print(f"All results saved to: {output_dir}")
-        print(f"  - Checkpoints: {checkpoint_dir}")
-        print(f"  - Predictions: {output_json}")
-        print(f"  - Summary: {summary_file}")
-        print(f"{'='*60}\n")
-    else:
-        final_k = final_K if final_K else K
-        print(f"\n{'='*60}")
-        print(f"Results saved to: {output_dir}")
-        print(f"  - Checkpoints: {checkpoint_dir}")
-        print(f"  - Predictions: {output_json}")
-        print(f"\nRun evaluation manually with:")
-        print(f"  python src/evaluation_{data_source}_post.py \\")
-        print(f"    --pred {output_json} \\")
-        print(f"    --mode all_metrics \\")
-        print(f"    --sampling_num {final_k}")
-        print(f"{'='*60}\n")
+    # Print results location (evaluation handled externally by evaluate_grid_search.sh)
+    print(f"\n{'='*60}")
+    print(f"Results saved to: {output_dir}")
+    print(f"  - Checkpoints: {os.path.join(output_dir, 'checkpoints')}")
+    print(f"  - Predictions: {output_json}")
+    print(f"{'='*60}\n")
 
     return problems
 
@@ -651,8 +516,8 @@ def main():
 
     # Model and dataset
     parser.add_argument("--model", type=str, required=True, help="Model name or path")
-    parser.add_argument("--dataset", type=str, default="spider", choices=["spider", "bird"])
-    parser.add_argument("--split", type=str, default="dev", choices=["dev", "train"])
+    parser.add_argument("--dataset", type=str, default="spider-dev", choices=["spider-dev", "spider-test", "bird"])
+    parser.add_argument("--split", type=str, default="dev", choices=["dev", "test"])
     parser.add_argument("--data-dir", type=str, default=None, help="Dataset directory")
     parser.add_argument("--database-path", type=str, default=None, help="Database path")
     parser.add_argument("--limit", type=int, default=None, help="Limit number of samples (for testing)")
@@ -661,10 +526,10 @@ def main():
     parser.add_argument("--output", type=str, required=True, help="Output directory")
 
     # Method selection
-    parser.add_argument("--method", type=str, default="v3", choices=["rsa", "skeleton", "v2", "v3"],
-                       help="Evolution method: rsa=Random Sample Aggregation (original), "
-                            "skeleton=Skeleton-based Mutation, v2=Execution-based, "
-                            "v3=Skeleton-constrained with verifier (recommended)")
+    parser.add_argument("--method", type=str, default="v3", choices=["v1", "v2", "v3"],
+                       help="Evolution method: v1=Random Sample Aggregation (baseline), "
+                            "v2=Execution-based Selection, "
+                            "v3=Skeleton-based with LLM verifier (recommended)")
 
     # Self-evolve hyperparameters
     parser.add_argument("--K", type=int, default=8, help="Number of rollouts per iteration (except final)")
@@ -686,43 +551,35 @@ def main():
     # Resume
     parser.add_argument("--resume", action="store_true", help="Resume from checkpoint")
 
-    # Evaluation options
-    parser.add_argument("--enable-iter-eval", action="store_true",
-                       help="Enable evaluation during iterations (slow, disabled by default)")
-    parser.add_argument("--disable-final-eval", action="store_true",
-                       help="Disable final evaluation with standard scripts (enabled by default)")
-
     # Skeleton method specific options
     parser.add_argument("--use-llm-skeleton", action="store_true",
                        help="[Skeleton method] Use LLM for skeleton extraction (slower but better)")
-    parser.add_argument("--use-llm-confidence", action="store_true", default=True,
-                       help="[Skeleton method] Use LLM for confidence scoring (default: True)")
-    parser.add_argument("--no-llm-confidence", action="store_false", dest="use_llm_confidence",
-                       help="[Skeleton method] Disable LLM confidence scoring")
+
+    # Verifier options (shared by Skeleton and V3)
+    parser.add_argument("--use-verifier", action="store_true", default=True,
+                       help="[Skeleton/V3] Use LLM verifier for scoring (default: True)")
+    parser.add_argument("--no-verifier", action="store_false", dest="use_verifier",
+                       help="[Skeleton/V3] Disable LLM verifier")
 
     # V3 method specific options
     parser.add_argument("--consistency-threshold", type=float, default=0.6,
                        help="[V3 method] Consistency threshold for skipping mutation (0-1)")
-    parser.add_argument("--no-verifier", action="store_true",
-                       help="[V3 method] Disable LLM verifier for confidence scoring")
     parser.add_argument("--no-skip-consistent", action="store_true",
-                       help="[V3 method] Don't skip mutation for consistent problems")
+                       help="[Skeleton] Don't skip mutation for consistent problems")
     parser.add_argument("--first-round-temperature", type=float, default=None,
-                       help="[V3 method] Temperature for first round (default: same as --temperature)")
-    parser.add_argument("--min-mutation-rounds", type=int, default=0,
-                       help="[V3 method] Force mutation for first N rounds regardless of consistency (default: 0)")
+                       help="[Skeleton] Temperature for first round (default: same as --temperature)")
 
     args = parser.parse_args()
 
     # Set default data directories
     if args.data_dir is None:
-        if args.dataset == 'spider':
+        if args.dataset in ['spider-dev', 'spider-test']:
             args.data_dir = 'data/Spider'
         elif args.dataset == 'bird':
             args.data_dir = 'data/BIRD'
 
     # Select dataset loader
-    if args.dataset == 'spider':
+    if args.dataset in ['spider-dev', 'spider-test']:
         dataset_loader = load_spider
         dataset_kwargs = {
             'split': args.split,
@@ -740,18 +597,19 @@ def main():
         }
 
     # Run SQL self-evolve based on method selection
-    if args.method == "rsa":
-        # Original RSA method (Random Sample Aggregation)
+    if args.method == "v1":
+        # V1: RSA (Random Sample Aggregation) - baseline
         print(f"\n{'='*60}")
-        print(f"Using RSA (Random Sample Aggregation) method")
+        print(f"Using V1 (Random Sample Aggregation) method")
         print(f"{'='*60}\n")
 
-        from variants.rsa import self_evolve_loop as rsa_loop
+        from variants.v1_rsa import self_evolve_loop as rsa_loop
 
         rsa_loop(
             model_name=args.model,
             dataset_loader=dataset_loader,
             output_dir=args.output,
+            data_source=args.dataset,
             K=args.K,
             M=args.M,
             T=args.T,
@@ -761,46 +619,19 @@ def main():
             tp_size=args.tp_size,
             dtype=args.dtype,
             seed=args.seed,
-            task_type="sql",
             resume=args.resume,
-            **dataset_kwargs
-        )
-
-    elif args.method == "skeleton":
-        # Skeleton-based mutation method
-        print(f"\n{'='*60}")
-        print(f"Using Skeleton-based Mutation method")
-        print(f"{'='*60}\n")
-
-        from variants.skeleton import skeleton_evolve_loop
-
-        skeleton_evolve_loop(
-            model_name=args.model,
-            dataset_loader=dataset_loader,
-            output_dir=args.output,
-            K=args.K,
-            M=args.M,
-            T=args.T,
-            temperature=args.temperature,
-            max_tokens=args.max_tokens,
-            tp_size=args.tp_size,
-            dtype=args.dtype,
-            seed=args.seed,
-            resume=args.resume,
-            use_llm_skeleton=args.use_llm_skeleton,
-            use_llm_confidence=args.use_llm_confidence,
             **dataset_kwargs
         )
 
     elif args.method == "v3":
-        # V3: Skeleton-constrained with verifier (recommended)
+        # V3: Skeleton-based with LLM verifier (recommended)
         print(f"\n{'='*60}")
-        print(f"Using V3 (Skeleton-Constrained with Verifier) method")
+        print(f"Using V3 (Skeleton-based with LLM Verifier) method")
         print(f"{'='*60}\n")
 
-        from variants.constrained import skeleton_constrained_evolve_loop
+        from variants.v3_skeleton import skeleton_evolve_loop
 
-        skeleton_constrained_evolve_loop(
+        skeleton_evolve_loop(
             model_name=args.model,
             dataset_loader=dataset_loader,
             output_dir=args.output,
@@ -814,11 +645,11 @@ def main():
             dtype=args.dtype,
             seed=args.seed,
             resume=args.resume,
-            use_verifier=not args.no_verifier,
+            use_llm_skeleton=args.use_llm_skeleton,
+            use_verifier=args.use_verifier,
             consistency_threshold=args.consistency_threshold,
             skip_mutation_if_consistent=not args.no_skip_consistent,
             first_round_temperature=args.first_round_temperature,
-            min_mutation_rounds=args.min_mutation_rounds,
             **dataset_kwargs
         )
 
@@ -843,8 +674,6 @@ def main():
             dtype=args.dtype,
             seed=args.seed,
             resume=args.resume,
-            enable_iter_eval=args.enable_iter_eval,
-            enable_final_eval=not args.disable_final_eval,
             **dataset_kwargs
         )
 

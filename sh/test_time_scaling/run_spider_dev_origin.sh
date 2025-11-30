@@ -1,0 +1,71 @@
+#!/bin/bash
+# Spider-Dev Origin: 运行 4 个 origin 模型 (qwen3b, qwen3-4b, qwen7b, qwen3-30b) on GPU 0-3
+
+set -e
+
+# ============================================================
+# Configuration - 在这里统一调整版本和样本量
+# ============================================================
+# Usage: bash run_spider_dev_origin.sh [v1|v2|v3]
+VERSION=${1:-${VERSION:-v1}}
+DELAY=${DELAY:-0}
+LIMIT=${LIMIT:-50}
+export VERSION LIMIT
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SPIDER_DEV_DIR="${SCRIPT_DIR}/standard/spider-dev"
+LOG_DIR="logs/test_time_scaling/${VERSION}/spider-dev/origin"
+
+# Create log directory
+mkdir -p "$LOG_DIR"
+
+echo "========================================================================"
+echo "Spider-Dev Origin: Running 4 origin models on GPU 0-3"
+echo "========================================================================"
+echo "Dataset: Spider-Dev"
+echo "Version: ${VERSION}"
+echo "Sample Limit: ${LIMIT} (0 = full dataset)"
+echo "Delay: ${DELAY}s"
+echo "========================================================================"
+echo ""
+
+# Ignore SIGHUP for all child processes (survives SSH disconnect)
+trap '' HUP
+
+# Function to run script on specific GPU (with optional delay)
+run_on_gpu() {
+    local gpu=$1
+    local script=$2
+    local log=$3
+
+    if [ "$DELAY" -gt 0 ] 2>/dev/null; then
+        ( sleep $DELAY && CUDA_VISIBLE_DEVICES=$gpu VERSION=$VERSION LIMIT=$LIMIT bash "$script" ) > "$log" 2>&1 &
+        echo "  GPU $gpu: $(basename $script) (PID: $!) [delayed ${DELAY}s]"
+    else
+        CUDA_VISIBLE_DEVICES=$gpu VERSION=$VERSION LIMIT=$LIMIT bash "$script" > "$log" 2>&1 &
+        echo "  GPU $gpu: $(basename $script) (PID: $!)"
+    fi
+}
+
+# Run 4 origin models - GPU 0-3
+echo "Starting Spider-Dev origin experiments..."
+run_on_gpu 0 "${SPIDER_DEV_DIR}/origin/qwen3b.sh" "${LOG_DIR}/qwen3b.log"
+run_on_gpu 1 "${SPIDER_DEV_DIR}/origin/qwen3-4b.sh" "${LOG_DIR}/qwen3-4b.log"
+run_on_gpu 2 "${SPIDER_DEV_DIR}/origin/qwen7b.sh" "${LOG_DIR}/qwen7b.log"
+run_on_gpu 3 "${SPIDER_DEV_DIR}/origin/qwen3-30b.sh" "${LOG_DIR}/qwen3-30b.log"
+
+echo ""
+echo "========================================================================"
+echo "Spider-Dev Origin started! 4 experiments running on GPU 0-3"
+echo "========================================================================"
+echo ""
+echo "Monitor logs:"
+echo "  tail -f ${LOG_DIR}/*.log"
+echo ""
+
+# Wait for all background jobs to complete
+echo "Waiting for all experiments to complete..."
+wait
+echo "========================================================================"
+echo "Spider-Dev Origin completed!"
+echo "========================================================================"

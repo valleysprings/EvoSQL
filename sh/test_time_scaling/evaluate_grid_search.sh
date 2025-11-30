@@ -244,7 +244,18 @@ for M in 1 2 4; do
                     --sampling_num $K \
                     --save_dir sh/eval/bird \
                     > "$EVAL_LOG_FILE" 2>&1
+            elif [ "$DATASET" = "spider-test" ]; then
+                python src/eval/evaluation_spider_post.py \
+                    --pred "$PRED_FILE" \
+                    --gold data/Spider/test_gold.sql \
+                    --db_path data/Spider/test_database/ \
+                    --table data/Spider/test_tables.json \
+                    --mode all_metrics \
+                    --sampling_num $K \
+                    --save_dir sh/eval/spider-test \
+                    > "$EVAL_LOG_FILE" 2>&1
             else
+                # spider-dev (default)
                 python src/eval/evaluation_spider_post.py \
                     --pred "$PRED_FILE" \
                     --gold data/Spider/dev_gold.sql \

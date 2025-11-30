@@ -1,0 +1,65 @@
+### LlamaFactory SFT Configuration for SQL Repairer ###
+
+### Model
+model_name_or_path: /mnt/shared-storage-user/zhoujiawei/simple_pj_SQL/SQL-R2/models/qwen3-4b
+trust_remote_code: true
+
+### Method
+stage: sft
+do_train: true
+finetuning_type: lora
+
+### Dataset
+dataset_dir: finetuning/configs
+dataset: repairer_train
+eval_dataset: repairer_eval
+template: qwen
+cutoff_len: 16384
+overwrite_cache: true
+preprocessing_num_workers: 32
+
+### LoRA
+lora_rank: 16
+lora_alpha: 32
+lora_dropout: 0.05
+lora_target: q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj
+
+### Output
+output_dir: checkpoints/qwen3-4b/sft/repairer_v1
+logging_steps: 10
+save_steps: 100
+save_total_limit: 3
+overwrite_output_dir: true
+
+### Training Hyperparameters
+per_device_train_batch_size: 4
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 16
+learning_rate: 2.0e-4
+num_train_epochs: 3
+lr_scheduler_type: cosine
+warmup_ratio: 0.1
+weight_decay: 0.01
+
+### Precision
+bf16: true
+fp16: false
+
+### Evaluation
+eval_strategy: steps
+eval_steps: 100
+load_best_model_at_end: true
+metric_for_best_model: eval_loss
+greater_is_better: false
+
+### Memory Optimization
+gradient_checkpointing: true
+ddp_timeout: 180000000
+
+### DeepSpeed (optional, uncomment to enable)
+# deepspeed: finetuning/configs/ds_zero2.json
+
+### Misc
+seed: 42
+dataloader_num_workers: 4
+report_to: tensorboard

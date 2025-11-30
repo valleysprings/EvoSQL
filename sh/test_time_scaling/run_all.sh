@@ -1,12 +1,11 @@
 #!/bin/bash
-# Run All Groups: Sequential execution of Group 1-4
-# 支持 rsa / v2 / v3 版本
+# Run All Groups: Sequential execution of Group 1-6
+# 支持 v1 / v2 / v3 版本
 #
 # 用法:
-#   bash run_all.sh                    # 默认运行 rsa 和 v3 两个版本
-#   bash run_all.sh rsa                # 只运行 rsa 版本
+#   bash run_all.sh                    # 默认运行全部三个版本
+#   bash run_all.sh v1                 # 只运行 v1 版本
 #   bash run_all.sh v2 v3              # 运行 v2 和 v3
-#   bash run_all.sh rsa v2 v3          # 运行全部三个版本
 #
 # 环境变量:
 #   DELAY=300 bash run_all.sh          # 延迟 300 秒后开始第一个任务
@@ -15,13 +14,12 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LIMIT=${LIMIT:-100}
-DELAY=${DELAY:-4800}
-PID_FILE="/tmp/run_all_pids_$$"
+LIMIT=${LIMIT:-50}
+DELAY=${DELAY:-0}
 
 # 解析版本参数
 if [ $# -eq 0 ]; then
-    VERSIONS=("rsa" "v3")
+    VERSIONS=("v1" "v2" "v3")
 else
     VERSIONS=("$@")
 fi
@@ -31,8 +29,8 @@ echo "Run All Groups - Test Time Scaling Experiments"
 echo "========================================================================"
 echo "Versions: ${VERSIONS[*]}"
 echo "Limit: ${LIMIT}"
-echo "Delay: ${DELAY}s"
-echo "Groups: 1 -> 2 -> 3 -> 4 (sequential)"
+echo "Delay: ${DELAY}s (initial wait before starting)"
+echo "Groups: 1 -> 2 -> 3 -> 4 -> 5 -> 6 (sequential, each waits for completion)"
 echo "========================================================================"
 echo ""
 
@@ -44,26 +42,7 @@ if [ "$DELAY" -gt 0 ]; then
     echo ""
 fi
 
-# 等待 PID 文件中的所有进程完成
-wait_for_pids() {
-    if [ ! -f "$PID_FILE" ]; then
-        return
-    fi
-
-    echo "Waiting for jobs to complete..."
-    while read -r pid; do
-        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-            echo "  Waiting for PID $pid..."
-            tail --pid=$pid -f /dev/null 2>/dev/null || true
-        fi
-    done < "$PID_FILE"
-
-    rm -f "$PID_FILE"
-    echo "All jobs completed!"
-    echo ""
-}
-
-# 运行单个 group
+# 运行单个 group (run_group*.sh 会自己 wait 所有子任务完成)
 run_group() {
     local group=$1
     local version=$2
@@ -72,11 +51,8 @@ run_group() {
     echo "Starting Group ${group} with VERSION=${version} LIMIT=${LIMIT}"
     echo "========================================================================"
 
-    # 运行 group 脚本并提取 PID
-    VERSION=$version LIMIT=$LIMIT bash "${SCRIPT_DIR}/run_group${group}.sh" | tee /dev/stderr | grep -oP 'PID: \K\d+' > "$PID_FILE"
-
-    # 等待该组完成
-    wait_for_pids
+    # run_group*.sh 内部会 wait 所有后台任务完成才返回
+    VERSION=$version LIMIT=$LIMIT DELAY=0 bash "${SCRIPT_DIR}/run_group${group}.sh"
 }
 
 # 主循环：对每个版本，顺序运行 Group 1-4
@@ -87,7 +63,7 @@ for version in "${VERSIONS[@]}"; do
     echo "########################################################################"
     echo ""
 
-    for group in 1 2 3 4; do
+    for group in 1 2 3 4 5 6; do
         run_group $group $version
     done
 

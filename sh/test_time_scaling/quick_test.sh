@@ -7,33 +7,30 @@ set -e
 # ============================================================
 # Version Selector
 # ============================================================
-# VERSION: rsa / v2 / skeleton / v3 (default: v3)
+# VERSION: v1 / v2 / v3 (default: v3)
 #
 # 用法示例:
 #   VERSION=v3 bash quick_test.sh
-#   VERSION=rsa bash quick_test.sh
+#   VERSION=v1 bash quick_test.sh
 # ============================================================
 VERSION=${VERSION:-v3}
 
 # Version-specific arguments
 case $VERSION in
-    rsa)
-        METHOD_ARGS="--method rsa"
+    v1)
+        METHOD_ARGS="--method v1"
         ;;
     v2)
         METHOD_ARGS="--method v2"
         ;;
-    skeleton)
-        METHOD_ARGS="--method skeleton --use-llm-confidence"
-        ;;
     v3)
-        METHOD_ARGS="--method v3 --consistency-threshold 0.6"
+        METHOD_ARGS="--method v3"
         ;;
     v3-fast)
         METHOD_ARGS="--method v3 --no-verifier"
         ;;
     *)
-        echo "Unknown VERSION: $VERSION (use: rsa, v2, skeleton, v3, v3-fast)"
+        echo "Unknown VERSION: $VERSION (use: v1, v2, v3, v3-fast)"
         exit 1
         ;;
 esac

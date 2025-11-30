@@ -95,7 +95,7 @@ checkpoints/
 sh/old_inference/
 eval_res/
 sh/eval/bird/
-sh/eval/spider/
+sh/eval/spider*/
 sh/eval/log/
 backup/
 analysis*/
