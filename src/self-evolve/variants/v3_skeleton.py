@@ -207,8 +207,11 @@ extract_skeleton_simple = extract_skeleton
 # ============================================================
 
 # Default thresholds from config
-DEFAULT_VALID_RATIO_THRESHOLD = _LLM_CONFIG.get('consistency', {}).get('valid_ratio_threshold', 0.7)
-DEFAULT_CONSISTENCY_THRESHOLD = _LLM_CONFIG.get('consistency', {}).get('consistency_threshold', 0.6)
+# Note: Higher thresholds make mutation more likely to happen
+# - valid_ratio_threshold: min ratio of valid candidates (syntax_valid AND has_result)
+# - consistency_threshold: min result consistency to SKIP mutation
+DEFAULT_VALID_RATIO_THRESHOLD = _LLM_CONFIG.get('consistency', {}).get('valid_ratio_threshold', 0.9)
+DEFAULT_CONSISTENCY_THRESHOLD = _LLM_CONFIG.get('consistency', {}).get('consistency_threshold', 0.9)
 
 
 def check_consistency(
@@ -219,54 +222,54 @@ def check_consistency(
     """
     Check if candidates are consistent enough to skip mutation.
 
+    Simplified logic (removed skeleton_consistency):
+    - valid = syntax_valid AND has_result
+    - Check valid_ratio and result_consistency only
+
     Args:
         candidates: List of dicts with 'sql', 'exec_info', 'skeleton'
-        consistency_threshold: Min skeleton/result consistency to be considered consistent
-        valid_ratio_threshold: Min ratio of syntax-valid candidates
+        consistency_threshold: Min result consistency to be considered consistent
+        valid_ratio_threshold: Min ratio of valid candidates (syntax_valid AND has_result)
 
     Returns:
         (is_consistent, majority_skeleton, stats)
     """
     from collections import Counter
 
-    # Only consider valid candidates
-    valid_cands = [c for c in candidates if c.get('exec_info', {}).get('syntax_valid', False)]
+    # Valid = syntax_valid AND has_result
+    valid_cands = [c for c in candidates
+                   if c.get('exec_info', {}).get('syntax_valid', False)
+                   and c.get('exec_info', {}).get('has_result', False)]
 
     if not valid_cands:
-        return False, "", {"valid_ratio": 0, "skeleton_consistency": 0, "result_consistency": 0}
+        return False, "", {"valid_ratio": 0, "result_consistency": 0, "n_valid": 0, "n_total": len(candidates)}
 
     valid_ratio = len(valid_cands) / len(candidates)
 
-    # Check skeleton consistency
+    # Check result consistency (among valid candidates only)
+    result_hashes = [c.get('exec_info', {}).get('result_hash', 0) for c in valid_cands]
+    result_counter = Counter(result_hashes)
+    _, result_majority_count = result_counter.most_common(1)[0]
+    result_consistency = result_majority_count / len(valid_cands)
+
+    # Get majority skeleton (still useful for mutation targeting, but not for consistency check)
     skeletons = [c.get('skeleton', '') for c in valid_cands]
     skeleton_counter = Counter(skeletons)
-    majority_skeleton, majority_count = skeleton_counter.most_common(1)[0]
-    skeleton_consistency = majority_count / len(valid_cands)
-
-    # Check result consistency
-    result_cands = [c for c in valid_cands if c.get('exec_info', {}).get('has_result', False)]
-    if result_cands:
-        result_hashes = [c.get('exec_info', {}).get('result_hash', 0) for c in result_cands]
-        result_counter = Counter(result_hashes)
-        _, result_majority_count = result_counter.most_common(1)[0]
-        result_consistency = result_majority_count / len(result_cands)
-    else:
-        result_consistency = 0
+    majority_skeleton, _ = skeleton_counter.most_common(1)[0] if skeletons else ("", 0)
 
     stats = {
         "valid_ratio": valid_ratio,
-        "skeleton_consistency": skeleton_consistency,
         "result_consistency": result_consistency,
         "n_valid": len(valid_cands),
         "n_total": len(candidates),
     }
 
-    # Consider consistent if:
-    # 1. High valid ratio AND
-    # 2. High skeleton consistency OR high result consistency
+    # Simplified consistency check:
+    # 1. High valid ratio (syntax correct AND has result)
+    # 2. High result consistency
     is_consistent = (
         valid_ratio >= valid_ratio_threshold and
-        (skeleton_consistency >= consistency_threshold or result_consistency >= consistency_threshold)
+        result_consistency >= consistency_threshold
     )
 
     return is_consistent, majority_skeleton, stats
@@ -639,12 +642,26 @@ class SkeletonSelfEvolve(BaseSelfEvolve):
                 all_candidates = self._run_verifier(problems, all_candidates)
 
             # Update problems
-            for problem, candidates, responses in zip(problems, all_candidates, all_responses):
+            for prob_idx, (problem, candidates, responses) in enumerate(zip(problems, all_candidates, all_responses)):
                 problem['selected_candidates'] = self.select_candidates(candidates, M)
                 history = problem.get('candidate_history', [])
                 history.append(candidates)
                 problem['candidate_history'] = history
                 problem['candidates'] = responses
+
+                # Set top_k_candidates for Round 0 (all K candidates, sorted by confidence)
+                sorted_cands = sorted(
+                    candidates,
+                    key=lambda x: (
+                        x.get('confidence', 0),
+                        1 if x.get('exec_info', {}).get('has_result') else 0,
+                        1 if x.get('exec_info', {}).get('syntax_valid') else 0
+                    ),
+                    reverse=True
+                )
+                problem['top_k_candidates'] = sorted_cands[:K]
+                assert len(problem['top_k_candidates']) == K, \
+                    f"Problem {prob_idx}: Round 0 has {len(problem['top_k_candidates'])} candidates, expected {K}"
 
             # Log consistency summary
             n_consistent = sum(1 for p in problems if p.get('is_consistent', False))
@@ -742,6 +759,7 @@ class SkeletonSelfEvolve(BaseSelfEvolve):
 
             # Parse selected targets
             mutation_groups = []  # Groups that need mutation
+            keep_groups = []  # Groups where NONE was selected (keep base candidate)
             none_count = 0
 
             for output, meta in zip(target_outputs, target_selection_metadata):
@@ -750,17 +768,31 @@ class SkeletonSelfEvolve(BaseSelfEvolve):
 
                 if selected_target == "NONE":
                     none_count += 1
-                    # Mark problem as potentially done
-                    problems[meta['prob_idx']]['mutation_skipped'] = True
+                    # Keep the base candidate instead of mutating
+                    keep_groups.append({
+                        **meta,
+                        'keep_original': True,
+                    })
                 else:
                     mutation_groups.append({
                         **meta,
                         'target': selected_target,
                     })
 
-            print(f"Target selection: {len(mutation_groups)} groups to mutate, {none_count} groups skipped (NONE)")
+            print(f"Target selection: {len(mutation_groups)} groups to mutate, {none_count} groups kept as-is (NONE)")
 
-            # Step 3: Generate mutations for non-NONE groups
+            # Step 3: Collect candidates - both mutations and kept originals
+            problem_new_candidates = {i: [] for i in range(len(problems))}
+
+            # 3a: Add kept base candidates (NONE groups)
+            for group in keep_groups:
+                prob_idx = group['prob_idx']
+                base_cand = group['base_cand']
+                # Mark as kept (not mutated)
+                kept_cand = {**base_cand, 'mutation_target': 'NONE_KEPT'}
+                problem_new_candidates[prob_idx].append(kept_cand)
+
+            # 3b: Generate mutations for non-NONE groups
             if mutation_groups:
                 mutation_requests = []
                 mutation_metadata = []
@@ -795,8 +827,6 @@ class SkeletonSelfEvolve(BaseSelfEvolve):
                 mutation_outputs = self.llm.generate(mutation_requests, mutation_params)
 
                 # Process mutation outputs
-                problem_candidates = {i: [] for i in range(len(problems))}
-
                 for output, meta in zip(mutation_outputs, mutation_metadata):
                     prob_idx = meta['prob_idx']
                     problem = problems[prob_idx]
@@ -809,30 +839,73 @@ class SkeletonSelfEvolve(BaseSelfEvolve):
                         if db_path and os.path.exists(db_path):
                             exec_info = self.execute_sql(db_path, sql, self.exec_timeout)
 
-                        problem_candidates[prob_idx].append({
+                        problem_new_candidates[prob_idx].append({
                             'sql': sql,
                             'raw_response': resp,
                             'exec_info': exec_info,
                             'mutation_target': meta['target'],
                         })
 
-                # Run verifier on new candidates
-                if self.use_verifier:
-                    all_candidates_list = [problem_candidates[i] for i in range(len(problems))]
-                    all_candidates_list = self._run_verifier(problems, all_candidates_list)
-                    for i, cands in enumerate(all_candidates_list):
-                        problem_candidates[i] = cands
+            # 3c: Run verifier on ALL new candidates (both kept and mutated)
+            if self.use_verifier:
+                all_candidates_list = [problem_new_candidates[i] for i in range(len(problems))]
+                # Only verify candidates that don't already have confidence scores
+                for prob_idx, cands in enumerate(all_candidates_list):
+                    needs_verify = [c for c in cands if 'confidence' not in c]
+                    if needs_verify:
+                        all_candidates_list[prob_idx] = needs_verify
+                    else:
+                        all_candidates_list[prob_idx] = []
 
-                # Update problems with new candidates
-                for prob_idx, problem in enumerate(problems):
-                    new_candidates = problem_candidates[prob_idx]
-                    if new_candidates:
-                        history = problem.get('candidate_history', [])
-                        history.append(new_candidates)
-                        problem['candidate_history'] = history
-                        problem['candidates'] = [c['raw_response'] for c in new_candidates]
+                verified_list = self._run_verifier(problems, all_candidates_list)
 
-                print(f"✓ Generated {sum(len(c) for c in problem_candidates.values())} new candidates")
+                # Merge back
+                for prob_idx in range(len(problems)):
+                    verified = verified_list[prob_idx]
+                    original = problem_new_candidates[prob_idx]
+                    # Replace candidates that were verified
+                    already_verified = [c for c in original if 'confidence' in c]
+                    problem_new_candidates[prob_idx] = already_verified + verified
+
+            # Step 4: Update candidate_history and select top-K from ALL history
+            total_new = 0
+            for prob_idx, problem in enumerate(problems):
+                new_candidates = problem_new_candidates[prob_idx]
+
+                # Add new candidates to history
+                if new_candidates:
+                    history = problem.get('candidate_history', [])
+                    history.append(new_candidates)
+                    problem['candidate_history'] = history
+                    total_new += len(new_candidates)
+
+                # CRITICAL FIX: Select top-K from ALL history, not just this round
+                all_history_candidates = []
+                for round_cands in problem.get('candidate_history', []):
+                    all_history_candidates.extend(round_cands)
+
+                # Sort by confidence (descending), then by exec success
+                assert all_history_candidates, f"Problem {prob_idx}: no candidates in history!"
+                sorted_all = sorted(
+                    all_history_candidates,
+                    key=lambda x: (
+                        x.get('confidence', 0),
+                        1 if x.get('exec_info', {}).get('has_result') else 0,
+                        1 if x.get('exec_info', {}).get('syntax_valid') else 0
+                    ),
+                    reverse=True
+                )
+                # Take top-K candidates
+                top_k = sorted_all[:K]
+                assert len(top_k) == K, \
+                    f"Problem {prob_idx}: has {len(top_k)} candidates, expected {K}. History has {len(all_history_candidates)} total."
+                problem['candidates'] = [
+                    c.get('raw_response', c.get('sql', '')) for c in top_k
+                ]
+                problem['top_k_candidates'] = top_k
+
+            print(f"✓ This round: {total_new} new candidates ({len(keep_groups)} kept + {total_new - len(keep_groups)} mutated)")
+            print(f"✓ Each problem now has top-{K} candidates selected from all history")
 
             # Step 4: Select top-K from ALL history (only on last iteration)
             T = kwargs.get('T', 5)

@@ -50,7 +50,7 @@ for MODE in "${MODES[@]}"; do
     fi
 
     SAVE_DIR=sh/eval/spider
-    LOG_DIR=eval_res/spider/dapo/step15
+    LOG_DIR=eval_res/onepass/spider/dapo/step15
 
     mkdir -p $LOG_DIR
 

@@ -1,28 +1,31 @@
 #!/bin/bash
-# Spider-Dev Origin: 运行 4 个 origin 模型 (qwen3b, qwen3-4b, qwen7b, qwen3-30b) on GPU 0-3
+# Spider Origin: 运行 spider-test 和 spider-dev 各 4 个 origin 模型 on GPU 0-7
 
 set -e
 
 # ============================================================
 # Configuration - 在这里统一调整版本和样本量
 # ============================================================
-# Usage: bash run_spider_dev_origin.sh [v1|v2|v3]
-VERSION=${1:-${VERSION:-v1}}
+# Usage: bash run_spider_origin.sh [v1|v2|v3]
+VERSION=${1:-${VERSION:-v3}}
 DELAY=${DELAY:-0}
-LIMIT=${LIMIT:-50}
+LIMIT=${LIMIT:-100}
 export VERSION LIMIT
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SPIDER_DEV_DIR="${SCRIPT_DIR}/standard/spider-dev"
-LOG_DIR="logs/test_time_scaling/${VERSION}/spider-dev/origin"
+BASE_DIR="${SCRIPT_DIR}/../.."
+SPIDER_TEST_DIR="${BASE_DIR}/standard/spider-test"
+SPIDER_DEV_DIR="${BASE_DIR}/standard/spider-dev"
+LOG_DIR_TEST="logs/test_time_scaling/${VERSION}/spider-test/origin"
+LOG_DIR_DEV="logs/test_time_scaling/${VERSION}/spider-dev/origin"
 
-# Create log directory
-mkdir -p "$LOG_DIR"
+# Create log directories
+mkdir -p "$LOG_DIR_TEST" "$LOG_DIR_DEV"
 
 echo "========================================================================"
-echo "Spider-Dev Origin: Running 4 origin models on GPU 0-3"
+echo "Spider Origin: Running 8 origin models on GPU 0-7"
 echo "========================================================================"
-echo "Dataset: Spider-Dev"
+echo "Datasets: Spider-Test (GPU 0-3), Spider-Dev (GPU 4-7)"
 echo "Version: ${VERSION}"
 echo "Sample Limit: ${LIMIT} (0 = full dataset)"
 echo "Delay: ${DELAY}s"
@@ -47,25 +50,33 @@ run_on_gpu() {
     fi
 }
 
-# Run 4 origin models - GPU 0-3
-echo "Starting Spider-Dev origin experiments..."
-run_on_gpu 0 "${SPIDER_DEV_DIR}/origin/qwen3b.sh" "${LOG_DIR}/qwen3b.log"
-run_on_gpu 1 "${SPIDER_DEV_DIR}/origin/qwen3-4b.sh" "${LOG_DIR}/qwen3-4b.log"
-run_on_gpu 2 "${SPIDER_DEV_DIR}/origin/qwen7b.sh" "${LOG_DIR}/qwen7b.log"
-run_on_gpu 3 "${SPIDER_DEV_DIR}/origin/qwen3-30b.sh" "${LOG_DIR}/qwen3-30b.log"
+# Run Spider-Test origin models - GPU 0-3
+echo "Starting Spider-Test origin experiments (GPU 0-3)..."
+run_on_gpu 0 "${SPIDER_TEST_DIR}/origin/qwen3b.sh" "${LOG_DIR_TEST}/qwen3b.log"
+run_on_gpu 1 "${SPIDER_TEST_DIR}/origin/qwen3-4b.sh" "${LOG_DIR_TEST}/qwen3-4b.log"
+run_on_gpu 2 "${SPIDER_TEST_DIR}/origin/qwen7b.sh" "${LOG_DIR_TEST}/qwen7b.log"
+run_on_gpu 3 "${SPIDER_TEST_DIR}/origin/qwen3-30b.sh" "${LOG_DIR_TEST}/qwen3-30b.log"
+
+# Run Spider-Dev origin models - GPU 4-7
+echo "Starting Spider-Dev origin experiments (GPU 4-7)..."
+run_on_gpu 4 "${SPIDER_DEV_DIR}/origin/qwen3b.sh" "${LOG_DIR_DEV}/qwen3b.log"
+run_on_gpu 5 "${SPIDER_DEV_DIR}/origin/qwen3-4b.sh" "${LOG_DIR_DEV}/qwen3-4b.log"
+run_on_gpu 6 "${SPIDER_DEV_DIR}/origin/qwen7b.sh" "${LOG_DIR_DEV}/qwen7b.log"
+run_on_gpu 7 "${SPIDER_DEV_DIR}/origin/qwen3-30b.sh" "${LOG_DIR_DEV}/qwen3-30b.log"
 
 echo ""
 echo "========================================================================"
-echo "Spider-Dev Origin started! 4 experiments running on GPU 0-3"
+echo "Spider Origin started! 8 experiments running on GPU 0-7"
 echo "========================================================================"
 echo ""
 echo "Monitor logs:"
-echo "  tail -f ${LOG_DIR}/*.log"
+echo "  Spider-Test: tail -f ${LOG_DIR_TEST}/*.log"
+echo "  Spider-Dev:  tail -f ${LOG_DIR_DEV}/*.log"
 echo ""
 
 # Wait for all background jobs to complete
 echo "Waiting for all experiments to complete..."
 wait
 echo "========================================================================"
-echo "Spider-Dev Origin completed!"
+echo "Spider Origin completed!"
 echo "========================================================================"

@@ -23,7 +23,8 @@ LIMIT=${LIMIT:-50}  # 默认50，全量设置为0
 export VERSION LIMIT
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SPIDER_DIR="${SCRIPT_DIR}/standard/spider-dev"
+BASE_DIR="${SCRIPT_DIR}/../.."
+SPIDER_DIR="${BASE_DIR}/standard/spider-dev"
 LOG_DIR="logs/test_time_scaling/${VERSION}"
 
 # Create log directory

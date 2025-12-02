@@ -26,7 +26,7 @@ STEP="step90"
 PRED_SQL_PATH="results/birddev-dp-${MODEL_NAME}_${ALGO}_${STEP}-generated_sql.json"
 GROUND_TRUTH_JSON_PATH="data/BIRD/dev.json"
 DB_ROOT_PATH="data/BIRD/database"
-LOG_DIR="eval_res/bird/${ALGO}/${STEP}"
+LOG_DIR="eval_res/onepass/bird/${ALGO}/${STEP}"
 
 mkdir -p $LOG_DIR
 

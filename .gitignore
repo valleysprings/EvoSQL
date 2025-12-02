@@ -95,6 +95,7 @@ verl*/
 checkpoints/
 sh/old_inference/
 eval_res/
+eval_tmp/
 sh/eval/bird/
 sh/eval/spider*/
 sh/eval/log/

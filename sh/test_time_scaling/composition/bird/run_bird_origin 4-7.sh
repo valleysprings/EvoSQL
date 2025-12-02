@@ -6,14 +6,15 @@ set -e
 # ============================================================
 # Configuration - 在这里统一调整版本和样本量
 # ============================================================
-# Usage: bash "run_bird_origin 0-3.sh" [v1|v2|v3]
+# Usage: bash "run_bird_origin 4-7.sh" [v1|v2|v3]
 VERSION=${1:-${VERSION:-v1}}
 DELAY=${DELAY:-0}
-LIMIT=${LIMIT:-50}
+LIMIT=${LIMIT:-100}
 export VERSION LIMIT
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BIRD_DIR="${SCRIPT_DIR}/standard/bird"
+BASE_DIR="${SCRIPT_DIR}/../.."
+BIRD_DIR="${BASE_DIR}/standard/bird"
 LOG_DIR="logs/test_time_scaling/${VERSION}/bird/origin"
 
 # Create log directory
@@ -49,10 +50,10 @@ run_on_gpu() {
 
 # Run 4 origin models - GPU 0-3
 echo "Starting Bird origin experiments..."
-run_on_gpu 0 "${BIRD_DIR}/origin/qwen3b.sh" "${LOG_DIR}/qwen3b.log"
-run_on_gpu 1 "${BIRD_DIR}/origin/qwen3-4b.sh" "${LOG_DIR}/qwen3-4b.log"
-run_on_gpu 2 "${BIRD_DIR}/origin/qwen7b.sh" "${LOG_DIR}/qwen7b.log"
-run_on_gpu 3 "${BIRD_DIR}/origin/qwen3-30b.sh" "${LOG_DIR}/qwen3-30b.log"
+run_on_gpu 4 "${BIRD_DIR}/origin/qwen3b.sh" "${LOG_DIR}/qwen3b.log"
+run_on_gpu 5 "${BIRD_DIR}/origin/qwen3-4b.sh" "${LOG_DIR}/qwen3-4b.log"
+run_on_gpu 6 "${BIRD_DIR}/origin/qwen7b.sh" "${LOG_DIR}/qwen7b.log"
+run_on_gpu 7 "${BIRD_DIR}/origin/qwen3-30b.sh" "${LOG_DIR}/qwen3-30b.log"
 
 echo ""
 echo "========================================================================"

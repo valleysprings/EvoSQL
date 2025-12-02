@@ -1,28 +1,29 @@
 #!/bin/bash
-# Spider-Test Origin: 运行 4 个 origin 模型 (qwen3b, qwen3-4b, qwen7b, qwen3-30b) on GPU 0-3
+# Bird GRPO: 运行 4 个 grpo 模型 (qwen3b, qwen3-4b, qwen7b, qwen3-30b) on GPU 4-7
 
 set -e
 
 # ============================================================
 # Configuration - 在这里统一调整版本和样本量
 # ============================================================
-# Usage: bash run_spider_test_origin.sh [v1|v2|v3]
-VERSION=${1:-${VERSION:-v1}}
+# Usage: bash "run_bird_grpo 4-7.sh" [v1|v2|v3]
+VERSION=${1:-${VERSION:-v3}}
 DELAY=${DELAY:-0}
-LIMIT=${LIMIT:-50}
+LIMIT=${LIMIT:-0}
 export VERSION LIMIT
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SPIDER_TEST_DIR="${SCRIPT_DIR}/standard/spider-test"
-LOG_DIR="logs/test_time_scaling/${VERSION}/spider-test/origin"
+BASE_DIR="${SCRIPT_DIR}/../.."
+BIRD_DIR="${BASE_DIR}/standard/bird"
+LOG_DIR="logs/test_time_scaling/${VERSION}/bird/grpo"
 
 # Create log directory
 mkdir -p "$LOG_DIR"
 
 echo "========================================================================"
-echo "Spider-Test Origin: Running 4 origin models on GPU 0-3"
+echo "Bird GRPO: Running 4 grpo models on GPU 4-7"
 echo "========================================================================"
-echo "Dataset: Spider-Test"
+echo "Dataset: Bird"
 echo "Version: ${VERSION}"
 echo "Sample Limit: ${LIMIT} (0 = full dataset)"
 echo "Delay: ${DELAY}s"
@@ -47,16 +48,16 @@ run_on_gpu() {
     fi
 }
 
-# Run 4 origin models - GPU 0-3
-echo "Starting Spider-Test origin experiments..."
-run_on_gpu 0 "${SPIDER_TEST_DIR}/origin/qwen3b.sh" "${LOG_DIR}/qwen3b.log"
-run_on_gpu 1 "${SPIDER_TEST_DIR}/origin/qwen3-4b.sh" "${LOG_DIR}/qwen3-4b.log"
-run_on_gpu 2 "${SPIDER_TEST_DIR}/origin/qwen7b.sh" "${LOG_DIR}/qwen7b.log"
-run_on_gpu 3 "${SPIDER_TEST_DIR}/origin/qwen3-30b.sh" "${LOG_DIR}/qwen3-30b.log"
+# Run 4 grpo models - GPU 4-7
+echo "Starting Bird grpo experiments..."
+run_on_gpu 4 "${BIRD_DIR}/grpo/qwen3b_grpo_step15.sh" "${LOG_DIR}/qwen3b.log"
+run_on_gpu 5 "${BIRD_DIR}/grpo/qwen3-4b_grpo_step15.sh" "${LOG_DIR}/qwen3-4b.log"
+run_on_gpu 6 "${BIRD_DIR}/grpo/qwen7b_grpo_step15.sh" "${LOG_DIR}/qwen7b.log"
+run_on_gpu 7 "${BIRD_DIR}/grpo/qwen3-30b_grpo_step15.sh" "${LOG_DIR}/qwen3-30b.log"
 
 echo ""
 echo "========================================================================"
-echo "Spider-Test Origin started! 4 experiments running on GPU 0-3"
+echo "Bird GRPO started! 4 experiments running on GPU 4-7"
 echo "========================================================================"
 echo ""
 echo "Monitor logs:"
@@ -67,5 +68,5 @@ echo ""
 echo "Waiting for all experiments to complete..."
 wait
 echo "========================================================================"
-echo "Spider-Test Origin completed!"
+echo "Bird GRPO completed!"
 echo "========================================================================"

@@ -26,7 +26,7 @@ STEP=""
 PRED_SQL_PATH="results/birddev-dp-${MODEL_NAME}_origin-generated_sql.json"
 GROUND_TRUTH_JSON_PATH="data/BIRD/dev.json"
 DB_ROOT_PATH="data/BIRD/database"
-LOG_DIR="eval_res/bird/origin/qwen3_30b"
+LOG_DIR="eval_res/onepass/bird/origin/qwen3_30b"
 
 mkdir -p $LOG_DIR
 

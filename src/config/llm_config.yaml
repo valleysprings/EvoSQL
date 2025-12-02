@@ -34,10 +34,12 @@ verifier:
   temperature: 0.1
   max_tokens: 256
 
-# Consistency check thresholds
+# Consistency check thresholds (simplified, removed skeleton_consistency)
+# Note: Higher thresholds make mutation MORE likely (harder to skip)
+# valid = syntax_valid AND has_result
 consistency:
-  valid_ratio_threshold: 0.7      # Min ratio of syntax-valid candidates
-  consistency_threshold: 0.6       # Min skeleton/result consistency to skip mutation
+  valid_ratio_threshold: 0.9      # Min ratio of valid candidates (syntax_valid AND has_result)
+  consistency_threshold: 0.9      # Min result consistency to skip mutation
 
 # Mutation targets (LLM selects from these)
 mutation:

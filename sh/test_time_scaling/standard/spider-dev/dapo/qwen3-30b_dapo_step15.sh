@@ -17,8 +17,8 @@ METHOD_TAG="dapo"
 DATASET="spider-dev"
 
 # Output directories with version
-BASE_DIR="results/test_time_scaling/grid_search/${VERSION}/${METHOD_TAG}/${MODEL_TAG}"
-EVAL_DIR="eval_res/${DATASET}-evolve/${VERSION}/${METHOD_TAG}"
+BASE_DIR="eval_tmp/inference/${VERSION}/${MODEL_TAG}/${METHOD_TAG}/${DATASET}"
+EVAL_DIR="eval_res/evolve/${DATASET}/${VERSION}/${METHOD_TAG}"
 
 # Get limit argument
 LIMIT_ARG=$(get_limit_arg)
@@ -38,7 +38,7 @@ for M in 1 2 4; do
     echo "Running M=$M, T=4, K=16 (${VERSION})..."
     python src/self-evolve/run_sql_self_evolve.py \
         --model "$MODEL_PATH" --dataset "$DATASET" --split dev \
-        --output "${BASE_DIR}/M${M}_T4_K16" $LIMIT_ARG \
+        --output "${BASE_DIR}/M${M}" $LIMIT_ARG \
         --K 16 --final-K 16 --M $M --T 4 --context-window 1 \
         --temperature 0.8 --max-tokens 2048 --tp-size 1 --dtype bfloat16 --seed 42 \
         $METHOD_ARGS \

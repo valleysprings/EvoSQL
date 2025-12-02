@@ -6,16 +6,25 @@
 #
 # Example:
 #   bash sh/test_time_scaling/evaluate_grid_search.sh \
-#       "results/test_time_scaling/grid_search/drgrpo/qwen3b" \
-#       "eval_res/spider/evolve/drgrpo" \
-#       "qwen3b" \
-#       "spider"
+#       "eval_tmp/inference/v3/qwen3-4b/origin/spider-dev" \
+#       "eval_res/spider-dev/evolve/v3/origin" \
+#       "qwen3-4b" \
+#       "spider-dev"
 
 # 接收参数
 BASE_DIR="${1:?Error: BASE_DIR not provided}"
 EVAL_DIR="${2:?Error: EVAL_DIR not provided}"
 MODEL_TAG="${3:?Error: MODEL_TAG not provided}"
-DATASET="${4:-spider}"  # Default to spider if not provided
+
+# 从 BASE_DIR 解析 VERSION, METHOD_TAG, MODEL_TAG_RAW, DATASET
+# BASE_DIR 格式: eval_tmp/inference/${VERSION}/${MODEL_TAG}/${METHOD_TAG}/${DATASET}
+DATASET_FROM_PATH=$(basename "$BASE_DIR")                                # spider-dev/bird/spider-test
+METHOD_TAG=$(basename "$(dirname "$BASE_DIR")")                          # origin/dapo/grpo/drgrpo
+MODEL_TAG_RAW=$(basename "$(dirname "$(dirname "$BASE_DIR")")")          # qwen3-4b
+VERSION=$(basename "$(dirname "$(dirname "$(dirname "$BASE_DIR")")")")   # v1/v2/v3
+
+# 如果用户提供了DATASET参数，使用它；否则使用从路径解析的
+DATASET="${4:-$DATASET_FROM_PATH}"
 
 echo ""
 echo "========================================================================"
@@ -25,6 +34,9 @@ echo "BASE_DIR:  $BASE_DIR"
 echo "EVAL_DIR:  $EVAL_DIR"
 echo "MODEL_TAG: $MODEL_TAG"
 echo "DATASET:   $DATASET"
+echo "VERSION:   $VERSION"
+echo "METHOD:    $METHOD_TAG"
+echo "MODEL:     $MODEL_TAG_RAW"
 echo "========================================================================"
 
 # ============================================================
@@ -104,29 +116,51 @@ with open(original_file, 'r') as f:
 
 # Extract candidates - support all methods: RSA, V2, V3, Skeleton
 # Each method stores candidates differently:
-#   - V3: current_round_candidates, round_0_candidates (dict with raw_response)
+#   - V3: top_k_candidates (sorted by confidence, MUST exist and have exactly K candidates)
 #   - RSA: candidates (string list), candidate_history (list of string lists)
 #   - V2: candidates (string list), candidate_history (list of dict lists with sql/raw_response)
-#   - Skeleton: candidates (string list), candidate_history (list of dict lists)
+
+TARGET_K = 16  # Expected number of candidates per problem
+
 results = []
-for problem, orig in zip(problems, original):
+for prob_idx, (problem, orig) in enumerate(zip(problems, original)):
     final_cands = []
 
-    # Priority 1: V3 fields
-    final_cands = problem.get('current_round_candidates', [])
-    if not final_cands:
-        final_cands = problem.get('round_0_candidates', [])
+    # Priority 1: top_k_candidates (V3 Skeleton - MUST exist for V3)
+    if problem.get('top_k_candidates'):
+        final_cands = problem.get('top_k_candidates', [])
+        assert len(final_cands) == TARGET_K, \
+            f"Problem {prob_idx}: top_k_candidates has {len(final_cands)} candidates, expected {TARGET_K}"
 
-    # Priority 2: Direct candidates field (RSA, V2, Skeleton)
+    # Priority 2: Direct candidates field (RSA, V2)
     if not final_cands:
         final_cands = problem.get('candidates', [])
 
-    # Priority 3: Last round from candidate_history (RSA, V2, Skeleton)
+    # Priority 3: Merge ALL candidate_history and sort by confidence (fallback)
     if not final_cands:
         history = problem.get('candidate_history', [])
         if history:
-            final_cands = history[-1]  # Take last round
+            all_candidates = []
+            for round_cands in history:
+                all_candidates.extend(round_cands)
 
+            # Sort by confidence if available, then by exec success
+            if all_candidates and isinstance(all_candidates[0], dict):
+                all_candidates.sort(
+                    key=lambda x: (
+                        x.get('confidence', 0),
+                        1 if x.get('exec_info', {}).get('has_result') else 0,
+                        1 if x.get('exec_info', {}).get('syntax_valid') else 0
+                    ),
+                    reverse=True
+                )
+            final_cands = all_candidates[:TARGET_K]
+
+    # Assert we have exactly TARGET_K candidates
+    assert len(final_cands) == TARGET_K, \
+        f"Problem {prob_idx}: has {len(final_cands)} candidates, expected {TARGET_K}"
+
+    # Extract SQL from candidates
     extracted = []
     for cand in final_cands:
         if isinstance(cand, dict):
@@ -156,7 +190,7 @@ chmod +x /tmp/extract_checkpoint.py
 
 # Extract T=1,2,3,4 from checkpoints for each M
 for M in 1 2 4; do
-    EXP_DIR="${BASE_DIR}/M${M}_T4_K16"
+    EXP_DIR="${BASE_DIR}/M${M}"
     ORIGINAL="${EXP_DIR}/${DATASET}_self_evolve_results.json"
 
     echo ""
@@ -220,7 +254,7 @@ echo "T,M,K,greedy,maj@4,maj@8,maj@16,pass@1,pass@4,pass@8,pass@16" > "$RESULTS_
 
 for M in 1 2 4; do
     for T in 1 2 3 4; do
-        EXP_DIR="${BASE_DIR}/M${M}_T4_K16"
+        EXP_DIR="${BASE_DIR}/M${M}"
         PRED_FILE="${EXP_DIR}/${DATASET}_T${T}_results.json"
 
         if [ ! -f "$PRED_FILE" ]; then
@@ -231,8 +265,12 @@ for M in 1 2 4; do
         for K in 4 8 16; do
             echo "Evaluating T=$T, M=$M, K=$K..."
 
-            # Evaluation log file in eval_res directory
-            EVAL_LOG_FILE="${EVAL_DIR}/${DATASET}-${MODEL_TAG}-T${T}_M${M}_K${K}.log"
+            # Save dir for eval details
+            SAVE_DIR="eval_tmp/eval_details/${VERSION}/${MODEL_TAG_RAW}/${METHOD_TAG}/${DATASET}/M${M}"
+            mkdir -p "$SAVE_DIR"
+
+            # Evaluation log file in eval_tmp (not eval_res)
+            EVAL_LOG_FILE="${SAVE_DIR}/${DATASET}_T${T}_K${K}_eval.log"
 
             # Use dataset-specific evaluation script
             if [ "$DATASET" = "bird" ]; then
@@ -242,7 +280,7 @@ for M in 1 2 4; do
                     --db_path data/BIRD/database/ \
                     --mode all_metrics \
                     --sampling_num $K \
-                    --save_dir sh/eval/bird \
+                    --save_dir "$SAVE_DIR" \
                     > "$EVAL_LOG_FILE" 2>&1
             elif [ "$DATASET" = "spider-test" ]; then
                 python src/eval/evaluation_spider_post.py \
@@ -252,7 +290,7 @@ for M in 1 2 4; do
                     --table data/Spider/test_tables.json \
                     --mode all_metrics \
                     --sampling_num $K \
-                    --save_dir sh/eval/spider-test \
+                    --save_dir "$SAVE_DIR" \
                     > "$EVAL_LOG_FILE" 2>&1
             else
                 # spider-dev (default)
@@ -263,7 +301,7 @@ for M in 1 2 4; do
                     --table data/Spider/tables.json \
                     --mode all_metrics \
                     --sampling_num $K \
-                    --save_dir sh/eval/spider \
+                    --save_dir "$SAVE_DIR" \
                     > "$EVAL_LOG_FILE" 2>&1
             fi
 
@@ -289,7 +327,7 @@ echo ""
 echo "✓ Phase 3 completed: All evaluations done"
 
 # ============================================================
-# Generate summary table
+# Generate summary table and save to eval_res
 # ============================================================
 echo ""
 echo "========================================================================"
@@ -297,166 +335,153 @@ echo "GRID SEARCH COMPLETED!"
 echo "========================================================================"
 echo ""
 
-# Use Python to generate nice table (with proper None handling)
+# Summary file in eval_res
+SUMMARY_FILE="${EVAL_DIR}/${MODEL_TAG_RAW}_summary.log"
+mkdir -p "$(dirname "$SUMMARY_FILE")"
+
+# Use Python to generate nice table and save to summary file
 python3 << PYTHON_END
-import csv
-
-results_file = "${RESULTS_CSV}"
-
-print("Grid Search Results")
-print("=" * 120)
-print()
-print(f"{'T':<4} {'M':<4} {'K':<6} {'greedy':<8} {'maj@4':<8} {'maj@8':<8} {'maj@16':<9} {'pass@1':<8} {'pass@4':<8} {'pass@8':<8} {'pass@16':<8}")
-print("-" * 120)
-
-with open(results_file, 'r') as f:
-    reader = csv.DictReader(f)
-    for row in reader:
-        # Convert all values to strings and handle None/empty
-        t = str(row.get('T', '')).strip() or '-'
-        m = str(row.get('M', '')).strip() or '-'
-        k = str(row.get('K', '')).strip() or '-'
-
-        # Handle metrics - convert N/A and empty to '-'
-        def fmt(val):
-            val = str(val).strip() if val else ''
-            return '-' if (not val or val == 'N/A' or val == 'None') else val
-
-        greedy = fmt(row.get('greedy', ''))
-        maj4 = fmt(row.get('maj@4', ''))
-        maj8 = fmt(row.get('maj@8', ''))
-        maj16 = fmt(row.get('maj@16', ''))
-        pass1 = fmt(row.get('pass@1', ''))
-        pass4 = fmt(row.get('pass@4', ''))
-        pass8 = fmt(row.get('pass@8', ''))
-        pass16 = fmt(row.get('pass@16', ''))
-
-        print(f"{t:<4} {m:<4} {k:<6} {greedy:<8} {maj4:<8} {maj8:<8} {maj16:<9} {pass1:<8} {pass4:<8} {pass8:<8} {pass16:<8}")
-
-print("-" * 120)
-print()
-print(f"Results saved to: {results_file}")
-print("Evaluation logs: ${EVAL_DIR}/${DATASET}-${MODEL_TAG}-*.log")
-print("=" * 120)
-PYTHON_END
-
-# ============================================================
-# Generate analysis summary
-# ============================================================
-echo ""
-echo "Generating analysis summary..."
-
-python3 << PYTHON_ANALYSIS
 import csv
 import sys
 
 results_file = "${RESULTS_CSV}"
-output_file = results_file.replace('.csv', '_analysis.txt')
+summary_file = "${SUMMARY_FILE}"
+
+lines = []
+
+lines.append("Grid Search Results")
+lines.append("=" * 120)
+lines.append("")
+lines.append(f"{'T':<4} {'M':<4} {'K':<6} {'greedy':<8} {'maj@4':<8} {'maj@8':<8} {'maj@16':<9} {'pass@1':<8} {'pass@4':<8} {'pass@8':<8} {'pass@16':<8}")
+lines.append("-" * 120)
 
 with open(results_file, 'r') as f:
     reader = csv.DictReader(f)
     rows = list(reader)
 
-# Helper to check if value is valid
+for row in rows:
+    t = str(row.get('T', '')).strip() or '-'
+    m = str(row.get('M', '')).strip() or '-'
+    k = str(row.get('K', '')).strip() or '-'
+
+    def fmt(val):
+        val = str(val).strip() if val else ''
+        return '-' if (not val or val == 'N/A' or val == 'None') else val
+
+    greedy = fmt(row.get('greedy', ''))
+    maj4 = fmt(row.get('maj@4', ''))
+    maj8 = fmt(row.get('maj@8', ''))
+    maj16 = fmt(row.get('maj@16', ''))
+    pass1 = fmt(row.get('pass@1', ''))
+    pass4 = fmt(row.get('pass@4', ''))
+    pass8 = fmt(row.get('pass@8', ''))
+    pass16 = fmt(row.get('pass@16', ''))
+
+    lines.append(f"{t:<4} {m:<4} {k:<6} {greedy:<8} {maj4:<8} {maj8:<8} {maj16:<9} {pass1:<8} {pass4:<8} {pass8:<8} {pass16:<8}")
+
+lines.append("-" * 120)
+lines.append("")
+
+# Analysis section
+lines.append("=" * 80)
+lines.append("Grid Search Analysis Summary")
+lines.append("=" * 80)
+lines.append("")
+
 def is_valid(val):
     val = str(val).strip() if val else ''
     return val and val != 'N/A' and val != 'None' and val != '-' and val != ''
 
-# Analysis
-with open(output_file, 'w') as out:
-    out.write("="*80 + "\n")
-    out.write("Grid Search Analysis Summary\n")
-    out.write("="*80 + "\n\n")
+# Top configurations
+lines.append("Top Configurations by Pass@16:")
+lines.append("-" * 80)
 
-    # Best configurations
-    out.write("Top Configurations by Pass@16:\n")
-    out.write("-"*80 + "\n")
+valid_rows = [r for r in rows if is_valid(r.get('pass@16', ''))]
+if valid_rows:
+    sorted_rows = sorted(valid_rows, key=lambda x: float(x['pass@16']), reverse=True)
+    for i, row in enumerate(sorted_rows[:5], 1):
+        lines.append(f"{i}. T={row['T']}, M={row['M']}, K={row['K']}: pass@16={row['pass@16']}")
+else:
+    lines.append("  No valid pass@16 results found")
 
-    valid_rows = [r for r in rows if is_valid(r.get('pass@16', ''))]
-    if valid_rows:
-        sorted_rows = sorted(valid_rows, key=lambda x: float(x['pass@16']), reverse=True)
-        for i, row in enumerate(sorted_rows[:5], 1):
-            out.write(f"{i}. T={row['T']}, M={row['M']}, K={row['K']}: pass@16={row['pass@16']}\n")
-    else:
-        out.write("  No valid pass@16 results found\n")
+lines.append("")
 
-    out.write("\n")
+# Effect of T
+lines.append("Effect of T (iterations/mutations):")
+lines.append("-" * 80)
 
-    # Effect of T (mutations)
-    out.write("Effect of T (iterations/mutations):\n")
-    out.write("-"*80 + "\n")
+from collections import defaultdict
+t_groups = defaultdict(list)
+for row in rows:
+    if is_valid(row.get('pass@8', '')):
+        t_groups[row['T']].append(float(row['pass@8']))
 
-    from collections import defaultdict
-    t_groups = defaultdict(list)
-    for row in rows:
-        if is_valid(row.get('pass@8', '')):
-            t_groups[row['T']].append(float(row['pass@8']))
+if t_groups:
+    for t in sorted(t_groups.keys(), key=int):
+        avg = sum(t_groups[t]) / len(t_groups[t])
+        lines.append(f"  T={t} (mutations={int(t)-1}): avg pass@8 = {avg:.4f} (n={len(t_groups[t])})")
+else:
+    lines.append("  No valid pass@8 results found")
 
-    if t_groups:
-        for t in sorted(t_groups.keys(), key=int):
-            avg = sum(t_groups[t]) / len(t_groups[t])
-            out.write(f"  T={t} (mutations={int(t)-1}): avg pass@8 = {avg:.4f} (n={len(t_groups[t])})\n")
-    else:
-        out.write("  No valid pass@8 results found\n")
+lines.append("")
 
-    out.write("\n")
+# Effect of M
+lines.append("Effect of M (aggregation samples):")
+lines.append("-" * 80)
 
-    # Effect of M
-    out.write("Effect of M (aggregation samples):\n")
-    out.write("-"*80 + "\n")
+m_groups = defaultdict(list)
+for row in rows:
+    if is_valid(row.get('pass@8', '')):
+        m_groups[row['M']].append(float(row['pass@8']))
 
-    m_groups = defaultdict(list)
-    for row in rows:
-        if is_valid(row.get('pass@8', '')):
-            m_groups[row['M']].append(float(row['pass@8']))
+if m_groups:
+    for m in sorted(m_groups.keys(), key=int):
+        avg = sum(m_groups[m]) / len(m_groups[m])
+        lines.append(f"  M={m}: avg pass@8 = {avg:.4f} (n={len(m_groups[m])})")
+else:
+    lines.append("  No valid results found")
 
-    if m_groups:
-        for m in sorted(m_groups.keys(), key=int):
-            avg = sum(m_groups[m]) / len(m_groups[m])
-            out.write(f"  M={m}: avg pass@8 = {avg:.4f} (n={len(m_groups[m])})\n")
-    else:
-        out.write("  No valid results found\n")
+lines.append("")
 
-    out.write("\n")
+# Effect of K
+lines.append("Effect of K (rollouts):")
+lines.append("-" * 80)
 
-    # Effect of K
-    out.write("Effect of K (rollouts):\n")
-    out.write("-"*80 + "\n")
+k_groups = defaultdict(list)
+for row in rows:
+    k = row.get('K', '')
+    if not is_valid(k):
+        continue
+    pass_key = f"pass@{k}"
+    pass_metric = row.get(pass_key, '')
+    if is_valid(pass_metric):
+        k_groups[k].append(float(pass_metric))
 
-    k_groups = defaultdict(list)
-    for row in rows:
-        k = row.get('K', '')
-        if not is_valid(k):
-            continue
-        # Get the appropriate pass@K metric
-        pass_key = f"pass@{k}"
-        pass_metric = row.get(pass_key, '')
-        if is_valid(pass_metric):
-            k_groups[k].append(float(pass_metric))
+if k_groups:
+    for k in sorted(k_groups.keys(), key=int):
+        avg = sum(k_groups[k]) / len(k_groups[k])
+        lines.append(f"  K={k}: avg pass@{k} = {avg:.4f} (n={len(k_groups[k])})")
+else:
+    lines.append("  No valid results found")
 
-    if k_groups:
-        for k in sorted(k_groups.keys(), key=int):
-            avg = sum(k_groups[k]) / len(k_groups[k])
-            out.write(f"  K={k}: avg pass@{k} = {avg:.4f} (n={len(k_groups[k])})\n")
-    else:
-        out.write("  No valid results found\n")
+lines.append("")
+lines.append("=" * 80)
 
-    out.write("\n")
-    out.write("="*80 + "\n")
+# Print to stdout
+output = "\n".join(lines)
+print(output)
 
-print(f"Analysis saved to: {output_file}")
+# Save to summary file
+with open(summary_file, 'w') as f:
+    f.write(output)
+    f.write("\n")
 
-with open(output_file, 'r') as f:
-    print(f.read())
-PYTHON_ANALYSIS
+print(f"\nSummary saved to: {summary_file}")
+PYTHON_END
 
 echo ""
 echo "========================================================================"
 echo "All results saved to:"
-echo "  Results:  ${BASE_DIR}/"
+echo "  Summary:  ${SUMMARY_FILE}"
 echo "  CSV:      ${RESULTS_CSV}"
-echo "  Analysis: ${RESULTS_CSV%.csv}_analysis.txt"
-echo ""
-echo "Logs saved to:"
-echo "  Eval logs:   ${EVAL_DIR}/spider-${MODEL_TAG}-*.log"
 echo "========================================================================"
