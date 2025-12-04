@@ -29,10 +29,10 @@ from .base import (
     execute_sql_check,
     execute_candidates_parallel,
     get_exec_status_string,
-    # Prompt utilities
-    make_chat_message,
-    make_chat_prompt,
-    render_chat_template,
+    # Skeleton utilities
+    extract_skeleton,
+    check_consistency,
+    run_verifier_batch,
     # Checkpoint utilities
     load_latest_checkpoint,
     save_checkpoint,
@@ -43,6 +43,8 @@ from .base import (
     manage_context_window,
     flatten_candidates,
     uniform_sample,
+    # Data structures
+    CandidatePool,
 )
 
 # Core base class
@@ -74,9 +76,9 @@ __all__ = [
     'execute_sql_check',
     'execute_candidates_parallel',
     'get_exec_status_string',
-    'make_chat_message',
-    'make_chat_prompt',
-    'render_chat_template',
+    'extract_skeleton',
+    'check_consistency',
+    'run_verifier_batch',
     'load_latest_checkpoint',
     'save_checkpoint',
     'evaluate_candidates',
@@ -84,6 +86,7 @@ __all__ = [
     'manage_context_window',
     'flatten_candidates',
     'uniform_sample',
+    'CandidatePool',
     # Core
     'BaseSelfEvolve',
     # Variants
@@ -97,7 +100,6 @@ __all__ = [
     'execution_evolve_loop',
     'skeleton_evolve_loop',
     'v3_evolve_loop',
-    'check_consistency',
 ]
 
 # Legacy aliases for backward compatibility

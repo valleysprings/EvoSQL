@@ -22,13 +22,6 @@ python tools/extract_grpo_step30_results.py
 ```
 Extracts results from `log/spider/grpo/step30/` and `log/bird/grpo/step30/`
 
-**extract_grpo_step90_results.py**
-```bash
-# Extract GRPO step 90 evaluation results
-python tools/extract_grpo_step90_results.py
-```
-Extracts results from `log/spider/grpo/step90/` and `log/bird/grpo/step90/`
-
 **Output Format:**
 Each script parses log files and extracts:
 - Execution accuracy
@@ -55,8 +48,8 @@ python tools/extract_results_generic.py --model qwen7B --algo drgrpo --step step
 ```bash
 python tools/extract_results_generic.py \
     --model MODEL_NAME \
-    --algo {grpo,drgrpo} \
-    --step {step15,step30,step90}
+    --algo {grpo,drgrpo,dapo} \
+    --step {step15,step30}
 ```
 
 ### Metrics Extractor
@@ -83,14 +76,14 @@ python tools/generate_optimized_scripts.py
 ```
 
 **What it generates:**
-- 24 BIRD evaluation scripts (4 models × 2 algos × 3 steps)
-- 24 Spider evaluation scripts (4 models × 2 algos × 3 steps)
+- BIRD evaluation scripts (4 models × 3 algos × 2 steps)
+- Spider evaluation scripts (4 models × 3 algos × 2 steps)
 - Scripts use optimized `all_metrics` mode for BIRD
 - Scripts use parallel evaluation for Spider
 
 **Models:** qwen3B, qwen7B, qwen3-4b, qwen3-30b
-**Algorithms:** grpo, drgrpo
-**Checkpoints:** step15, step30, step90
+**Algorithms:** grpo, drgrpo, dapo
+**Checkpoints:** step15, step30
 
 **Output:** Scripts placed in `eval/script/{model}/`
 
@@ -129,7 +122,7 @@ cat results/extracted_metrics_qwen3b_grpo_step15.txt
 
 ```bash
 # Extract results for all steps of a model
-for STEP in step15 step30 step90; do
+for STEP in step15 step30; do
     python tools/extract_results_generic.py \
         --model qwen7B \
         --algo grpo \
@@ -154,7 +147,6 @@ ls script/qwen7b/ | wc -l  # Should show 12
 |--------|---------|-------|--------|
 | extract_grpo_step15_results.py | Extract step 15 results | log/*/grpo/step15/ | Console output |
 | extract_grpo_step30_results.py | Extract step 30 results | log/*/grpo/step30/ | Console output |
-| extract_grpo_step90_results.py | Extract step 90 results | log/*/grpo/step90/ | Console output |
 | extract_results_generic.py | Extract any checkpoint | Command line args | Structured output |
 | extract_metrics.py | Extract specific metrics | Log directory | CSV/JSON |
 | generate_optimized_scripts.py | Generate eval scripts | Config in script | 48 .sh files |
@@ -220,7 +212,7 @@ To generate scripts for new models:
 ```bash
 # Extract and compare all checkpoints
 echo "Model,Step,Greedy,MV-16,Pass@16" > comparison.csv
-for STEP in step15 step30 step90; do
+for STEP in step15 step30; do
     python tools/extract_results_generic.py \
         --model qwen7B --algo grpo --step $STEP \
         >> comparison.csv
@@ -320,7 +312,7 @@ For issues with extraction or script generation:
 
 ---
 
-**Total Tools: 7 scripts**
-- 4 extraction scripts (checkpoint-specific + generic + metrics)
+**Total Tools: 6 scripts**
+- 3 extraction scripts (checkpoint-specific + generic + metrics)
 - 2 generation scripts (optimized + origin)
-- Supports all 48 evaluation scripts
+- Supports all evaluation scripts

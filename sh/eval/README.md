@@ -56,10 +56,10 @@ SQL-R2/                                # Project root (run all scripts from here
 
 ## Available Scripts
 
-**48 evaluation scripts** covering:
+**Evaluation scripts** covering:
 - **4 models**: qwen3B, qwen7B, qwen3-4b, qwen3-30b
-- **2 algorithms**: GRPO, DRGRPO
-- **3 checkpoints**: step15, step30, step90
+- **3 algorithms**: GRPO, DRGRPO, DAPO
+- **2 checkpoints**: step15, step30
 - **2 datasets**: BIRD, Spider
 
 ## Usage Examples

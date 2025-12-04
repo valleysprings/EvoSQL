@@ -30,10 +30,10 @@ fi
 
 MODEL_NAME="qwen3b"              # e.g., qwen3b, qwen7b, qwen3-4b, qwen3_30b
 ALGO="grpo"                      # e.g., grpo, drgrpo, dapo
-STEP="step15"                    # e.g., step15, step30, step90
+STEP="step15"                    # e.g., step15, step30
 
 # Construct paths
-PRED_SQL_PATH="results/birddev-dp-${MODEL_NAME}_${ALGO}_${STEP}-generated_sql.json"
+PRED_SQL_PATH="eval_tmp/eval_details/one-pass/${MODEL_NAME}/${ALGO}_${STEP}/bird/generated_sql.json"
 GROUND_TRUTH_JSON_PATH="data/BIRD/dev.json"
 DB_ROOT_PATH="data/BIRD/database"
 LOG_DIR="eval_res/onepass/bird/${ALGO}/${STEP}"
@@ -81,6 +81,7 @@ nohup python src/eval/evaluation_bird_post.py \
     --db_path $DB_ROOT_PATH \
     --mode all_metrics \
     --sampling_num 16 \
+    ${LIMIT:+--limit $LIMIT} \
     >> $LOG_DIR/bird-${MODEL_NAME}-all_metrics.log 2>&1 < /dev/null &
 
 EVAL_PID=$!

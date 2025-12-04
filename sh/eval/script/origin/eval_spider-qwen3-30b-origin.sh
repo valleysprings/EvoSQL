@@ -32,16 +32,19 @@ echo "==========================================================================
 
 MODES=("dev" "test")
 
+# Optional limit for quick testing
+LIMIT=${LIMIT:-}
+
 for MODE in "${MODES[@]}"; do
 
     if [ "$MODE" = "dev" ]; then
         DB=data/Spider/database
-        PRED_SQL=results/spiderdev-dp-qwen3_30b_origin-generated_sql.json
+        PRED_SQL=eval_tmp/eval_details/one-pass/qwen3_30b/origin/spider-dev/generated_sql.json
         GOLD_SQL=data/Spider/dev_gold.sql
         TABLE=data/Spider/tables.json
     elif [ "$MODE" = "test" ]; then
         DB=data/Spider/test_database
-        PRED_SQL=results/spidertest-dp-qwen3_30b_origin-generated_sql.json
+        PRED_SQL=eval_tmp/eval_details/one-pass/qwen3_30b/origin/spider-test/generated_sql.json
         GOLD_SQL=data/Spider/test_gold.sql
         TABLE=data/Spider/test_tables.json
     else
@@ -50,7 +53,7 @@ for MODE in "${MODES[@]}"; do
     fi
 
     SAVE_DIR=sh/eval/spider
-    LOG_DIR=eval_res/onepass/spider/origin/qwen3_30b
+    LOG_DIR="logs/eval/onepass/spider/origin/qwen3_30b
 
     mkdir -p $LOG_DIR
 
@@ -71,6 +74,7 @@ for MODE in "${MODES[@]}"; do
         --mode all_metrics \
         --save_pred_sqls False \
         --sampling_num 16 \
+        ${LIMIT:+--limit $LIMIT} \
         --save_dir $SAVE_DIR >> $LOG_DIR/${MODE}_spider-qwen3-all_metrics.log 2>&1 < /dev/null &
 
     EVAL_PID=$!

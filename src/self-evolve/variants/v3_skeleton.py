@@ -10,9 +10,7 @@ Key improvements over RSA/V2:
 import os
 import sys
 import random
-import yaml
 from typing import List, Dict, Any, Optional
-from tqdm import tqdm
 
 # Add parent directories to path for imports
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
@@ -30,249 +28,20 @@ from prompt.v3_skeleton import (
     MUTATION_INSTRUCTIONS,
 )
 from core.base_evolve import BaseSelfEvolve
-
-
-# ============================================================
-# Configuration Loading
-# ============================================================
-
-def load_llm_config() -> Dict:
-    """Load LLM config from yaml file."""
-    config_path = os.path.join(os.path.dirname(__file__), '../../config/llm_config.yaml')
-    if os.path.exists(config_path):
-        with open(config_path, 'r') as f:
-            return yaml.safe_load(f)
-    return {}
-
-
-# Load config once at module level
-_LLM_CONFIG = load_llm_config()
-
-# Default values from config
-DEFAULT_SKELETON_TEMPERATURE = _LLM_CONFIG.get('skeleton_extraction', {}).get('temperature', 0.3)
-DEFAULT_SKELETON_MAX_TOKENS = _LLM_CONFIG.get('skeleton_extraction', {}).get('max_tokens', 512)
-DEFAULT_VERIFIER_TEMPERATURE = _LLM_CONFIG.get('verifier', {}).get('temperature', 0.1)
-DEFAULT_VERIFIER_MAX_TOKENS = _LLM_CONFIG.get('verifier', {}).get('max_tokens', 256)
-DEFAULT_EXEC_TIMEOUT = _LLM_CONFIG.get('sql_execution', {}).get('timeout', 30.0)
-
-
-# ============================================================
-# Shared Verifier Function (used by both skeleton and constrained)
-# ============================================================
-
-def run_verifier_batch(
-    llm,
-    problems: List[Dict],
-    all_candidates: List[List[Dict]],
-    render_prompt_fn,
-    get_status_string_fn,
-    verifier_temperature: float = None,
-    verifier_max_tokens: int = None,
-) -> List[List[Dict]]:
-    """
-    Run LLM verifier on all candidates (shared by skeleton and constrained).
-
-    Args:
-        llm: vLLM engine instance
-        problems: List of problem dicts
-        all_candidates: List of candidate lists (one per problem)
-        render_prompt_fn: Function to render prompt to chat format
-        get_status_string_fn: Function to get execution status string
-        verifier_temperature: Temperature for verifier (default from config)
-        verifier_max_tokens: Max tokens for verifier (default from config)
-
-    Returns:
-        Updated candidate lists with confidence scores added
-    """
-    from vllm import SamplingParams
-
-    # Use config defaults if not specified
-    if verifier_temperature is None:
-        verifier_temperature = DEFAULT_VERIFIER_TEMPERATURE
-    if verifier_max_tokens is None:
-        verifier_max_tokens = DEFAULT_VERIFIER_MAX_TOKENS
-
-    # Build all prompts at once
-    all_prompts = []
-    prompt_to_idx = []  # Track (problem_idx, cand_idx) for each prompt
-
-    for prob_idx, (problem, candidates) in enumerate(zip(problems, all_candidates)):
-        question = problem['orig_prompt']
-        for cand_idx, cand in enumerate(candidates):
-            sql = cand.get('sql', '')
-            exec_status = get_status_string_fn(cand.get('exec_info', {}))
-
-            prompt = build_verifier_prompt(question, sql, exec_status)
-            chat_prompt = render_prompt_fn(prompt)
-            all_prompts.append(chat_prompt)
-            prompt_to_idx.append((prob_idx, cand_idx))
-
-    if not all_prompts:
-        return all_candidates
-
-    # Single batch LLM call for all confidence scoring
-    print(f"Running verifier on {len(all_prompts)} candidates...")
-    sampling_params = SamplingParams(
-        n=1,
-        temperature=verifier_temperature,
-        max_tokens=verifier_max_tokens
-    )
-    outputs = llm.generate(all_prompts, sampling_params)
-
-    # Assign scores back to candidates
-    for output, (prob_idx, cand_idx) in zip(outputs, prompt_to_idx):
-        response = output.outputs[0].text
-        scores = parse_verifier_score(response)
-        all_candidates[prob_idx][cand_idx]['confidence'] = scores['confidence']
-        all_candidates[prob_idx][cand_idx]['verifier_scores'] = scores
-
-    return all_candidates
-
-
-def extract_skeleton(sql: str) -> str:
-    """
-    Extract structural skeleton from SQL.
-    Keeps clause structure, replaces specific values with placeholders.
-
-    Args:
-        sql: SQL query string
-
-    Returns:
-        Skeleton template string
-    """
-    if not sql:
-        return ""
-
-    sql_upper = sql.strip().upper()
-    skeleton_parts = []
-
-    # Detect subquery
-    has_subquery = 'SELECT' in sql_upper[sql_upper.find('FROM'):] if 'FROM' in sql_upper else False
-
-    # SELECT clause
-    if 'SELECT' in sql_upper:
-        from_idx = sql_upper.find('FROM') if 'FROM' in sql_upper else len(sql_upper)
-        select_part = sql_upper[:from_idx]
-        if 'DISTINCT' in select_part:
-            skeleton_parts.append("SELECT DISTINCT [COLUMNS]")
-        elif any(agg in sql_upper for agg in ['COUNT(', 'SUM(', 'AVG(', 'MAX(', 'MIN(']):
-            skeleton_parts.append("SELECT [AGGREGATION]")
-        else:
-            skeleton_parts.append("SELECT [COLUMNS]")
-
-    # FROM clause
-    if 'FROM' in sql_upper:
-        skeleton_parts.append("FROM [TABLES]")
-
-    # JOIN clauses
-    if 'LEFT JOIN' in sql_upper:
-        skeleton_parts.append("LEFT JOIN [TABLE] ON [CONDITION]")
-    elif 'RIGHT JOIN' in sql_upper:
-        skeleton_parts.append("RIGHT JOIN [TABLE] ON [CONDITION]")
-    elif 'INNER JOIN' in sql_upper or 'JOIN' in sql_upper:
-        skeleton_parts.append("JOIN [TABLE] ON [CONDITION]")
-
-    # WHERE clause
-    if 'WHERE' in sql_upper:
-        if has_subquery:
-            skeleton_parts.append("WHERE [CONDITIONS WITH SUBQUERY]")
-        else:
-            skeleton_parts.append("WHERE [CONDITIONS]")
-
-    # GROUP BY
-    if 'GROUP BY' in sql_upper:
-        skeleton_parts.append("GROUP BY [COLUMNS]")
-
-    # HAVING
-    if 'HAVING' in sql_upper:
-        skeleton_parts.append("HAVING [CONDITION]")
-
-    # ORDER BY
-    if 'ORDER BY' in sql_upper:
-        skeleton_parts.append("ORDER BY [COLUMNS]")
-
-    # LIMIT
-    if 'LIMIT' in sql_upper:
-        skeleton_parts.append("LIMIT [N]")
-
-    return " ".join(skeleton_parts) if skeleton_parts else "SELECT [COLUMNS] FROM [TABLE]"
-
-
-# Alias for backward compatibility
-extract_skeleton_simple = extract_skeleton
-
-
-# ============================================================
-# Consistency Check
-# ============================================================
-
-# Default thresholds from config
-# Note: Higher thresholds make mutation more likely to happen
-# - valid_ratio_threshold: min ratio of valid candidates (syntax_valid AND has_result)
-# - consistency_threshold: min result consistency to SKIP mutation
-DEFAULT_VALID_RATIO_THRESHOLD = _LLM_CONFIG.get('consistency', {}).get('valid_ratio_threshold', 0.9)
-DEFAULT_CONSISTENCY_THRESHOLD = _LLM_CONFIG.get('consistency', {}).get('consistency_threshold', 0.9)
-
-
-def check_consistency(
-    candidates: List[Dict],
-    consistency_threshold: float = DEFAULT_CONSISTENCY_THRESHOLD,
-    valid_ratio_threshold: float = DEFAULT_VALID_RATIO_THRESHOLD,
-) -> tuple:
-    """
-    Check if candidates are consistent enough to skip mutation.
-
-    Simplified logic (removed skeleton_consistency):
-    - valid = syntax_valid AND has_result
-    - Check valid_ratio and result_consistency only
-
-    Args:
-        candidates: List of dicts with 'sql', 'exec_info', 'skeleton'
-        consistency_threshold: Min result consistency to be considered consistent
-        valid_ratio_threshold: Min ratio of valid candidates (syntax_valid AND has_result)
-
-    Returns:
-        (is_consistent, majority_skeleton, stats)
-    """
-    from collections import Counter
-
-    # Valid = syntax_valid AND has_result
-    valid_cands = [c for c in candidates
-                   if c.get('exec_info', {}).get('syntax_valid', False)
-                   and c.get('exec_info', {}).get('has_result', False)]
-
-    if not valid_cands:
-        return False, "", {"valid_ratio": 0, "result_consistency": 0, "n_valid": 0, "n_total": len(candidates)}
-
-    valid_ratio = len(valid_cands) / len(candidates)
-
-    # Check result consistency (among valid candidates only)
-    result_hashes = [c.get('exec_info', {}).get('result_hash', 0) for c in valid_cands]
-    result_counter = Counter(result_hashes)
-    _, result_majority_count = result_counter.most_common(1)[0]
-    result_consistency = result_majority_count / len(valid_cands)
-
-    # Get majority skeleton (still useful for mutation targeting, but not for consistency check)
-    skeletons = [c.get('skeleton', '') for c in valid_cands]
-    skeleton_counter = Counter(skeletons)
-    majority_skeleton, _ = skeleton_counter.most_common(1)[0] if skeletons else ("", 0)
-
-    stats = {
-        "valid_ratio": valid_ratio,
-        "result_consistency": result_consistency,
-        "n_valid": len(valid_cands),
-        "n_total": len(candidates),
-    }
-
-    # Simplified consistency check:
-    # 1. High valid ratio (syntax correct AND has result)
-    # 2. High result consistency
-    is_consistent = (
-        valid_ratio >= valid_ratio_threshold and
-        result_consistency >= consistency_threshold
-    )
-
-    return is_consistent, majority_skeleton, stats
+from base.candidate_pool import CandidatePool
+from utils.skeleton_utils import (
+    extract_skeleton,
+    extract_skeleton_simple,
+    check_consistency,
+    run_verifier_batch,
+    DEFAULT_SKELETON_TEMPERATURE,
+    DEFAULT_SKELETON_MAX_TOKENS,
+    DEFAULT_VERIFIER_TEMPERATURE,
+    DEFAULT_VERIFIER_MAX_TOKENS,
+    DEFAULT_EXEC_TIMEOUT,
+    DEFAULT_VALID_RATIO_THRESHOLD,
+    DEFAULT_CONSISTENCY_THRESHOLD,
+)
 
 
 class SkeletonSelfEvolve(BaseSelfEvolve):
@@ -302,6 +71,11 @@ class SkeletonSelfEvolve(BaseSelfEvolve):
         skip_mutation_if_consistent: bool = True,
         # Execution
         exec_timeout: float = DEFAULT_EXEC_TIMEOUT,
+        # Result-oriented mutation strategy (NEW)
+        only_mutate_valid: bool = True,  # Only mutate candidates with valid results
+        force_mutation: bool = False,  # Force mutation even if LLM selects NONE
+        # Over-sampling strategy (NEW)
+        rollout_multiplier: int = 1,  # Generate rollout_multiplier * K candidates, filter to K valid ones
         **kwargs
     ):
         """
@@ -318,6 +92,9 @@ class SkeletonSelfEvolve(BaseSelfEvolve):
             valid_ratio_threshold: Min ratio of syntax-valid candidates
             skip_mutation_if_consistent: Skip mutation for consistent problems
             exec_timeout: SQL execution timeout
+            only_mutate_valid: Only select candidates with syntax_valid AND has_result for mutation
+            force_mutation: Force mutation even when LLM selects NONE (use GENERAL target)
+            rollout_multiplier: Generate N*K candidates per round, keep top-K valid (default 1 = no over-sampling)
             **kwargs: Additional args
         """
         super().__init__(model_name, **kwargs)
@@ -330,6 +107,9 @@ class SkeletonSelfEvolve(BaseSelfEvolve):
         self.valid_ratio_threshold = valid_ratio_threshold
         self.skip_mutation_if_consistent = skip_mutation_if_consistent
         self.exec_timeout = exec_timeout
+        self.only_mutate_valid = only_mutate_valid
+        self.force_mutation = force_mutation
+        self.rollout_multiplier = rollout_multiplier
 
     def get_extra_problem_fields(self, row: Dict) -> Dict:
         """Add skeleton-specific fields."""
@@ -475,6 +255,8 @@ class SkeletonSelfEvolve(BaseSelfEvolve):
             all_candidates=all_candidates,
             render_prompt_fn=self.render_prompt,
             get_status_string_fn=self.get_status_string,
+            build_verifier_prompt_fn=build_verifier_prompt,
+            parse_verifier_score_fn=parse_verifier_score,
             verifier_temperature=self.verifier_temperature,
             verifier_max_tokens=self.verifier_max_tokens,
         )
@@ -538,383 +320,290 @@ class SkeletonSelfEvolve(BaseSelfEvolve):
         **kwargs
     ) -> List[Dict]:
         """
-        Run single skeleton-based iteration.
+        Run single skeleton-based iteration using V3Core.
 
-        New logic (K//M prompts):
-        - Round 0: Generate K candidates (elicit), extract skeleton
-        - Round 1+: Create K//M prompts, each with a different base (by score)
-                    Each prompt generates M outputs, total = K
-                    Mutation target is GENERAL (can improve any part, or keep as is)
-                    Sampling pool is ALL history (no context window)
-
-        Args:
-            problems: List of problems
-            K: Total candidates to generate
-            M: Number of outputs per prompt
-            temperature: Sampling temperature
-            max_tokens: Max tokens
-            iteration: Current iteration
-
-        Returns:
-            Updated problems
+        VLLM calls:
+        - Round 0: generate + [over-gen] + verifier = 2-3 calls
+        - Round 1+: target_select + generate + [over-gen] + verifier = 3-4 calls
         """
         T = kwargs.get('T', 5)
         seed = kwargs.get('seed', self.seed) + iteration
         random.seed(seed)
 
+        # Use first_round_temperature for round 0
+        round_temp = self.first_round_temperature if (iteration == 0 and self.first_round_temperature) else temperature
+
+        # Initialize pools if not present
+        for problem in problems:
+            if 'pool' not in problem:
+                problem['pool'] = CandidatePool()
+
         if iteration == 0:
-            # Round 0: Elicit, generate K candidates
-            requests = []
-            for problem in problems:
-                prompt = self.build_prompt(problem, iteration)
-                requests.append(prompt)
+            # ===== Round 0: Initial generation =====
+            # Operations: [vLLM #1] Generate → [CPU] Execute → [vLLM #2?] Over-gen → [CPU] Execute → [vLLM #3] Verify
+            print(f"\n{'='*60}")
+            print(f"Iteration {iteration}/{T-1}")
+            print(f"{'='*60}")
+            print(f"\n=== Round 0: Elicit (temp={round_temp}) ===")
+            print(f"Operations: Generate → Execute → [Over-gen?] → LLM-Verify")
+            prompts = [self.build_prompt(p, 0) for p in problems]
 
-            # Use first_round_temperature if set
-            round_0_temp = self.first_round_temperature if self.first_round_temperature is not None else temperature
+            # Step 1: Generate K candidates
+            print(f"\n[vLLM #1] Generate: Elicit {K} candidates per problem...")
+            responses = self.generate_candidates(prompts, K, round_temp, max_tokens)
 
-            print("\n=== Round 0: Elicit ===")
-            print(f"Temperature: {round_0_temp}" + (" (first_round_temperature)" if self.first_round_temperature is not None else ""))
-            print(f"First prompt:\n{requests[0][:1500]}...")
-            print("=" * 50)
+            # Step 2: Execute and add to pool
+            print(f"[CPU] Execute: Running SQL and adding to pool...")
+            n_added = self._execute_and_add_to_pool(problems, responses)
+            print(f"         Added {n_added} candidates to pools")
 
-            print(f"Generating {K} candidates...")
-            all_responses = self.generate_candidates(requests, K, round_0_temp, max_tokens)
-
-            print("\n=== First response example ===")
-            print(all_responses[0][0][:1000] + "..." if len(all_responses[0][0]) > 1000 else all_responses[0][0])
-            print("=" * 50)
-
-            # Process responses: extract SQL, execute, extract skeleton for EACH candidate
-            all_candidates = []
-            best_sqls_for_skeleton = []
-            skeleton_problem_indices = []
-
-            for prob_idx, (problem, responses) in enumerate(zip(problems, all_responses)):
-                db_path = problem.get('db_path')
-
-                candidates = []
-                for resp in responses:
-                    sql = self.extract_sql(resp)
-                    skel = extract_skeleton(sql)  # Extract skeleton for each candidate
-                    exec_info = {}
-                    if db_path and os.path.exists(db_path):
-                        exec_info = self.execute_sql(db_path, sql, self.exec_timeout)
-
-                    candidates.append({
-                        'sql': sql,
-                        'raw_response': resp,
-                        'skeleton': skel,  # Store skeleton in candidate
-                        'exec_info': exec_info,
-                    })
-
-                # Check consistency and extract majority skeleton
-                is_consistent, majority_skeleton, consistency_stats = check_consistency(
-                    candidates,
-                    consistency_threshold=self.consistency_threshold,
-                    valid_ratio_threshold=self.valid_ratio_threshold,
-                )
-
-                # Set problem skeleton from majority (or best if using LLM)
-                if self.use_llm_skeleton:
-                    valid_cands = [c for c in candidates if c.get('exec_info', {}).get('syntax_valid')]
-                    if valid_cands:
-                        best = max(valid_cands, key=lambda x: (
-                            x.get('exec_info', {}).get('has_result', False),
-                            x.get('exec_info', {}).get('num_rows', 0)
-                        ))
-                        best_sqls_for_skeleton.append(best['sql'])
-                        skeleton_problem_indices.append(prob_idx)
+            # Step 3: Over-gen if needed (per-problem)
+            if self.rollout_multiplier > 1:
+                # Find problems that need over-gen
+                overgen_indices = [i for i, p in enumerate(problems) if p['pool'].valid_size <= K // 2]
+                if overgen_indices:
+                    extra_K = (self.rollout_multiplier - 1) * K
+                    overgen_prompts = [prompts[i] for i in overgen_indices]
+                    overgen_problems = [problems[i] for i in overgen_indices]
+                    print(f"\n[vLLM #2] Over-gen: {len(overgen_indices)} problems with valid_size <= {K//2}")
+                    print(f"         Generating {extra_K} more candidates each...")
+                    extra_responses = self.generate_candidates(overgen_prompts, extra_K, round_temp, max_tokens)
+                    print(f"[CPU] Execute: Running SQL for over-gen candidates...")
+                    n_extra = self._execute_and_add_to_pool(overgen_problems, extra_responses)
+                    print(f"         Added {n_extra} over-gen candidates")
                 else:
-                    problem['skeleton'] = majority_skeleton if majority_skeleton else extract_skeleton(candidates[0]['sql']) if candidates else ""
+                    print(f"\n[Skip] Over-gen: All problems have valid_size > {K//2}, no over-gen needed")
 
-                problem['is_consistent'] = is_consistent
-                problem['consistency_stats'] = consistency_stats
-                all_candidates.append(candidates)
-
-            # Batch extract skeletons with LLM (if enabled)
-            if self.use_llm_skeleton and best_sqls_for_skeleton:
-                skeletons = self._extract_skeletons_batch(best_sqls_for_skeleton)
-                for prob_idx, skeleton in zip(skeleton_problem_indices, skeletons):
-                    problems[prob_idx]['skeleton'] = skeleton
-
-            # Run verifier
+            # Step 4: Verify all unscored valid
             if self.use_verifier:
-                all_candidates = self._run_verifier(problems, all_candidates)
+                print(f"\n[vLLM #{'3' if self.rollout_multiplier > 1 else '2'}] LLM-Verify: Scoring candidates with LLM confidence...")
+                self._verify_unscored_in_pools(problems)
+            else:
+                print(f"\n[Skip] LLM-Verify: use_verifier=False")
 
-            # Update problems
-            for prob_idx, (problem, candidates, responses) in enumerate(zip(problems, all_candidates, all_responses)):
-                problem['selected_candidates'] = self.select_candidates(candidates, M)
-                history = problem.get('candidate_history', [])
-                history.append(candidates)
-                problem['candidate_history'] = history
-                problem['candidates'] = responses
+            # Step 5: Mark invalid as 0, set top_k
+            for problem in problems:
+                problem['pool'].mark_invalid_zero()
+                problem['top_k_candidates'] = problem['pool'].get_top_k_valid(K)
+                problem['n_valid'] = problem['pool'].valid_size
 
-                # Set top_k_candidates for Round 0 (all K candidates, sorted by confidence)
-                sorted_cands = sorted(
-                    candidates,
-                    key=lambda x: (
-                        x.get('confidence', 0),
-                        1 if x.get('exec_info', {}).get('has_result') else 0,
-                        1 if x.get('exec_info', {}).get('syntax_valid') else 0
-                    ),
-                    reverse=True
-                )
-                problem['top_k_candidates'] = sorted_cands[:K]
-                assert len(problem['top_k_candidates']) == K, \
-                    f"Problem {prob_idx}: Round 0 has {len(problem['top_k_candidates'])} candidates, expected {K}"
-
-            # Log consistency summary
-            n_consistent = sum(1 for p in problems if p.get('is_consistent', False))
-            print(f"\nRound 0 Summary: {n_consistent}/{len(problems)} problems are consistent")
+            # Summary
+            total_valid = sum(p['pool'].valid_size for p in problems)
+            print(f"\n{'─'*40}")
+            print(f"Round 0 Summary: avg valid = {total_valid/len(problems):.1f}")
 
         else:
-            # Round 1+: LLM selects target, then generate mutations
-            # New logic:
-            # 1. K//M groups, each group has M candidates
-            # 2. For each group, LLM selects a target (including NONE)
-            # 3. If NONE selected, skip mutation for that group
-            # 4. Final output: top-K scored SQL from all history
-
+            # ===== Round 1+: Target selection + mutation =====
+            # Operations: [vLLM #1] TargetSelect → [vLLM #2] Mutation → [CPU] Execute → [vLLM #3?] Over-gen → [CPU] Execute → [vLLM #4] Verify
             num_groups = K // M
-            outputs_per_group = M
+            print(f"\n{'='*60}")
+            print(f"Iteration {iteration}/{T-1}")
+            print(f"{'='*60}")
+            print(f"\n=== Round {iteration}: {num_groups} groups × {M} outputs ===")
+            print(f"Operations: TargetSelect → Mutation → Execute → [Over-gen?] → LLM-Verify")
 
-            # Check consistency status
-            n_consistent = sum(1 for p in problems if p.get('is_consistent', False))
-            n_needs_mutation = len(problems) - n_consistent
-            print(f"\n=== Round {iteration}: {num_groups} groups × {outputs_per_group} outputs ===")
-            print(f"Consistent: {n_consistent}, Needs mutation: {n_needs_mutation}")
+            # Step 1: Build target selection prompts - always num_groups prompts per problem
+            target_prompts = []
+            target_metadata = []
 
-            # Early stop if all consistent and skip_mutation_if_consistent is True
-            if self.skip_mutation_if_consistent and n_needs_mutation == 0:
-                print("All problems consistent, skipping mutation rounds.")
-                # Still need to do Step 4 on last iteration
-                T = kwargs.get('T', 5)
-                is_last_iteration = (iteration == T - 1)
-                if is_last_iteration:
-                    self._finalize_top_k(problems, K, M, iteration)
-                return problems
-
-            print(f"LLM will select mutation target for each group (including NONE to skip)")
-
-            # Step 1: Prepare base candidates for target selection
-            target_selection_requests = []
-            target_selection_metadata = []  # (prob_idx, base_cand)
-
+            n_skipped_consistent = 0
+            n_skipped_empty = 0
             for prob_idx, problem in enumerate(problems):
-                # Skip consistent problems if configured
                 if self.skip_mutation_if_consistent and problem.get('is_consistent', False):
+                    n_skipped_consistent += 1
                     continue
 
-                # Get ALL candidates from history
-                candidate_history = problem.get('candidate_history', [])
-                all_history_candidates = []
-                for round_cands in candidate_history:
-                    all_history_candidates.extend(round_cands)
-
-                if not all_history_candidates:
+                pool = problem['pool']
+                if pool.size == 0:
+                    n_skipped_empty += 1
                     continue
 
-                # Sort by confidence/exec success
-                def sort_key(c):
-                    conf = c.get('confidence', 0)
-                    exec_info = c.get('exec_info', {})
-                    has_result = 1 if exec_info.get('has_result') else 0
-                    syntax_valid = 1 if exec_info.get('syntax_valid') else 0
-                    return (conf, has_result, syntax_valid)
+                # Get top num_groups by confidence (valid first, then invalid)
+                base_candidates = pool.get_top_k(num_groups)
 
-                sorted_cands = sorted(all_history_candidates, key=sort_key, reverse=True)
-
-                # Build target selection prompts for each group
-                for group_idx in range(num_groups):
-                    base_idx = group_idx % len(sorted_cands)
-                    base_cand = sorted_cands[base_idx]
-
+                for group_idx, base_cand in enumerate(base_candidates):
                     prompt = build_target_selection_prompt(
                         question=problem['orig_prompt'],
                         sql=base_cand.get('sql', ''),
                         exec_status=self.get_status_string(base_cand.get('exec_info', {}))
                     )
-                    chat_prompt = self.render_prompt(prompt)
-                    target_selection_requests.append(chat_prompt)
-                    target_selection_metadata.append({
+                    target_prompts.append(self.render_prompt(prompt))
+                    target_metadata.append({
                         'prob_idx': prob_idx,
                         'base_cand': base_cand,
                         'group_idx': group_idx,
                     })
 
-            if not target_selection_requests:
-                print("No candidates to mutate")
+            if n_skipped_consistent > 0 or n_skipped_empty > 0:
+                print(f"         Skipped: {n_skipped_consistent} consistent, {n_skipped_empty} empty pools")
+
+            if not target_prompts:
+                print("[Skip] No candidates to mutate")
                 return problems
 
-            # Step 2: LLM selects targets
-            print(f"Selecting targets for {len(target_selection_requests)} groups...")
+            # Step 2: Target selection (1 vllm call)
+            print(f"\n[vLLM #1] TargetSelect: Selecting mutation targets for {len(target_prompts)} groups...")
             from vllm import SamplingParams
+            target_params = SamplingParams(n=1, temperature=0.1, max_tokens=32)
+            target_outputs = self.llm.generate(target_prompts, target_params)
 
-            target_selection_params = SamplingParams(
-                n=1,
-                temperature=_LLM_CONFIG.get('target_selection', {}).get('temperature', 0.1),
-                max_tokens=_LLM_CONFIG.get('target_selection', {}).get('max_tokens', 32)
-            )
-            target_outputs = self.llm.generate(target_selection_requests, target_selection_params)
+            # Parse targets
+            mutation_prompts = []
+            mutation_metadata = []
+            target_counts = {}
+            n_none = 0
+            for output, meta in zip(target_outputs, target_metadata):
+                target = parse_target_selection(output.outputs[0].text)
+                if target == "NONE" and not self.force_mutation:
+                    n_none += 1
+                    continue
+                if target == "NONE":
+                    target = "GENERAL"
 
-            # Parse selected targets
-            mutation_groups = []  # Groups that need mutation
-            keep_groups = []  # Groups where NONE was selected (keep base candidate)
-            none_count = 0
+                target_counts[target] = target_counts.get(target, 0) + 1
+                prompt = self.build_prompt(
+                    problems[meta['prob_idx']], iteration,
+                    base_candidate=meta['base_cand'],
+                    mutation_target=target
+                )
+                mutation_prompts.append(prompt)
+                mutation_metadata.append({**meta, 'target': target})
 
-            for output, meta in zip(target_outputs, target_selection_metadata):
-                response = output.outputs[0].text
-                selected_target = parse_target_selection(response)
+            # Log target distribution
+            target_dist = ", ".join(f"{k}:{v}" for k, v in sorted(target_counts.items()))
+            print(f"         Targets: {target_dist}" + (f", NONE:{n_none}" if n_none > 0 else ""))
 
-                if selected_target == "NONE":
-                    none_count += 1
-                    # Keep the base candidate instead of mutating
-                    keep_groups.append({
-                        **meta,
-                        'keep_original': True,
-                    })
+            if not mutation_prompts:
+                print("[Skip] All NONE, no mutations")
+                return problems
+
+            # Step 3: Generate mutations (1 vllm call)
+            print(f"\n[vLLM #2] Mutation: Generating {len(mutation_prompts)} × {M} = {len(mutation_prompts)*M} candidates...")
+            mutation_params = SamplingParams(n=M, temperature=temperature, max_tokens=max_tokens)
+            mutation_outputs = self.llm.generate(mutation_prompts, mutation_params)
+
+            # Step 4: Execute and add to pool
+            print(f"[CPU] Execute: Running SQL and adding mutations to pool...")
+            n_mutations = self._execute_mutations_to_pool(problems, mutation_outputs, mutation_metadata)
+            print(f"         Added {n_mutations} mutation candidates")
+
+            # Step 5: Over-gen if needed (per-problem)
+            if self.rollout_multiplier > 1:
+                # Only over-gen for problems with valid_size <= K // 2
+                overgen_prompts = []
+                overgen_metadata = []
+                for prob_idx, problem in enumerate(problems):
+                    if problem['pool'].valid_size <= K // 2:
+                        best = problem['pool'].get_best_base()
+                        if best:
+                            prompt = self.build_prompt(problem, iteration, base_candidate=best, mutation_target="GENERAL")
+                            overgen_prompts.append(prompt)
+                            overgen_metadata.append({'prob_idx': prob_idx, 'target': 'GENERAL'})
+
+                if overgen_prompts:
+                    extra_K = (self.rollout_multiplier - 1) * K
+                    print(f"\n[vLLM #3] Over-gen: {len(overgen_prompts)} problems with valid_size <= {K//2}")
+                    print(f"         Generating {extra_K} more candidates each...")
+                    extra_params = SamplingParams(n=extra_K, temperature=temperature, max_tokens=max_tokens)
+                    extra_outputs = self.llm.generate(overgen_prompts, extra_params)
+                    print(f"[CPU] Execute: Running SQL for over-gen candidates...")
+                    n_extra = self._execute_mutations_to_pool(problems, extra_outputs, overgen_metadata)
+                    print(f"         Added {n_extra} over-gen candidates")
                 else:
-                    mutation_groups.append({
-                        **meta,
-                        'target': selected_target,
-                    })
+                    print(f"\n[Skip] Over-gen: All problems have valid_size > {K//2}")
 
-            print(f"Target selection: {len(mutation_groups)} groups to mutate, {none_count} groups kept as-is (NONE)")
-
-            # Step 3: Collect candidates - both mutations and kept originals
-            problem_new_candidates = {i: [] for i in range(len(problems))}
-
-            # 3a: Add kept base candidates (NONE groups)
-            for group in keep_groups:
-                prob_idx = group['prob_idx']
-                base_cand = group['base_cand']
-                # Mark as kept (not mutated)
-                kept_cand = {**base_cand, 'mutation_target': 'NONE_KEPT'}
-                problem_new_candidates[prob_idx].append(kept_cand)
-
-            # 3b: Generate mutations for non-NONE groups
-            if mutation_groups:
-                mutation_requests = []
-                mutation_metadata = []
-
-                for group in mutation_groups:
-                    prob_idx = group['prob_idx']
-                    problem = problems[prob_idx]
-                    base_cand = group['base_cand']
-                    target = group['target']
-
-                    prompt = self.build_prompt(
-                        problem, iteration,
-                        base_candidate=base_cand,
-                        mutation_target=target
-                    )
-                    mutation_requests.append(prompt)
-                    mutation_metadata.append(group)
-
-                # Print first mutation prompt
-                if mutation_requests:
-                    print(f"\n=== First mutation prompt (target: {mutation_metadata[0]['target']}) ===")
-                    print(mutation_requests[0][:1500] + "..." if len(mutation_requests[0]) > 1500 else mutation_requests[0])
-                    print("=" * 50)
-
-                # Generate M outputs per mutation prompt
-                print(f"Generating {len(mutation_requests)} prompts × {outputs_per_group} outputs...")
-                mutation_params = SamplingParams(
-                    n=outputs_per_group,
-                    temperature=temperature,
-                    max_tokens=max_tokens
-                )
-                mutation_outputs = self.llm.generate(mutation_requests, mutation_params)
-
-                # Process mutation outputs
-                for output, meta in zip(mutation_outputs, mutation_metadata):
-                    prob_idx = meta['prob_idx']
-                    problem = problems[prob_idx]
-                    db_path = problem.get('db_path')
-
-                    for out in output.outputs:
-                        resp = out.text
-                        sql = self.extract_sql(resp)
-                        exec_info = {}
-                        if db_path and os.path.exists(db_path):
-                            exec_info = self.execute_sql(db_path, sql, self.exec_timeout)
-
-                        problem_new_candidates[prob_idx].append({
-                            'sql': sql,
-                            'raw_response': resp,
-                            'exec_info': exec_info,
-                            'mutation_target': meta['target'],
-                        })
-
-            # 3c: Run verifier on ALL new candidates (both kept and mutated)
+            # Step 6: Verify all unscored valid (1 vllm call)
             if self.use_verifier:
-                all_candidates_list = [problem_new_candidates[i] for i in range(len(problems))]
-                # Only verify candidates that don't already have confidence scores
-                for prob_idx, cands in enumerate(all_candidates_list):
-                    needs_verify = [c for c in cands if 'confidence' not in c]
-                    if needs_verify:
-                        all_candidates_list[prob_idx] = needs_verify
-                    else:
-                        all_candidates_list[prob_idx] = []
+                vllm_num = '4' if self.rollout_multiplier > 1 else '3'
+                print(f"\n[vLLM #{vllm_num}] LLM-Verify: Scoring candidates with LLM confidence...")
+                self._verify_unscored_in_pools(problems)
+            else:
+                print(f"\n[Skip] LLM-Verify: use_verifier=False")
 
-                verified_list = self._run_verifier(problems, all_candidates_list)
+            # Step 7: Update top_k (valid only for final output)
+            for problem in problems:
+                problem['pool'].mark_invalid_zero()
+                problem['top_k_candidates'] = problem['pool'].get_top_k_valid(K)
+                problem['n_valid'] = problem['pool'].valid_size
 
-                # Merge back
-                for prob_idx in range(len(problems)):
-                    verified = verified_list[prob_idx]
-                    original = problem_new_candidates[prob_idx]
-                    # Replace candidates that were verified
-                    already_verified = [c for c in original if 'confidence' in c]
-                    problem_new_candidates[prob_idx] = already_verified + verified
+            # Summary
+            total_valid = sum(p['pool'].valid_size for p in problems)
+            print(f"\n{'─'*40}")
+            print(f"Round {iteration} Summary: avg valid in pool = {total_valid/len(problems):.1f}")
 
-            # Step 4: Update candidate_history and select top-K from ALL history
-            total_new = 0
-            for prob_idx, problem in enumerate(problems):
-                new_candidates = problem_new_candidates[prob_idx]
-
-                # Add new candidates to history
-                if new_candidates:
-                    history = problem.get('candidate_history', [])
-                    history.append(new_candidates)
-                    problem['candidate_history'] = history
-                    total_new += len(new_candidates)
-
-                # CRITICAL FIX: Select top-K from ALL history, not just this round
-                all_history_candidates = []
-                for round_cands in problem.get('candidate_history', []):
-                    all_history_candidates.extend(round_cands)
-
-                # Sort by confidence (descending), then by exec success
-                assert all_history_candidates, f"Problem {prob_idx}: no candidates in history!"
-                sorted_all = sorted(
-                    all_history_candidates,
-                    key=lambda x: (
-                        x.get('confidence', 0),
-                        1 if x.get('exec_info', {}).get('has_result') else 0,
-                        1 if x.get('exec_info', {}).get('syntax_valid') else 0
-                    ),
-                    reverse=True
-                )
-                # Take top-K candidates
-                top_k = sorted_all[:K]
-                assert len(top_k) == K, \
-                    f"Problem {prob_idx}: has {len(top_k)} candidates, expected {K}. History has {len(all_history_candidates)} total."
-                problem['candidates'] = [
-                    c.get('raw_response', c.get('sql', '')) for c in top_k
-                ]
-                problem['top_k_candidates'] = top_k
-
-            print(f"✓ This round: {total_new} new candidates ({len(keep_groups)} kept + {total_new - len(keep_groups)} mutated)")
-            print(f"✓ Each problem now has top-{K} candidates selected from all history")
-
-            # Step 4: Select top-K from ALL history (only on last iteration)
-            T = kwargs.get('T', 5)
-            is_last_iteration = (iteration == T - 1)
-
-            if is_last_iteration:
+            # Finalize on last iteration
+            if iteration == T - 1:
                 self._finalize_top_k(problems, K, M, iteration)
 
         return problems
+
+    def _execute_and_add_to_pool(self, problems: List[Dict], responses: List[List[str]]) -> int:
+        """Execute SQL and add to pools. Returns total added."""
+        total_added = 0
+        for prob_idx, (problem, resps) in enumerate(zip(problems, responses)):
+            pool = problem['pool']
+            db_path = problem.get('db_path')
+
+            for resp in resps:
+                sql = self.extract_sql(resp)
+                exec_info = self.execute_sql(db_path, sql, self.exec_timeout) if db_path else {}
+                skel = extract_skeleton(sql)
+
+                cand = {
+                    'sql': sql,
+                    'raw_response': resp,
+                    'skeleton': skel,
+                    'exec_info': exec_info,
+                }
+
+                if pool.add(cand):
+                    total_added += 1
+
+        return total_added
+
+    def _execute_mutations_to_pool(self, problems: List[Dict], outputs, metadata: List[Dict]) -> int:
+        """Execute mutation outputs and add to pools. Returns total added."""
+        total_added = 0
+        for output, meta in zip(outputs, metadata):
+            prob_idx = meta['prob_idx']
+            problem = problems[prob_idx]
+            pool = problem['pool']
+            db_path = problem.get('db_path')
+            target = meta.get('target', 'GENERAL')
+
+            for out in output.outputs:
+                sql = self.extract_sql(out.text)
+                exec_info = self.execute_sql(db_path, sql, self.exec_timeout) if db_path else {}
+
+                cand = {
+                    'sql': sql,
+                    'raw_response': out.text,
+                    'exec_info': exec_info,
+                    'mutation_target': target,
+                }
+
+                if pool.add(cand):
+                    total_added += 1
+        return total_added
+
+    def _verify_unscored_in_pools(self, problems: List[Dict]):
+        """Run LLM verifier on all unscored valid candidates in pools."""
+        unscored_lists = [p['pool'].get_unscored_valid() for p in problems]
+        total_unscored = sum(len(u) for u in unscored_lists)
+
+        if total_unscored == 0:
+            print(f"         No unscored candidates to verify")
+            return
+
+        print(f"         Scoring {total_unscored} valid candidates with LLM verifier...")
+        scored_lists = self._run_verifier(problems, unscored_lists)
+
+        # Count scored candidates
+        total_scored = sum(len(s) for s in scored_lists)
+        print(f"         Scored {total_scored} candidates")
+
+        for problem, scored in zip(problems, scored_lists):
+            problem['pool'].update_scores(scored)
 
     def print_config(self, K: int, M: int, T: int, temperature: float, max_tokens: int):
         """Print skeleton-specific configuration."""
@@ -931,6 +620,9 @@ class SkeletonSelfEvolve(BaseSelfEvolve):
         print(f"  Use verifier: {self.use_verifier}")
         print(f"  Skip mutation if consistent: {self.skip_mutation_if_consistent}")
         print(f"  Consistency threshold: {self.consistency_threshold}")
+        print(f"  Only mutate valid: {self.only_mutate_valid}")
+        print(f"  Force mutation: {self.force_mutation}")
+        print(f"  Rollout multiplier: {self.rollout_multiplier}")
         print(f"{'='*60}\n")
 
 
@@ -965,6 +657,11 @@ def skeleton_evolve_loop(
     skip_mutation_if_consistent: bool = True,
     # Execution
     exec_timeout: float = DEFAULT_EXEC_TIMEOUT,
+    # Result-oriented mutation strategy (NEW)
+    only_mutate_valid: bool = True,
+    force_mutation: bool = False,
+    # Over-sampling strategy (NEW)
+    rollout_multiplier: int = 1,
     **dataset_kwargs
 ):
     """
@@ -993,6 +690,9 @@ def skeleton_evolve_loop(
         valid_ratio_threshold: Min ratio of syntax-valid candidates
         skip_mutation_if_consistent: Skip mutation for consistent problems
         exec_timeout: SQL execution timeout
+        only_mutate_valid: Only select valid candidates (syntax_valid AND has_result) for mutation
+        force_mutation: Force mutation even when LLM selects NONE
+        rollout_multiplier: Over-generate N*K candidates when valid <= K//2 (default 1 = no over-sampling)
     """
     evolve = SkeletonSelfEvolve(
         model_name=model_name,
@@ -1005,6 +705,9 @@ def skeleton_evolve_loop(
         valid_ratio_threshold=valid_ratio_threshold,
         skip_mutation_if_consistent=skip_mutation_if_consistent,
         exec_timeout=exec_timeout,
+        only_mutate_valid=only_mutate_valid,
+        force_mutation=force_mutation,
+        rollout_multiplier=rollout_multiplier,
         tp_size=tp_size,
         dtype=dtype,
         seed=seed,

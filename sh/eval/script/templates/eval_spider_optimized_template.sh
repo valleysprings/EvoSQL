@@ -75,6 +75,7 @@ nohup python src/eval/evaluation_spider_post.py \
     --save_dir $SAVE_DIR \
     --mode all_metrics \
     --sampling_num 16 \
+    ${LIMIT:+--limit $LIMIT} \
     >> $LOG_DIR/${MODE}_spider-${MODEL_NAME}-all_metrics.log 2>&1 < /dev/null &
 
 EVAL_PID=$!

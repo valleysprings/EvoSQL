@@ -21,8 +21,8 @@ DISPLAY_NAMES = {
     'qwen3-30b': 'qwen3-30b',
 }
 
-ALGORITHMS = ['grpo', 'drgrpo']
-STEPS = ['step15', 'step30', 'step90']
+ALGORITHMS = ['grpo', 'drgrpo', 'dapo']
+STEPS = ['step15', 'step30']
 
 BASE_DIR = "/mnt/shared-storage-user/zhoujiawei/simple_pj_SQL/SQL-R2"
 

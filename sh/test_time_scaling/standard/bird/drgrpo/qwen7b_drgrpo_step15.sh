@@ -31,20 +31,17 @@ echo "========================================================================"
 mkdir -p "$BASE_DIR" "$EVAL_DIR"
 
 # ============================================================
-# Run experiments
+# Run experiments (use --M-list to load model once!)
 # ============================================================
 echo "PHASE 1: Running experiments..."
-for M in 1 2 4; do
-    echo "Running M=$M, T=4, K=16 (${VERSION})..."
-    python src/self-evolve/run_sql_self_evolve.py \
-        --model "$MODEL_PATH" --dataset "$DATASET" --split dev \
-        --output "${BASE_DIR}/M${M}" $LIMIT_ARG \
-        --K 16 --final-K 16 --M $M --T 4 --context-window 1 \
-        --temperature 0.8 --max-tokens 2048 --tp-size 1 --dtype bfloat16 --seed 42 \
-        $METHOD_ARGS \
-        || { echo "Error in M=$M experiment"; exit 1; }
-    echo "✓ M=$M completed"
-done
+echo "Running M=1,2,4 T=4, K=16 (${VERSION}) - loading model once..."
+python src/self-evolve/run_sql_self_evolve.py \
+    --model "$MODEL_PATH" --dataset "$DATASET" --split dev \
+    --output "${BASE_DIR}" $LIMIT_ARG \
+    --K 16 --final-K 16 --M-list "1,2,4" --T 4 --context-window 1 \
+    --temperature 0.8 --max-tokens 2048 --tp-size 1 --dtype bfloat16 --seed 42 \
+    $METHOD_ARGS \
+    || { echo "Error in experiment"; exit 1; }
 echo "✓ Phase 1 completed"
 
 # ============================================================

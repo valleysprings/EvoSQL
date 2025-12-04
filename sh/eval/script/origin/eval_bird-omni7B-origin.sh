@@ -23,10 +23,13 @@ MODEL_NAME="omni7B"
 ALGO="origin"
 STEP=""
 
-PRED_SQL_PATH="results/birddev-dp-${MODEL_NAME}_origin-generated_sql.json"
+# Optional limit for quick testing
+LIMIT=${LIMIT:-}
+
+PRED_SQL_PATH="eval_tmp/eval_details/one-pass/omni7B/origin/bird/generated_sql.json"
 GROUND_TRUTH_JSON_PATH="data/BIRD/dev.json"
 DB_ROOT_PATH="data/BIRD/database"
-LOG_DIR="eval_res/onepass/bird/origin/omni7B"
+LOG_DIR="logs/eval/onepass/bird/origin/omni7B"
 
 mkdir -p $LOG_DIR
 
@@ -51,9 +54,10 @@ nohup python src/eval/evaluation_bird_post.py \
     --pred $PRED_SQL_PATH \
     --gold $GROUND_TRUTH_JSON_PATH \
     --db_path $DB_ROOT_PATH \
-    --save_dir sh/eval/bird \
+    --save_dir eval_tmp/eval_details/one-pass/omni7B/origin/bird \
     --mode all_metrics \
     --sampling_num 16 \
+    ${LIMIT:+--limit $LIMIT} \
     >> $LOG_DIR/bird-${MODEL_NAME}-all_metrics.log 2>&1 < /dev/null &
 
 EVAL_PID=$!

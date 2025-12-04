@@ -48,6 +48,7 @@ from base import (
     manage_context_window,
     save_checkpoint,
     load_latest_checkpoint,
+    DEFAULT_CONSISTENCY_THRESHOLD,
 )
 from variants import (
     RSASelfEvolve,
@@ -373,64 +374,40 @@ def export_results_to_json(
         db_id = problem.get('db_id', '')
         question = problem.get('question', '')
 
-        # Get all candidates from history
-        candidate_history = problem.get('candidate_history', [])
-        all_candidates = []
-        for candidates in candidate_history:
-            all_candidates.extend(candidates)
+        # Get candidates sorted by confidence (top_k_candidates is already sorted and valid)
+        # Eval system supports variable length - just output all valid candidates
+        all_candidates = problem.get('top_k_candidates', [])
 
-        # If no history, use current candidates
+        # Fallback to candidates if top_k_candidates not available
         if not all_candidates:
-            all_candidates = problem.get('candidates', [])
+            candidates = problem.get('candidates', [])
+            # Sort by confidence if available (higher confidence first)
+            if candidates and isinstance(candidates[0], dict) and 'confidence' in candidates[0]:
+                all_candidates = sorted(candidates, key=lambda x: x.get('confidence', 0), reverse=True)
+            else:
+                all_candidates = candidates
 
-        # Extract SQL from each candidate
-        extracted_sqls = []
+        # Get SQL from each candidate (candidates are already valid SQLs)
+        pred_sqls = []
         for candidate in all_candidates:
-            try:
-                # Handle dict format (V2/V3 style) vs string format (RSA style)
-                if isinstance(candidate, dict):
-                    # V2/V3 stores candidates as dicts with 'sql' or 'raw_response'
-                    candidate_text = candidate.get('raw_response', candidate.get('sql', ''))
-                else:
-                    candidate_text = candidate
+            if isinstance(candidate, dict):
+                # V1/V2/V3 stores candidates as dicts with 'sql' key
+                sql = candidate.get('sql', '')
+            else:
+                # String format - already the SQL
+                sql = candidate if isinstance(candidate, str) else ''
+            if sql:
+                pred_sqls.append(sql)
 
-                if not candidate_text:
-                    extracted_sqls.append("")
-                    continue
-
-                # Simple extraction using regex (same as extract_solution logic)
-                sql_pattern = r'```(?:sql)?\s*(.*?)\s*```'
-                sql_matches = list(re.finditer(sql_pattern, candidate_text, re.DOTALL))
-                if sql_matches:
-                    sql_code = sql_matches[-1].group(1).strip()
-                    extracted_sqls.append(sql_code)
-                else:
-                    # If no SQL block found, try to extract from answer tags
-                    answer_pattern = r'<answer>(.*?)</answer>'
-                    answer_matches = list(re.finditer(answer_pattern, candidate_text, re.DOTALL))
-                    if answer_matches:
-                        answer_text = answer_matches[-1].group(1).strip()
-                        sql_matches2 = list(re.finditer(sql_pattern, answer_text, re.DOTALL))
-                        if sql_matches2:
-                            sql_code = sql_matches2[-1].group(1).strip()
-                            extracted_sqls.append(sql_code)
-                        else:
-                            extracted_sqls.append("")
-                    else:
-                        extracted_sqls.append("")
-            except Exception as e:
-                print(f"Warning: Failed to extract SQL from candidate: {e}")
-                extracted_sqls.append("")
-
-        # Use first valid SQL as the main query
-        query = next((sql for sql in extracted_sqls if sql), "")
+        # Use first SQL as the main query (greedy)
+        query = pred_sqls[0] if pred_sqls else ""
 
         # Build result entry
         result_entry = {
             "db_id": db_id,
             "query": query,
             "question": question,
-            "pred_sqls": extracted_sqls,  # Save EXTRACTED SQLs (not raw responses) for Pass@k evaluation
+            "pred_sqls": pred_sqls,  # All valid SQLs sorted by confidence
         }
 
         # Add gold SQL for debugging (not used in evaluation)
@@ -534,7 +511,8 @@ def main():
     # Self-evolve hyperparameters
     parser.add_argument("--K", type=int, default=8, help="Number of rollouts per iteration (except final)")
     parser.add_argument("--final-K", type=int, default=None, help="Number of rollouts for final iteration (defaults to K if not set, recommend 16 to align with inference)")
-    parser.add_argument("--M", type=int, default=4, help="Number of samples for aggregation")
+    parser.add_argument("--M", type=int, default=4, help="Number of samples for aggregation (ignored if --M-list is provided)")
+    parser.add_argument("--M-list", type=str, default=None, help="Comma-separated list of M values to run in sequence (e.g., '1,2,4'). Loads model once!")
     parser.add_argument("--T", type=int, default=5, help="Number of iterations")
     parser.add_argument("--context-window", type=int, default=1,
                        help="Context window: 1=Markovian, >1=multi-step, -1=full history")
@@ -562,12 +540,22 @@ def main():
                        help="[Skeleton/V3] Disable LLM verifier")
 
     # V3 method specific options
-    parser.add_argument("--consistency-threshold", type=float, default=0.6,
+    parser.add_argument("--consistency-threshold", type=float, default=DEFAULT_CONSISTENCY_THRESHOLD,
                        help="[V3 method] Consistency threshold for skipping mutation (0-1)")
     parser.add_argument("--no-skip-consistent", action="store_true",
                        help="[Skeleton] Don't skip mutation for consistent problems")
     parser.add_argument("--first-round-temperature", type=float, default=None,
                        help="[Skeleton] Temperature for first round (default: same as --temperature)")
+
+    # NEW: Result-oriented mutation strategy
+    parser.add_argument("--only-mutate-valid", action="store_true", default=True,
+                       help="[V3] Only select valid candidates (syntax_valid AND has_result) for mutation base")
+    parser.add_argument("--no-only-mutate-valid", action="store_false", dest="only_mutate_valid",
+                       help="[V3] Allow all candidates (including invalid) for mutation base")
+    parser.add_argument("--force-mutation", action="store_true", default=False,
+                       help="[V3] Force mutation even when LLM selects NONE (use GENERAL target)")
+    parser.add_argument("--rollout-multiplier", type=int, default=1,
+                       help="[V3] Over-generate N*K candidates when valid <= K//2 (default 1 = no over-sampling, recommend 3)")
 
     args = parser.parse_args()
 
@@ -596,6 +584,16 @@ def main():
             'limit': args.limit
         }
 
+    # Parse M values (single or list)
+    if args.M_list:
+        M_values = [int(m.strip()) for m in args.M_list.split(',')]
+        print(f"\n{'='*60}")
+        print(f"Multi-M mode: Running experiments for M = {M_values}")
+        print(f"Model will be loaded ONCE for all M values!")
+        print(f"{'='*60}\n")
+    else:
+        M_values = [args.M]
+
     # Run SQL self-evolve based on method selection
     if args.method == "v1":
         # V1: RSA (Random Sample Aggregation) - baseline
@@ -605,23 +603,30 @@ def main():
 
         from variants.v1_rsa import self_evolve_loop as rsa_loop
 
-        rsa_loop(
-            model_name=args.model,
-            dataset_loader=dataset_loader,
-            output_dir=args.output,
-            data_source=args.dataset,
-            K=args.K,
-            M=args.M,
-            T=args.T,
-            context_window=args.context_window,
-            temperature=args.temperature,
-            max_tokens=args.max_tokens,
-            tp_size=args.tp_size,
-            dtype=args.dtype,
-            seed=args.seed,
-            resume=args.resume,
-            **dataset_kwargs
-        )
+        for M in M_values:
+            output_dir = args.output if len(M_values) == 1 else os.path.join(args.output, f'M{M}')
+            print(f"\n{'#'*60}")
+            print(f"# Running M={M} experiment")
+            print(f"# Output: {output_dir}")
+            print(f"{'#'*60}\n")
+
+            rsa_loop(
+                model_name=args.model,
+                dataset_loader=dataset_loader,
+                output_dir=output_dir,
+                data_source=args.dataset,
+                K=args.K,
+                M=M,
+                T=args.T,
+                context_window=args.context_window,
+                temperature=args.temperature,
+                max_tokens=args.max_tokens,
+                tp_size=args.tp_size,
+                dtype=args.dtype,
+                seed=args.seed,
+                resume=args.resume,
+                **dataset_kwargs
+            )
 
     elif args.method == "v3":
         # V3: Skeleton-based with LLM verifier (recommended)
@@ -629,53 +634,147 @@ def main():
         print(f"Using V3 (Skeleton-based with LLM Verifier) method")
         print(f"{'='*60}\n")
 
-        from variants.v3_skeleton import skeleton_evolve_loop
+        from variants.v3_skeleton import SkeletonSelfEvolve
 
-        skeleton_evolve_loop(
+        # Load model ONCE
+        print("Loading model (will be shared across all M values)...")
+        evolve = SkeletonSelfEvolve(
             model_name=args.model,
-            dataset_loader=dataset_loader,
-            output_dir=args.output,
-            data_source=args.dataset,
-            K=args.K,
-            M=args.M,
-            T=args.T,
-            temperature=args.temperature,
-            max_tokens=args.max_tokens,
+            use_llm_skeleton=args.use_llm_skeleton,
+            use_verifier=args.use_verifier,
+            verifier_temperature=0.1,
+            verifier_max_tokens=64,
+            first_round_temperature=args.first_round_temperature,
+            consistency_threshold=args.consistency_threshold,
+            skip_mutation_if_consistent=not args.no_skip_consistent,
+            exec_timeout=30.0,
+            only_mutate_valid=args.only_mutate_valid,
+            force_mutation=args.force_mutation,
+            rollout_multiplier=args.rollout_multiplier,
             tp_size=args.tp_size,
             dtype=args.dtype,
             seed=args.seed,
-            resume=args.resume,
-            use_llm_skeleton=args.use_llm_skeleton,
-            use_verifier=args.use_verifier,
-            consistency_threshold=args.consistency_threshold,
-            skip_mutation_if_consistent=not args.no_skip_consistent,
-            first_round_temperature=args.first_round_temperature,
-            **dataset_kwargs
         )
+        evolve.setup()  # Load model once
+
+        # Load dataset ONCE
+        print("Loading dataset...")
+        dataset = dataset_loader(**dataset_kwargs)
+
+        # Run experiments for each M value
+        for M in M_values:
+            output_dir = args.output if len(M_values) == 1 else os.path.join(args.output, f'M{M}')
+            print(f"\n{'#'*60}")
+            print(f"# Running M={M} experiment")
+            print(f"# Output: {output_dir}")
+            print(f"{'#'*60}\n")
+
+            # Initialize fresh problems for this M
+            problems = evolve.initialize_problems(dataset)
+
+            # Setup output directories
+            os.makedirs(output_dir, exist_ok=True)
+            checkpoint_dir = os.path.join(output_dir, 'checkpoints')
+            os.makedirs(checkpoint_dir, exist_ok=True)
+
+            # Resume logic
+            start_iter = 0
+            if args.resume:
+                loaded_problems, last_iter = load_latest_checkpoint(checkpoint_dir)
+                if loaded_problems is not None:
+                    problems = loaded_problems
+                    start_iter = last_iter + 1
+                    print(f"Resuming from iteration {start_iter}")
+
+            # Print config
+            evolve.print_config(args.K, M, args.T, args.temperature, args.max_tokens)
+
+            # Main loop
+            for iteration in range(start_iter, args.T):
+                problems = evolve.run_iteration(
+                    problems=problems,
+                    K=args.K,
+                    M=M,
+                    temperature=args.temperature,
+                    max_tokens=args.max_tokens,
+                    iteration=iteration,
+                    T=args.T,
+                    seed=args.seed,
+                )
+                save_checkpoint(problems, checkpoint_dir, iteration)
+
+            # Export results
+            output_json = os.path.join(output_dir, f'{args.dataset}_self_evolve_results.json')
+            evolve.export_results(problems, output_json, args.dataset)
+            print(f"\n✓ M={M} completed, results saved to: {output_dir}")
 
     else:  # v2 (execution-based method)
         print(f"\n{'='*60}")
         print(f"Using V2 (Execution-based Selection) method")
         print(f"{'='*60}\n")
 
-        sql_self_evolve_loop(
+        # Load model ONCE (shared across all M values)
+        print("Loading model (will be shared across all M values)...")
+        evolve = ExecutionBasedSelfEvolve(
             model_name=args.model,
-            dataset_loader=dataset_loader,
-            output_dir=args.output,
-            data_source=args.dataset,
-            K=args.K,
-            final_K=args.final_K,
-            M=args.M,
-            T=args.T,
             context_window=args.context_window,
-            temperature=args.temperature,
-            max_tokens=args.max_tokens,
+            selection_strategy='best_first',
+            exec_timeout=30.0,
             tp_size=args.tp_size,
             dtype=args.dtype,
             seed=args.seed,
-            resume=args.resume,
-            **dataset_kwargs
         )
+        evolve.setup()  # Load model once
+
+        # Load dataset ONCE
+        print("Loading dataset...")
+        dataset = dataset_loader(**dataset_kwargs)
+
+        for M in M_values:
+            output_dir = args.output if len(M_values) == 1 else os.path.join(args.output, f'M{M}')
+            print(f"\n{'#'*60}")
+            print(f"# Running M={M} experiment")
+            print(f"# Output: {output_dir}")
+            print(f"{'#'*60}\n")
+
+            # Initialize fresh problems for this M
+            problems = evolve.initialize_problems(dataset)
+
+            # Setup output directories
+            os.makedirs(output_dir, exist_ok=True)
+            checkpoint_dir = os.path.join(output_dir, 'checkpoints')
+            os.makedirs(checkpoint_dir, exist_ok=True)
+
+            # Resume logic
+            start_iter = 0
+            if args.resume:
+                loaded_problems, last_iter = load_latest_checkpoint(checkpoint_dir)
+                if loaded_problems is not None:
+                    problems = loaded_problems
+                    start_iter = last_iter + 1
+                    print(f"Resuming from iteration {start_iter}")
+
+            # Print config
+            evolve.print_config(args.K, M, args.T, args.temperature, args.max_tokens)
+
+            # Main loop
+            for iteration in range(start_iter, args.T):
+                problems = evolve.run_iteration(
+                    problems=problems,
+                    K=args.K,
+                    M=M,
+                    temperature=args.temperature,
+                    max_tokens=args.max_tokens,
+                    iteration=iteration,
+                    T=args.T,
+                    seed=args.seed,
+                )
+                save_checkpoint(problems, checkpoint_dir, iteration)
+
+            # Export results
+            output_json = os.path.join(output_dir, f'{args.dataset}_self_evolve_results.json')
+            export_results_to_json(problems, output_json, data_source=args.dataset)
+            print(f"\n✓ M={M} completed, results saved to: {output_dir}")
 
 
 if __name__ == "__main__":

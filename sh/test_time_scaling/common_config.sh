@@ -49,8 +49,7 @@ get_method_args() {
             echo "--method v2"
             ;;
         v3)
-            # Default v3: with verifier, consistency check, lower temp for round 0
-            echo "--method v3 --consistency-threshold 0.6 --first-round-temperature 0.6"
+            echo "--method v3 --first-round-temperature 0.6"
             ;;
         v3-fast)
             echo "--method v3 --no-verifier"
@@ -58,9 +57,12 @@ get_method_args() {
         v3-full)
             echo "--method v3 --no-skip-consistent"
             ;;
+        v3-overgen)
+            echo "--method v3 --first-round-temperature 0.6 --rollout-multiplier 4"
+            ;;
         *)
             echo "Unknown VERSION: $VERSION" >&2
-            echo "Valid options: v1, v2, v3, v3-fast, v3-full" >&2
+            echo "Valid options: v1, v2, v3, v3-fast, v3-full, v3-overgen" >&2
             exit 1
             ;;
     esac

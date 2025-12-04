@@ -22,6 +22,7 @@ def parse_option():
     parser.add_argument('--sampling_num', type = int, default = None, help = "Number of samples to use for major voting (e.g., 4, 8, 16)")
     parser.add_argument('--k', type = int, default = None, help = "k value for pass@k evaluation (e.g., 1, 4, 8)")
     parser.add_argument('--save_dir', type = str, default = "bird", help = "Directory to save detailed error analysis files")
+    parser.add_argument('--limit', type = int, default = None, help = "Limit number of samples to evaluate (for quick testing)")
 
     opt = parser.parse_args()
 
@@ -344,12 +345,18 @@ def save_error_details(evaluation_results, pred_file, mode_name, save_dir):
     if failed_details:
         print(f"  - Details: {details_file}")
 
-def run_eval(gold_file, pred_file, db_path, mode, save_pred_sqls, save_dir="bird", num_cpus=32, timeout=60, sampling_num=None, k=None):
+def run_eval(gold_file, pred_file, db_path, mode, save_pred_sqls, save_dir="bird", num_cpus=32, timeout=60, sampling_num=None, k=None, limit=None):
     global evaluation_results
     gold_all = json.load(open(gold_file))
     pred_results = json.load(open(pred_file))
     pred_sql_key = "pred_sqls"
     # pred_sql_key = "responses"
+
+    # Apply limit if specified
+    if limit is not None and limit > 0:
+        gold_all = gold_all[:limit]
+        pred_results = pred_results[:limit]
+        print(f"[INFO] Limited to first {limit} samples")
 
     # Handle partial datasets: match predictions to gold by db_id and question
     # Build a lookup from (db_id, question) -> gold entry
@@ -526,162 +533,238 @@ def run_eval(gold_file, pred_file, db_path, mode, save_pred_sqls, save_dir="bird
         return pass_k_accuracy, pass_k_results
     elif mode == "all_metrics":
         """
-        All-in-one evaluation mode: runs greedy, major_voting, and pass@k for multiple k values
-        using a single execution of all 16 samples to maximize efficiency.
+        All-in-one evaluation mode: runs greedy, major_voting, and pass@k for multiple k values.
+        Supports variable number of candidates per question.
         """
-        total_sampling_num = len(pred_results[0][pred_sql_key])
-        print(f"total_sampling_num: {total_sampling_num}")
+        # Get per-question candidate counts (may vary)
+        per_question_pred_sqls = []
+        per_question_counts = []
+        for pred_data in pred_results:
+            sqls = pred_data[pred_sql_key]
+            per_question_pred_sqls.append(sqls)
+            per_question_counts.append(len(sqls))
 
-        # Default to using all 16 samples
-        if sampling_num is None:
-            sampling_num = min(16, total_sampling_num)
-        else:
-            sampling_num = min(sampling_num, total_sampling_num)
+        min_count = min(per_question_counts)
+        max_count = max(per_question_counts)
+        print(f"Candidates per question: min={min_count}, max={max_count}")
+
+        # Use sampling_num to cap if specified
+        if sampling_num is not None:
+            per_question_pred_sqls = [sqls[:sampling_num] for sqls in per_question_pred_sqls]
+            per_question_counts = [min(c, sampling_num) for c in per_question_counts]
+            min_count = min(per_question_counts)
+            max_count = max(per_question_counts)
 
         print(f"\n{'='*80}")
-        print(f"Running ALL METRICS evaluation with sampling_num={sampling_num}")
+        print(f"Running ALL METRICS evaluation")
         print(f"This will compute: greedy, major_voting(4,8,16), pass@k(1,4,8,16)")
         print(f"{'='*80}\n")
 
         # Prepare data structures
         db_files_single = [os.path.join(db_path, data["db_id"], data["db_id"] + ".sqlite") for data in gold]
-        db_files_repeated = []
-        for gold_data in gold:
-            db_files_repeated.extend([os.path.join(db_path, gold_data["db_id"], gold_data["db_id"] + ".sqlite")] * sampling_num)
 
+        # Flatten all predictions with variable lengths
+        db_files_all = []
         pred_sqls_all = []
-        for pred_data in pred_results:
-            pred_sqls_all.extend(pred_data[pred_sql_key][:sampling_num])
+        question_boundaries = [0]  # Start indices for each question
+        for q_idx, (gold_data, sqls) in enumerate(zip(gold, per_question_pred_sqls)):
+            db_file = os.path.join(db_path, gold_data["db_id"], gold_data["db_id"] + ".sqlite")
+            db_files_all.extend([db_file] * len(sqls))
+            pred_sqls_all.extend(sqls)
+            question_boundaries.append(question_boundaries[-1] + len(sqls))
 
-        per_question_pred_sqls = []
-        for pred_data in pred_results:
-            per_question_pred_sqls.append(pred_data[pred_sql_key][:sampling_num])
-
-        # Execute all SQLs once and cache results
-        print(f"\n[1/3] Executing all {len(pred_sqls_all)} SQL queries in parallel...")
+        # Execute all pred SQLs once and cache results
+        print(f"\n[1/3] Executing all {len(pred_sqls_all)} pred SQL queries in parallel...")
         global execution_results
         execution_results = []
-        execute_sqls_parallel(db_files_repeated, pred_sqls_all, num_cpus=num_cpus, timeout=timeout)
+        execute_sqls_parallel(db_files_all, pred_sqls_all, num_cpus=num_cpus, timeout=timeout)
         execution_results = sorted(execution_results, key=lambda x:x['data_idx'])
-        print(f"Completed {len(execution_results)} executions")
+        print(f"Completed {len(execution_results)} pred SQL executions")
 
-        # Store execution results for reuse
-        cached_execution_results = execution_results.copy()
+        # Organize pred execution results by question
+        per_question_exec_results = []
+        for q_idx in range(len(gold)):
+            start = question_boundaries[q_idx]
+            end = question_boundaries[q_idx + 1]
+            per_question_exec_results.append(execution_results[start:end])
+
+        # Execute gold SQLs once (for both major voting and pass@k)
+        print("Executing gold SQLs...")
+        execution_results = []
+        execute_sqls_parallel(db_files_single, ground_truth_sqls, num_cpus=num_cpus, timeout=timeout)
+        gold_exec_results = sorted(execution_results, key=lambda x:x['data_idx'])
+        print(f"Completed {len(gold_exec_results)} gold SQL executions")
+
+        # Build per-question correctness: compare each pred result with gold result
+        # pred_sqls are already top-k valid, so per_question_counts IS the valid count
+        per_question_correctness = []
+        for q_idx in range(len(gold)):
+            gold_result = gold_exec_results[q_idx].get("query_result") if gold_exec_results[q_idx].get("valid") else None
+            pred_results_q = per_question_exec_results[q_idx]
+            correctness_list = []
+            for pred_res in pred_results_q:
+                if pred_res.get("valid") and gold_result is not None:
+                    is_correct = pred_res.get("query_result") == gold_result
+                else:
+                    is_correct = False
+                correctness_list.append(is_correct)
+            per_question_correctness.append(correctness_list)
 
         results_summary = {}
 
         # 1. Greedy Search (first SQL of each question)
         print(f"\n[2/3] Computing Greedy Search accuracy...")
-        pred_sqls_greedy = [per_question_pred_sqls[i][0] for i in range(len(per_question_pred_sqls))]
-        evaluation_results = []
-        evaluate_sqls_parallel(db_files_single, questions, pred_sqls_greedy, ground_truth_sqls, num_cpus=num_cpus, timeout=timeout)
-        evaluation_results = sorted(evaluation_results, key=lambda x:x['question_id'])
-        greedy_accuracy = sum(res["correctness"] for res in evaluation_results) / len(evaluation_results)
+        greedy_correct = sum(1 for q_idx in range(len(gold)) if per_question_correctness[q_idx] and per_question_correctness[q_idx][0])
+        greedy_accuracy = greedy_correct / len(gold)
         results_summary['greedy'] = greedy_accuracy
         print(f"✓ Greedy Search Accuracy: {greedy_accuracy:.4f} ({greedy_accuracy*100:.2f}%)")
 
         # Save greedy search error details
-        save_error_details(evaluation_results, pred_file, "greedy_search", save_dir)
+        greedy_evaluation_results = []
+        for q_idx in range(len(gold)):
+            greedy_evaluation_results.append({
+                "question_id": q_idx,
+                "question": questions[q_idx],
+                "ground_truth": ground_truth_sqls[q_idx],
+                "pred_sql": per_question_pred_sqls[q_idx][0] if per_question_pred_sqls[q_idx] else "",
+                "db_file": db_files_single[q_idx],
+                "correctness": 1 if (per_question_correctness[q_idx] and per_question_correctness[q_idx][0]) else 0
+            })
+        save_error_details(greedy_evaluation_results, pred_file, "greedy_search", save_dir)
 
         # 2. Major Voting for k=[4, 8, 16]
+        # pred_sqls are already top-k valid candidates sorted by confidence
         print(f"\n[2/3] Computing Major Voting for k=4,8,16...")
         for k_val in [4, 8, 16]:
-            if k_val > sampling_num:
-                continue
-            execution_results = cached_execution_results.copy()
+            mj_pred_exec_results = []  # Store the execution result of selected SQL
+            n_capped = 0  # Count questions using fewer than k_val candidates
 
-            # Extract top-k results for each question
-            k_db_files = []
-            k_pred_sqls = []
             for q_idx in range(len(gold)):
-                start_idx = q_idx * sampling_num
-                k_db_files.extend(db_files_repeated[start_idx:start_idx + k_val])
-                k_pred_sqls.extend(pred_sqls_all[start_idx:start_idx + k_val])
+                actual_k = min(k_val, per_question_counts[q_idx])
+                if actual_k < k_val:
+                    n_capped += 1
 
-            # Reuse cached execution results for top-k
-            k_execution_results = []
-            for q_idx in range(len(gold)):
-                start_idx = q_idx * sampling_num
-                k_execution_results.extend(cached_execution_results[start_idx:start_idx + k_val])
+                # Get top-k execution results
+                exec_results = per_question_exec_results[q_idx][:actual_k]
+                valid_results = [res for res in exec_results if res.get("valid", False)]
 
-            execution_results = k_execution_results
-
-            # Perform major voting
-            mj_pred_sqls = []
-            for result_idx in range(0, len(execution_results), k_val):
-                major_voting_counting = dict()
-                execution_results_of_one_sample = execution_results[result_idx: result_idx + k_val]
-
-                if sum([res["valid"] for res in execution_results_of_one_sample]) == 0:
-                    mj_pred_sql = random.choice(execution_results_of_one_sample)["sql"]
-                    mj_pred_sqls.append(mj_pred_sql)
-                    continue
-
-                for res in execution_results_of_one_sample:
-                    if res["valid"] == 1:
-                        if res["query_result"] in major_voting_counting:
-                            major_voting_counting[res["query_result"]]["votes"] += 1
+                if not valid_results:
+                    # No valid results
+                    mj_exec_result = None
+                else:
+                    # Perform major voting on valid results
+                    major_voting_counting = dict()
+                    for res in valid_results:
+                        result_key = res.get("query_result")  # Use actual result for comparison
+                        if result_key in major_voting_counting:
+                            major_voting_counting[result_key]["votes"] += 1
                         else:
-                            major_voting_counting[res["query_result"]] = {"votes": 1, "sql": res["sql"]}
+                            major_voting_counting[result_key] = {"votes": 1, "sql": res["sql"], "result": result_key}
+                    major_vote = max(major_voting_counting.values(), key=lambda x: x["votes"])
+                    mj_exec_result = major_vote["result"]
 
-                major_vote = max(major_voting_counting.values(), key=lambda x: x["votes"])
-                mj_pred_sqls.append(major_vote["sql"])
+                mj_pred_exec_results.append(mj_exec_result)
 
-            # Evaluate major voting results
-            evaluation_results = []
-            evaluate_sqls_parallel(db_files_single, questions, mj_pred_sqls, ground_truth_sqls, num_cpus=num_cpus, timeout=timeout)
-            evaluation_results = sorted(evaluation_results, key=lambda x:x['question_id'])
-            mv_accuracy = sum(res["correctness"] for res in evaluation_results) / len(evaluation_results)
+            # Evaluate major voting results using cached gold results
+            mj_evaluation_results = []
+            correct_count = 0
+            for q_idx in range(len(gold)):
+                gold_result = gold_exec_results[q_idx].get("query_result") if gold_exec_results[q_idx].get("valid") else None
+                mj_result = mj_pred_exec_results[q_idx]
+                if mj_result is not None and gold_result is not None:
+                    correctness = 1 if mj_result == gold_result else 0
+                else:
+                    correctness = 0
+                if correctness:
+                    correct_count += 1
+                mj_evaluation_results.append({
+                    "question_id": q_idx,
+                    "question": questions[q_idx],
+                    "ground_truth": ground_truth_sqls[q_idx],
+                    "pred_sql": per_question_pred_sqls[q_idx][0] if per_question_pred_sqls[q_idx] else "",
+                    "db_file": db_files_single[q_idx],
+                    "correctness": correctness
+                })
+
+            mv_accuracy = correct_count / len(gold)
             results_summary[f'major_voting_{k_val}'] = mv_accuracy
-            print(f"✓ Major Voting (k={k_val:2d}) Accuracy: {mv_accuracy:.4f} ({mv_accuracy*100:.2f}%)")
+            if n_capped > 0:
+                print(f"✓ Major Voting (k={k_val:2d}) Accuracy: {mv_accuracy:.4f} ({mv_accuracy*100:.2f}%) [{n_capped} questions used fewer valid samples]")
+            else:
+                print(f"✓ Major Voting (k={k_val:2d}) Accuracy: {mv_accuracy:.4f} ({mv_accuracy*100:.2f}%)")
 
             # Save major voting error details
-            save_error_details(evaluation_results, pred_file, f"major_voting_{k_val}", save_dir)
+            save_error_details(mj_evaluation_results, pred_file, f"major_voting_{k_val}", save_dir)
 
         # 3. Pass@k for k=[1, 4, 8, 16]
+        # Using cached correctness computed above
         print(f"\n[3/3] Computing Pass@k for k=1,4,8,16...")
+
         for k_val in [1, 4, 8, 16]:
-            if k_val > sampling_num:
-                continue
+            n_capped = 0
+            q_passed = {}
 
-            pass_k_results, pass_k_accuracy = pass_at_k_evaluation(
-                db_files_single, questions, per_question_pred_sqls, ground_truth_sqls,
-                sampling_num, k_val, num_cpus=num_cpus, timeout=timeout
-            )
+            for q_idx in range(len(gold)):
+                actual_k = min(k_val, per_question_counts[q_idx])
+                if actual_k < k_val:
+                    n_capped += 1
+
+                # Check if any of top-k predictions is correct
+                k_correctness = per_question_correctness[q_idx][:actual_k]
+                q_passed[q_idx] = any(k_correctness)
+
+            passed_count = sum(q_passed.values())
+            pass_k_accuracy = passed_count / len(gold)
             results_summary[f'pass_at_{k_val}'] = pass_k_accuracy
-            print(f"✓ Pass@{k_val:2d} Accuracy: {pass_k_accuracy:.4f} ({pass_k_accuracy*100:.2f}%)")
+            if n_capped > 0:
+                print(f"✓ Pass@{k_val:2d} Accuracy: {pass_k_accuracy:.4f} ({pass_k_accuracy*100:.2f}%) [{n_capped} questions used fewer samples]")
+            else:
+                print(f"✓ Pass@{k_val:2d} Accuracy: {pass_k_accuracy:.4f} ({pass_k_accuracy*100:.2f}%)")
 
-            # Convert pass@k results to evaluation_results format for error detail saving
-            # For pass@k, we save the first prediction as the representative prediction
+            # Build pass_k_evaluation_results for error saving
             pass_k_evaluation_results = []
-            for idx, result in enumerate(pass_k_results):
+            for q_idx in range(len(gold)):
                 pass_k_evaluation_results.append({
-                    "question_id": idx,
-                    "question": result["question"],
-                    "ground_truth": ground_truth_sqls[idx],
-                    "pred_sql": result["k_predictions"][0] if result["k_predictions"] else "No SQL",
-                    "db_file": db_files_single[idx],
-                    "correctness": 1 if result["passed"] else 0
+                    "question_id": q_idx,
+                    "question": questions[q_idx],
+                    "ground_truth": ground_truth_sqls[q_idx],
+                    "pred_sql": per_question_pred_sqls[q_idx][0],
+                    "db_file": db_files_single[q_idx],
+                    "correctness": 1 if q_passed[q_idx] else 0
                 })
 
             # Save pass@k error details
             save_error_details(pass_k_evaluation_results, pred_file, f"pass_at_{k_val}", save_dir)
 
+        # Build list of questions with less than K candidates for each K (for info)
+        less_than_k_info = {}
+        for k_val in [4, 8, 16]:
+            less_than_k = [(i, per_question_counts[i]) for i in range(len(gold)) if per_question_counts[i] < k_val]
+            less_than_k_info[k_val] = len(less_than_k)
+
         # Print final summary
         print(f"\n{'='*80}")
-        print(f"FINAL RESULTS SUMMARY (sampling_num={sampling_num})")
+        print(f"FINAL RESULTS SUMMARY (candidates: min={min_count}, max={max_count})")
         print(f"{'='*80}")
         print(f"Greedy Search:        {results_summary['greedy']:.4f} ({results_summary['greedy']*100:.2f}%)")
         print(f"-"*80)
         for k_val in [4, 8, 16]:
             if f'major_voting_{k_val}' in results_summary:
                 acc = results_summary[f'major_voting_{k_val}']
-                print(f"Major Voting (k={k_val:2d}):  {acc:.4f} ({acc*100:.2f}%)")
+                n_capped = less_than_k_info[k_val]
+                if n_capped > 0:
+                    print(f"Major Voting (k={k_val:2d}):  {acc:.4f} ({acc*100:.2f}%) [{n_capped} questions used fewer samples]")
+                else:
+                    print(f"Major Voting (k={k_val:2d}):  {acc:.4f} ({acc*100:.2f}%)")
         print(f"-"*80)
         for k_val in [1, 4, 8, 16]:
             if f'pass_at_{k_val}' in results_summary:
                 acc = results_summary[f'pass_at_{k_val}']
-                print(f"Pass@{k_val:2d}:              {acc:.4f} ({acc*100:.2f}%)")
+                n_capped = less_than_k_info.get(k_val, 0)
+                if n_capped > 0:
+                    print(f"Pass@{k_val:2d}:              {acc:.4f} ({acc*100:.2f}%) [{n_capped} questions used fewer samples]")
+                else:
+                    print(f"Pass@{k_val:2d}:              {acc:.4f} ({acc*100:.2f}%)")
         print(f"{'='*80}\n")
 
         # Save summary to file
@@ -689,7 +772,7 @@ def run_eval(gold_file, pred_file, db_path, mode, save_pred_sqls, save_dir="bird
         with open(summary_file, 'w') as f:
             f.write(f"ALL METRICS EVALUATION SUMMARY\n")
             f.write(f"{'='*80}\n")
-            f.write(f"Sampling number: {sampling_num}\n")
+            f.write(f"Candidates per question: min={min_count}, max={max_count}\n")
             f.write(f"Total questions: {len(gold)}\n")
             f.write(f"{'='*80}\n\n")
             f.write(f"Greedy Search:        {results_summary['greedy']:.4f} ({results_summary['greedy']*100:.2f}%)\n")
@@ -697,12 +780,34 @@ def run_eval(gold_file, pred_file, db_path, mode, save_pred_sqls, save_dir="bird
             for k_val in [4, 8, 16]:
                 if f'major_voting_{k_val}' in results_summary:
                     acc = results_summary[f'major_voting_{k_val}']
-                    f.write(f"  k={k_val:2d}:  {acc:.4f} ({acc*100:.2f}%)\n")
+                    n_capped = less_than_k_info[k_val]
+                    if n_capped > 0:
+                        f.write(f"  k={k_val:2d}:  {acc:.4f} ({acc*100:.2f}%) [{n_capped} questions used fewer samples]\n")
+                    else:
+                        f.write(f"  k={k_val:2d}:  {acc:.4f} ({acc*100:.2f}%)\n")
             f.write(f"\nPass@k:\n")
             for k_val in [1, 4, 8, 16]:
                 if f'pass_at_{k_val}' in results_summary:
                     acc = results_summary[f'pass_at_{k_val}']
-                    f.write(f"  k={k_val:2d}:  {acc:.4f} ({acc*100:.2f}%)\n")
+                    n_capped = less_than_k_info.get(k_val, 0)
+                    if n_capped > 0:
+                        f.write(f"  k={k_val:2d}:  {acc:.4f} ({acc*100:.2f}%) [{n_capped} questions used fewer samples]\n")
+                    else:
+                        f.write(f"  k={k_val:2d}:  {acc:.4f} ({acc*100:.2f}%)\n")
+
+            # Add detailed list of questions with less than K candidates
+            f.write(f"\n{'='*80}\n")
+            f.write(f"Questions with less than K candidates:\n")
+            f.write(f"{'='*80}\n")
+            for k_val in [4, 8, 16]:
+                less_than = [(i, per_question_counts[i]) for i in range(len(gold)) if per_question_counts[i] < k_val]
+                if less_than:
+                    f.write(f"\nLess than {k_val} candidates ({len(less_than)} questions):\n")
+                    for q_idx, count in less_than:
+                        db_id = gold[q_idx].get('db_id', 'unknown')
+                        f.write(f"  [{q_idx}] {db_id}: {count} candidates\n")
+                else:
+                    f.write(f"\nLess than {k_val} candidates: None\n")
 
         print(f"Summary saved to: {summary_file}\n")
 
@@ -718,8 +823,9 @@ if __name__ == "__main__":
     print(f"Sampling num: {opt.sampling_num}")
     print(f"k: {opt.k}")
     print(f"Save dir: {opt.save_dir}")
+    print(f"Limit: {opt.limit}")
 
     # Flush output immediately for logging
     sys.stdout.flush()
 
-    run_eval(opt.gold, opt.pred, opt.db_path, opt.mode, False, save_dir=opt.save_dir, num_cpus=32, timeout=60, sampling_num=opt.sampling_num, k=opt.k)
+    run_eval(opt.gold, opt.pred, opt.db_path, opt.mode, False, save_dir=opt.save_dir, num_cpus=32, timeout=60, sampling_num=opt.sampling_num, k=opt.k, limit=opt.limit)

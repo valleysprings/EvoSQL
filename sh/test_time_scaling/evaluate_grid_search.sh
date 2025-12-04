@@ -126,11 +126,9 @@ results = []
 for prob_idx, (problem, orig) in enumerate(zip(problems, original)):
     final_cands = []
 
-    # Priority 1: top_k_candidates (V3 Skeleton - MUST exist for V3)
+    # Priority 1: top_k_candidates (V3 Skeleton)
     if problem.get('top_k_candidates'):
         final_cands = problem.get('top_k_candidates', [])
-        assert len(final_cands) == TARGET_K, \
-            f"Problem {prob_idx}: top_k_candidates has {len(final_cands)} candidates, expected {TARGET_K}"
 
     # Priority 2: Direct candidates field (RSA, V2)
     if not final_cands:
@@ -156,9 +154,10 @@ for prob_idx, (problem, orig) in enumerate(zip(problems, original)):
                 )
             final_cands = all_candidates[:TARGET_K]
 
-    # Assert we have exactly TARGET_K candidates
-    assert len(final_cands) == TARGET_K, \
-        f"Problem {prob_idx}: has {len(final_cands)} candidates, expected {TARGET_K}"
+    # Pad with duplicates if we have fewer than TARGET_K candidates
+    # Note: Do NOT pad - evaluation will use all available candidates
+    # pass@K will be computed using the available rollouts only
+    assert final_cands, f"Problem {prob_idx}: no candidates found - this should not happen!"
 
     # Extract SQL from candidates
     extracted = []
@@ -183,10 +182,18 @@ for prob_idx, (problem, orig) in enumerate(zip(problems, original)):
 with open(output_file, 'w', encoding='utf-8') as f:
     json.dump(results, f, indent=2, ensure_ascii=False)
 
-print(f"✓ Extracted {len(results)} results with {len(results[0]['pred_sqls']) if results else 0} candidates each")
+# Print summary with min/max candidates
+if results:
+    n_cands = [len(r['pred_sqls']) for r in results]
+    print(f"✓ Extracted {len(results)} results (candidates per problem: min={min(n_cands)}, max={max(n_cands)})")
 PYTHON_SCRIPT
 
 chmod +x /tmp/extract_checkpoint.py
+
+# Set PYTHONPATH to include the self-evolve module for pickle deserialization
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+export PYTHONPATH="${PROJECT_ROOT}/src/self-evolve:${PROJECT_ROOT}/src:${PYTHONPATH:-}"
 
 # Extract T=1,2,3,4 from checkpoints for each M
 for M in 1 2 4; do
