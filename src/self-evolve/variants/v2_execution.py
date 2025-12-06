@@ -35,6 +35,7 @@ class ExecutionBasedSelfEvolve(BaseSelfEvolve):
         context_window: int = 1,
         selection_strategy: str = 'best_first',
         exec_timeout: float = 30.0,
+        first_round_temperature: float = None,
         **kwargs
     ):
         """
@@ -45,12 +46,14 @@ class ExecutionBasedSelfEvolve(BaseSelfEvolve):
             context_window: Context window size
             selection_strategy: 'best_first' or 'diverse'
             exec_timeout: SQL execution timeout
+            first_round_temperature: Temperature for round 0 (None = use default)
             **kwargs: Additional args
         """
         super().__init__(model_name, **kwargs)
         self.context_window = context_window
         self.selection_strategy = selection_strategy
         self.exec_timeout = exec_timeout
+        self.first_round_temperature = first_round_temperature
 
     def build_prompt(
         self,
@@ -179,6 +182,9 @@ class ExecutionBasedSelfEvolve(BaseSelfEvolve):
         seed = kwargs.get('seed', self.seed) + iteration
         random.seed(seed)
 
+        # Use first_round_temperature for round 0
+        round_temp = self.first_round_temperature if (iteration == 0 and self.first_round_temperature) else temperature
+
         if iteration == 0:
             # Round 0: Simple elicit, generate K candidates
             requests = []
@@ -190,8 +196,8 @@ class ExecutionBasedSelfEvolve(BaseSelfEvolve):
             print(requests[0][:2000] + "..." if len(requests[0]) > 2000 else requests[0])
             print("=" * 50)
 
-            print(f"Generating {K} candidates...")
-            all_responses = self.generate_candidates(requests, K, temperature, max_tokens)
+            print(f"Generating {K} candidates (temp={round_temp})...")
+            all_responses = self.generate_candidates(requests, K, round_temp, max_tokens)
 
             print("\n=== First response example ===")
             print(all_responses[0][0][:1000] + "..." if len(all_responses[0][0]) > 1000 else all_responses[0][0])
@@ -204,6 +210,9 @@ class ExecutionBasedSelfEvolve(BaseSelfEvolve):
                 new_history = self.manage_history(old_history, new_candidates, self.context_window)
                 problem['candidate_history'] = new_history
                 problem['candidates'] = responses
+
+            # Execute all candidates and attach exec_info for fast eval
+            self._execute_and_attach_exec_info(problems)
 
         else:
             # Round 1+: Execute, then K//M prompts, each samples M from successful pool
@@ -329,7 +338,63 @@ class ExecutionBasedSelfEvolve(BaseSelfEvolve):
 
             print(f"✓ Generated {sum(len(r) for r in problem_responses.values())} total candidates")
 
+            # Execute all candidates and attach exec_info for fast eval
+            self._execute_and_attach_exec_info(problems)
+
         return problems
+
+    def _execute_and_attach_exec_info(self, problems: List[Dict]):
+        """
+        Execute all candidates in candidate_history and attach exec_info.
+        This enables fast evaluation without re-executing SQL.
+        """
+        print(f"[CPU] Executing candidates to attach exec_info...")
+        for problem in tqdm(problems, desc="Attaching exec_info"):
+            candidate_history = problem.get('candidate_history', [])
+            if not candidate_history:
+                continue
+
+            db_path = problem.get('db_path')
+            if not db_path or not os.path.exists(db_path):
+                # No db_path, add dummy exec_info
+                for round_cands in candidate_history:
+                    for cand in round_cands:
+                        if isinstance(cand, dict) and 'exec_info' not in cand:
+                            cand['exec_info'] = {
+                                'syntax_valid': True,
+                                'has_result': True,
+                                'num_rows': -1
+                            }
+                continue
+
+            # Collect candidates that need exec_info
+            all_candidates = self.flatten_history(candidate_history)
+            needs_exec = []
+            needs_exec_indices = []
+
+            for i, cand in enumerate(all_candidates):
+                if isinstance(cand, dict) and 'exec_info' not in cand:
+                    needs_exec.append(cand)
+                    needs_exec_indices.append(i)
+
+            if not needs_exec:
+                continue
+
+            # Extract SQL and execute
+            raw_sqls = []
+            for cand in needs_exec:
+                sql_text = cand.get('sql', cand.get('raw_response', ''))
+                extracted = self.extract_sql(sql_text)
+                raw_sqls.append(extracted)
+
+            exec_results = self.execute_parallel(
+                raw_sqls, db_path,
+                timeout=self.exec_timeout
+            )
+
+            # Attach exec_info back to candidates
+            for cand, exec_info in zip(needs_exec, exec_results):
+                cand['exec_info'] = exec_info
 
     def print_config(self, K: int, M: int, T: int, temperature: float, max_tokens: int):
         """Print V2-specific configuration."""
@@ -341,57 +406,8 @@ class ExecutionBasedSelfEvolve(BaseSelfEvolve):
         print(f"  T (total iterations): {T}")
         print(f"  Context window: {self.context_window}")
         print(f"  Temperature: {temperature}")
+        if self.first_round_temperature is not None:
+            print(f"  First round temperature: {self.first_round_temperature}")
         print(f"  Selection strategy: {self.selection_strategy}")
         print(f"  Exec timeout: {self.exec_timeout}s")
         print(f"{'='*60}\n")
-
-
-# Convenience function for backward compatibility
-def self_evolve_loop_v2(
-    model_name: str,
-    dataset_loader,
-    output_dir: str,
-    K: int = 8,
-    M: int = 4,
-    T: int = 5,
-    context_window: int = 1,
-    temperature: float = 1.0,
-    max_tokens: int = 2048,
-    tp_size: int = 4,
-    dtype: str = "bfloat16",
-    seed: int = 1234,
-    resume: bool = False,
-    selection_strategy: str = 'best_first',
-    exec_timeout: float = 30.0,
-    **dataset_kwargs
-):
-    """
-    Run V2 self-evolve loop.
-
-    Backward-compatible wrapper.
-    """
-    evolve = ExecutionBasedSelfEvolve(
-        model_name=model_name,
-        context_window=context_window,
-        selection_strategy=selection_strategy,
-        exec_timeout=exec_timeout,
-        tp_size=tp_size,
-        dtype=dtype,
-        seed=seed,
-    )
-
-    return evolve.evolve_loop(
-        dataset_loader=dataset_loader,
-        output_dir=output_dir,
-        K=K,
-        M=M,
-        T=T,
-        temperature=temperature,
-        max_tokens=max_tokens,
-        resume=resume,
-        **dataset_kwargs
-    )
-
-
-# Alias for compatibility
-self_evolve_loop = self_evolve_loop_v2

@@ -9,7 +9,7 @@ set -e
 # Usage: bash run_spider_origin.sh [v1|v2|v3]
 VERSION=${1:-${VERSION:-v3}}
 DELAY=${DELAY:-0}
-LIMIT=${LIMIT:-100}
+LIMIT=${LIMIT:-0}
 export VERSION LIMIT
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -50,13 +50,9 @@ from base import (
     load_latest_checkpoint,
     DEFAULT_CONSISTENCY_THRESHOLD,
 )
-from variants import (
-    RSASelfEvolve,
-    ExecutionBasedSelfEvolve,
-    SkeletonSelfEvolve,
-)
-from variants.v1_rsa import self_evolve_loop
-from variants.v2_execution import self_evolve_loop_v2
+from variants.v1_rsa import RSASelfEvolve
+from variants.v2_execution import ExecutionBasedSelfEvolve
+from variants.v3_skeleton import SkeletonSelfEvolve
 
 # Import dataset preparation utilities
 from utils.prepare_input_seq import get_input_seq
@@ -353,141 +349,6 @@ def evaluate_sql_iteration(
     }
 
 
-# ========== Export Functions ==========
-
-def export_results_to_json(
-    problems: List[Dict],
-    output_file: str,
-    data_source: str = 'spider',
-) -> None:
-    """
-    Export final results to standard JSON format for evaluation.
-
-    Args:
-        problems: List of problems with candidates
-        output_file: Output JSON file path
-        data_source: Dataset name ('spider' or 'bird')
-    """
-    results = []
-
-    for problem in problems:
-        db_id = problem.get('db_id', '')
-        question = problem.get('question', '')
-
-        # Get candidates sorted by confidence (top_k_candidates is already sorted and valid)
-        # Eval system supports variable length - just output all valid candidates
-        all_candidates = problem.get('top_k_candidates', [])
-
-        # Fallback to candidates if top_k_candidates not available
-        if not all_candidates:
-            candidates = problem.get('candidates', [])
-            # Sort by confidence if available (higher confidence first)
-            if candidates and isinstance(candidates[0], dict) and 'confidence' in candidates[0]:
-                all_candidates = sorted(candidates, key=lambda x: x.get('confidence', 0), reverse=True)
-            else:
-                all_candidates = candidates
-
-        # Get SQL from each candidate (candidates are already valid SQLs)
-        pred_sqls = []
-        for candidate in all_candidates:
-            if isinstance(candidate, dict):
-                # V1/V2/V3 stores candidates as dicts with 'sql' key
-                sql = candidate.get('sql', '')
-            else:
-                # String format - already the SQL
-                sql = candidate if isinstance(candidate, str) else ''
-            if sql:
-                pred_sqls.append(sql)
-
-        # Use first SQL as the main query (greedy)
-        query = pred_sqls[0] if pred_sqls else ""
-
-        # Build result entry
-        result_entry = {
-            "db_id": db_id,
-            "query": query,
-            "question": question,
-            "pred_sqls": pred_sqls,  # All valid SQLs sorted by confidence
-        }
-
-        # Add gold SQL for debugging (not used in evaluation)
-        if 'gold_sql' in problem:
-            result_entry['gold_sql'] = problem['gold_sql']
-
-        results.append(result_entry)
-
-    # Save to JSON
-    with open(output_file, 'w', encoding='utf-8') as f:
-        json.dump(results, f, indent=2, ensure_ascii=False)
-
-    print(f"Exported {len(results)} results to: {output_file}")
-
-
-# ========== Custom SQL Self-Evolve Loop ==========
-
-def sql_self_evolve_loop(
-    model_name: str,
-    dataset_loader,
-    output_dir: str,
-    data_source: str = 'spider',  # Dataset name for evaluation
-    K: int = 8,
-    M: int = 4,
-    T: int = 5,
-    final_K: int = None,  # Final iteration K (defaults to K if not specified)
-    context_window: int = 1,
-    temperature: float = 1.0,
-    max_tokens: int = 2048,
-    tp_size: int = 4,
-    dtype: str = "bfloat16",
-    seed: int = 1234,
-    resume: bool = False,
-    **dataset_kwargs
-):
-    """
-    SQL-specific self-evolve loop.
-
-    Uses ExecutionBasedSelfEvolve (V2) with SQL-specific configurations.
-    Note: Evaluation is handled externally by evaluate_grid_search.sh
-    """
-    # Use the refactored ExecutionBasedSelfEvolve class
-    evolve = ExecutionBasedSelfEvolve(
-        model_name=model_name,
-        context_window=context_window,
-        selection_strategy='best_first',
-        exec_timeout=30.0,
-        tp_size=tp_size,
-        dtype=dtype,
-        seed=seed,
-    )
-
-    # Run the evolve loop
-    problems = evolve.evolve_loop(
-        dataset_loader=dataset_loader,
-        output_dir=output_dir,
-        data_source=data_source,
-        K=K,
-        M=M,
-        T=T,
-        temperature=temperature,
-        max_tokens=max_tokens,
-        resume=resume,
-        **dataset_kwargs
-    )
-
-    # Export final results to standard JSON format
-    output_json = os.path.join(output_dir, f'{data_source}_self_evolve_results.json')
-    export_results_to_json(problems, output_json, data_source=data_source)
-
-    # Print results location (evaluation handled externally by evaluate_grid_search.sh)
-    print(f"\n{'='*60}")
-    print(f"Results saved to: {output_dir}")
-    print(f"  - Checkpoints: {os.path.join(output_dir, 'checkpoints')}")
-    print(f"  - Predictions: {output_json}")
-    print(f"{'='*60}\n")
-
-    return problems
-
-
 def main():
     parser = argparse.ArgumentParser(description="Self-Evolve for SQL Generation")
 
@@ -545,7 +406,7 @@ def main():
     parser.add_argument("--no-skip-consistent", action="store_true",
                        help="[Skeleton] Don't skip mutation for consistent problems")
     parser.add_argument("--first-round-temperature", type=float, default=None,
-                       help="[Skeleton] Temperature for first round (default: same as --temperature)")
+                       help="Temperature for first round (default: same as --temperature)")
 
     # NEW: Result-oriented mutation strategy
     parser.add_argument("--only-mutate-valid", action="store_true", default=True,
@@ -601,7 +462,21 @@ def main():
         print(f"Using V1 (Random Sample Aggregation) method")
         print(f"{'='*60}\n")
 
-        from variants.v1_rsa import self_evolve_loop as rsa_loop
+        # Load model ONCE (shared across all M values)
+        print("Loading model (will be shared across all M values)...")
+        evolve = RSASelfEvolve(
+            model_name=args.model,
+            context_window=args.context_window,
+            first_round_temperature=args.first_round_temperature,
+            tp_size=args.tp_size,
+            dtype=args.dtype,
+            seed=args.seed,
+        )
+        evolve.setup()  # Load model once
+
+        # Load dataset ONCE
+        print("Loading dataset...")
+        dataset = dataset_loader(**dataset_kwargs)
 
         for M in M_values:
             output_dir = args.output if len(M_values) == 1 else os.path.join(args.output, f'M{M}')
@@ -610,31 +485,50 @@ def main():
             print(f"# Output: {output_dir}")
             print(f"{'#'*60}\n")
 
-            rsa_loop(
-                model_name=args.model,
-                dataset_loader=dataset_loader,
-                output_dir=output_dir,
-                data_source=args.dataset,
-                K=args.K,
-                M=M,
-                T=args.T,
-                context_window=args.context_window,
-                temperature=args.temperature,
-                max_tokens=args.max_tokens,
-                tp_size=args.tp_size,
-                dtype=args.dtype,
-                seed=args.seed,
-                resume=args.resume,
-                **dataset_kwargs
-            )
+            # Initialize fresh problems for this M
+            problems = evolve.initialize_problems(dataset)
+
+            # Setup output directories
+            os.makedirs(output_dir, exist_ok=True)
+            checkpoint_dir = os.path.join(output_dir, 'checkpoints')
+            os.makedirs(checkpoint_dir, exist_ok=True)
+
+            # Resume logic
+            start_iter = 0
+            if args.resume:
+                loaded_problems, last_iter = load_latest_checkpoint(checkpoint_dir)
+                if loaded_problems is not None:
+                    problems = loaded_problems
+                    start_iter = last_iter + 1
+                    print(f"Resuming from iteration {start_iter}")
+
+            # Print config
+            evolve.print_config(args.K, M, args.T, args.temperature, args.max_tokens)
+
+            # Main loop
+            for iteration in range(start_iter, args.T):
+                problems = evolve.run_iteration(
+                    problems=problems,
+                    K=args.K,
+                    M=M,
+                    temperature=args.temperature,
+                    max_tokens=args.max_tokens,
+                    iteration=iteration,
+                    T=args.T,
+                    seed=args.seed,
+                )
+                save_checkpoint(problems, checkpoint_dir, iteration)
+
+            # Export results
+            output_json = os.path.join(output_dir, f'{args.dataset}_self_evolve_results.json')
+            evolve.export_results(problems, output_json, args.dataset)
+            print(f"\n✓ M={M} completed, results saved to: {output_dir}")
 
     elif args.method == "v3":
         # V3: Skeleton-based with LLM verifier (recommended)
         print(f"\n{'='*60}")
         print(f"Using V3 (Skeleton-based with LLM Verifier) method")
         print(f"{'='*60}\n")
-
-        from variants.v3_skeleton import SkeletonSelfEvolve
 
         # Load model ONCE
         print("Loading model (will be shared across all M values)...")
@@ -720,6 +614,7 @@ def main():
             context_window=args.context_window,
             selection_strategy='best_first',
             exec_timeout=30.0,
+            first_round_temperature=args.first_round_temperature,
             tp_size=args.tp_size,
             dtype=args.dtype,
             seed=args.seed,
@@ -773,7 +668,7 @@ def main():
 
             # Export results
             output_json = os.path.join(output_dir, f'{args.dataset}_self_evolve_results.json')
-            export_results_to_json(problems, output_json, data_source=args.dataset)
+            evolve.export_results(problems, output_json, args.dataset)
             print(f"\n✓ M={M} completed, results saved to: {output_dir}")
 
 

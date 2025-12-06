@@ -7,7 +7,7 @@ set -e
 # ============================================================
 # Configuration - 使用 v3-overgen 版本
 # ============================================================
-VERSION=${1:-v3-overgen}
+VERSION=v3-overgen
 DELAY=${DELAY:-0}
 LIMIT=${LIMIT:-0}
 export VERSION LIMIT

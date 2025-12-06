@@ -105,6 +105,7 @@ def execute_sql_check(db_path: str, sql: str, timeout: float = 30.0) -> Dict[str
         'has_result': False,
         'num_rows': 0,
         'result_hash': None,
+        'result': None,  # Store actual execution result for direct comparison
         'error_msg': None,
         'timeout': False,
     }
@@ -128,8 +129,15 @@ def execute_sql_check(db_path: str, sql: str, timeout: float = 30.0) -> Dict[str
         result['syntax_valid'] = True
         result['has_result'] = len(rows) > 0
         result['num_rows'] = len(rows)
-        # Create hash for consistency check
-        result['result_hash'] = hash(str(sorted(rows))) if rows else 0
+        # Store sorted result for direct comparison (JSON serializable)
+        # Convert to list of lists for JSON compatibility
+        # Use sort key that handles None values (Python 3 can't compare None with other types)
+        def sort_key(row):
+            return tuple((0, v) if v is not None else (1, '') for v in row)
+        sorted_rows = sorted([list(row) for row in rows], key=sort_key) if rows else []
+        result['result'] = sorted_rows
+        # Keep hash for backward compatibility and quick consistency check
+        result['result_hash'] = hash(str(sorted_rows)) if rows else 0
     except FunctionTimedOut:
         result['timeout'] = True
         result['error_msg'] = 'Execution timeout'

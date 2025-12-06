@@ -34,6 +34,7 @@ class RSASelfEvolve(BaseSelfEvolve):
         self,
         model_name: str,
         context_window: int = 1,
+        first_round_temperature: float = None,
         **kwargs
     ):
         """
@@ -42,10 +43,12 @@ class RSASelfEvolve(BaseSelfEvolve):
         Args:
             model_name: Model path
             context_window: Context window size (1=Markovian, -1=all)
+            first_round_temperature: Temperature for round 0 (None = use default)
             **kwargs: Additional args passed to base
         """
         super().__init__(model_name, **kwargs)
         self.context_window = context_window
+        self.first_round_temperature = first_round_temperature
 
     def build_prompt(
         self,
@@ -133,6 +136,9 @@ class RSASelfEvolve(BaseSelfEvolve):
         seed = kwargs.get('seed', self.seed) + iteration
         random.seed(seed)
 
+        # Use first_round_temperature for round 0
+        round_temp = self.first_round_temperature if (iteration == 0 and self.first_round_temperature) else temperature
+
         if iteration == 0:
             # Round 0: Simple elicit, generate K candidates
             requests = []
@@ -144,8 +150,8 @@ class RSASelfEvolve(BaseSelfEvolve):
             print(requests[0][:2000] + "..." if len(requests[0]) > 2000 else requests[0])
             print("=" * 50)
 
-            print(f"Generating {K} candidates...")
-            all_responses = self.generate_candidates(requests, K, temperature, max_tokens)
+            print(f"Generating {K} candidates (temp={round_temp})...")
+            all_responses = self.generate_candidates(requests, K, round_temp, max_tokens)
 
             print("\n=== First response example ===")
             print(all_responses[0][0][:1000] + "..." if len(all_responses[0][0]) > 1000 else all_responses[0][0])
@@ -237,49 +243,6 @@ class RSASelfEvolve(BaseSelfEvolve):
         ctx_desc = 'Markovian' if self.context_window == 1 else 'Multi-step' if self.context_window > 1 else 'Full history'
         print(f"  Context window: {self.context_window} ({ctx_desc})")
         print(f"  Temperature: {temperature}")
+        if self.first_round_temperature is not None:
+            print(f"  First round temperature: {self.first_round_temperature}")
         print(f"{'='*60}\n")
-
-
-# Convenience function for backward compatibility
-def self_evolve_loop(
-    model_name: str,
-    dataset_loader,
-    output_dir: str,
-    K: int = 8,
-    M: int = 4,
-    T: int = 5,
-    context_window: int = 1,
-    temperature: float = 1.0,
-    max_tokens: int = 8192,
-    tp_size: int = 4,
-    dtype: str = "bfloat16",
-    seed: int = 1234,
-    resume: bool = False,
-    data_source: str = "spider-dev",
-    **dataset_kwargs
-):
-    """
-    Run RSA self-evolve loop.
-
-    Backward-compatible wrapper around RSASelfEvolve class.
-    """
-    evolve = RSASelfEvolve(
-        model_name=model_name,
-        context_window=context_window,
-        tp_size=tp_size,
-        dtype=dtype,
-        seed=seed,
-    )
-
-    return evolve.evolve_loop(
-        dataset_loader=dataset_loader,
-        output_dir=output_dir,
-        data_source=data_source,
-        K=K,
-        M=M,
-        T=T,
-        temperature=temperature,
-        max_tokens=max_tokens,
-        resume=resume,
-        **dataset_kwargs
-    )

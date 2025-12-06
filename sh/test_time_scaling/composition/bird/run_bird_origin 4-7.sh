@@ -7,9 +7,9 @@ set -e
 # Configuration - 在这里统一调整版本和样本量
 # ============================================================
 # Usage: bash "run_bird_origin 4-7.sh" [v1|v2|v3]
-VERSION=${1:-${VERSION:-v1}}
+VERSION=${1:-${VERSION:-v3}}
 DELAY=${DELAY:-0}
-LIMIT=${LIMIT:-100}
+LIMIT=${LIMIT:-0}
 export VERSION LIMIT
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
