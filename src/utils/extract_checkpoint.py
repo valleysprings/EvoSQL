@@ -82,7 +82,7 @@ def extract_checkpoint(checkpoint_file, output_file, original_file):
     # Each method stores candidates differently:
     #   - V3: top_k_candidates (sorted by confidence)
     #   - V2: candidate_history (list of rounds, each round has dicts with exec_info)
-    #   - RSA: candidates (string list, no exec_info)
+    #   - V1 (RSA): candidate_history or candidates (dicts with exec_info)
 
     TARGET_K = 16  # Expected number of candidates per problem
 
@@ -138,7 +138,7 @@ def extract_checkpoint(checkpoint_file, output_file, original_file):
                     'syntax_valid': exec_info.get('syntax_valid', False),
                 })
             else:
-                # RSA string format (no exec_info available)
+                # Legacy string format (old RSA checkpoints without exec_info)
                 text = str(cand)
                 exec_infos.append({
                     'result': None,

@@ -95,6 +95,9 @@ print_config() {
     echo "Version: ${VERSION}"
     echo "Method Args: ${METHOD_ARGS}"
     echo "Sample Limit: ${LIMIT} (0 = full dataset)"
+    if [ -n "$LIMIT_PREFIX" ]; then
+        echo "Output Prefix: ${LIMIT_PREFIX}"
+    fi
     echo "========================================================================"
 }
 
@@ -112,6 +115,21 @@ get_limit_arg() {
         echo ""
     fi
 }
+
+# Get output prefix based on LIMIT
+# When LIMIT > 0, adds "limit${LIMIT}/" between base path and VERSION
+# When LIMIT = 0, adds "full/" (full dataset)
+get_limit_prefix() {
+    if [ "$LIMIT" -gt 0 ] 2>/dev/null; then
+        echo "limit${LIMIT}/"
+    else
+        echo "full/"
+    fi
+}
+
+# Export LIMIT_PREFIX for use in scripts
+LIMIT_PREFIX=$(get_limit_prefix)
+export LIMIT_PREFIX
 
 # ============================================================
 # PRINT LOADED MESSAGE

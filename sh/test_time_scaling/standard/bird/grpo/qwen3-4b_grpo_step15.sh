@@ -17,8 +17,8 @@ METHOD_TAG="grpo"
 DATASET="bird"
 
 # Output directories with version
-BASE_DIR="eval_tmp/inference/${VERSION}/${MODEL_TAG}/${METHOD_TAG}/${DATASET}"
-EVAL_DIR="eval_res/evolve/${DATASET}/${VERSION}/${METHOD_TAG}"
+BASE_DIR="eval_tmp/inference/${LIMIT_PREFIX}${VERSION}/${MODEL_TAG}/${METHOD_TAG}/${DATASET}"
+EVAL_DIR="eval_res/evolve/${LIMIT_PREFIX}${VERSION}/${DATASET}/${METHOD_TAG}"
 
 # Get limit argument
 LIMIT_ARG=$(get_limit_arg)

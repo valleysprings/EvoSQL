@@ -6,8 +6,8 @@
 #
 # Example:
 #   bash sh/test_time_scaling/evaluate_grid_search.sh \
-#       "eval_tmp/inference/v3/qwen3-4b/origin/spider-dev" \
-#       "eval_res/spider-dev/evolve/v3/origin" \
+#       "eval_tmp/inference/full/v3/qwen3-4b/origin/spider-dev" \
+#       "eval_res/evolve/full/v3/spider-dev/origin" \
 #       "qwen3-4b" \
 #       "spider-dev"
 
@@ -17,11 +17,20 @@ EVAL_DIR="${2:?Error: EVAL_DIR not provided}"
 MODEL_TAG="${3:?Error: MODEL_TAG not provided}"
 
 # 从 BASE_DIR 解析 VERSION, METHOD_TAG, MODEL_TAG_RAW, DATASET
-# BASE_DIR 格式: eval_tmp/inference/${VERSION}/${MODEL_TAG}/${METHOD_TAG}/${DATASET}
-DATASET_FROM_PATH=$(basename "$BASE_DIR")                                # spider-dev/bird/spider-test
-METHOD_TAG=$(basename "$(dirname "$BASE_DIR")")                          # origin/dapo/grpo/drgrpo
-MODEL_TAG_RAW=$(basename "$(dirname "$(dirname "$BASE_DIR")")")          # qwen3-4b
-VERSION=$(basename "$(dirname "$(dirname "$(dirname "$BASE_DIR")")")")   # v1/v2/v3
+# BASE_DIR 格式: eval_tmp/inference/(limit${N}|full)/${VERSION}/${MODEL_TAG}/${METHOD_TAG}/${DATASET}
+# 需要处理 limit 或 full 前缀（在 inference 后、VERSION 前）
+PARSE_DIR="${BASE_DIR#eval_tmp/inference/}"
+LIMIT_PREFIX=""
+# 如果路径以 limit 或 full 开头，提取前缀
+if [[ "$PARSE_DIR" == limit* ]] || [[ "$PARSE_DIR" == full/* ]]; then
+    LIMIT_PREFIX="${PARSE_DIR%%/*}/"
+    PARSE_DIR="${PARSE_DIR#*/}"
+fi
+
+DATASET_FROM_PATH=$(basename "$PARSE_DIR")                                # spider-dev/bird/spider-test
+METHOD_TAG=$(basename "$(dirname "$PARSE_DIR")")                          # origin/dapo/grpo/drgrpo
+MODEL_TAG_RAW=$(basename "$(dirname "$(dirname "$PARSE_DIR")")")          # qwen3-4b
+VERSION=$(basename "$(dirname "$(dirname "$(dirname "$PARSE_DIR")")")")   # v1/v2/v3
 
 # 如果用户提供了DATASET参数，使用它；否则使用从路径解析的
 DATASET="${4:-$DATASET_FROM_PATH}"
@@ -132,20 +141,16 @@ for M in 1 2 4; do
             echo "Evaluating T=$T, M=$M, K=$K..."
 
             # Save dir for eval details
-            SAVE_DIR="eval_tmp/eval_details/${VERSION}/${MODEL_TAG_RAW}/${METHOD_TAG}/${DATASET}/M${M}"
+            SAVE_DIR="eval_tmp/eval_details/${LIMIT_PREFIX}${VERSION}/${MODEL_TAG_RAW}/${METHOD_TAG}/${DATASET}/M${M}"
             mkdir -p "$SAVE_DIR"
 
             # Evaluation log file in eval_tmp (not eval_res)
             EVAL_LOG_FILE="${SAVE_DIR}/${DATASET}_T${T}_K${K}_eval.log"
 
             # Use dataset-specific evaluation script
-            # v2/v3 have exec_info, can use fast eval; v1 needs slow eval (re-execute SQL)
+            # All versions (v1/v2/v3) now record exec_info, so use fast eval by default
             if [ -z "$FAST_EVAL" ]; then
-                if [[ "$VERSION" == "v2"* ]] || [[ "$VERSION" == "v3"* ]]; then
-                    FAST_EVAL=1
-                else
-                    FAST_EVAL=0
-                fi
+                FAST_EVAL=1
             fi
 
             if [ "$DATASET" = "bird" ]; then

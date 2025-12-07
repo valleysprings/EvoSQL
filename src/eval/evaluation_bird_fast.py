@@ -187,8 +187,9 @@ def evaluate_fast(pred_file, gold_file, db_path, mode='all_metrics',
     max_samples = max(len(e) for e in exec_infos_list) if exec_infos_list else 0
     print(f"Sample counts: min={min_samples}, max={max_samples}, requested K={sampling_num}")
 
-    # Effective sampling_num is capped by actual available samples
-    effective_sampling_num = min(sampling_num, min_samples) if min_samples > 0 else sampling_num
+    # Note: We now always compute metrics for all k values.
+    # Each problem uses min(k, len(its_candidates)) candidates.
+    # This ensures we get results even when some problems have fewer candidates.
 
     # Check if exec_infos field exists (allow empty lists and None results)
     has_exec_infos = all('exec_infos' in pred for pred in predictions)
@@ -220,9 +221,9 @@ def evaluate_fast(pred_file, gold_file, db_path, mode='all_metrics',
     results['greedy'] = greedy_acc
     print(f"\nGreedy Search: {greedy_acc:.4f}")
 
-    # Major voting - only compute for k <= effective_sampling_num
+    # Major voting - always compute, each problem uses min(k, len(candidates))
     for k in [4, 8, 16]:
-        if k <= effective_sampling_num:
+        if k <= sampling_num:
             mj_results = major_voting_fast(exec_infos_list, pred_sqls_list, k)
             mj_correct = 0
             for (mj_sql, mj_exec_info), gold_info in zip(mj_results, gold_results_list):
@@ -238,9 +239,9 @@ def evaluate_fast(pred_file, gold_file, db_path, mode='all_metrics',
             results[f'maj@{k}'] = mj_acc
             print(f"Major Voting (k={k:2d}): {mj_acc:.4f}")
 
-    # Pass@K - only compute for k <= effective_sampling_num
+    # Pass@K - always compute, each problem uses min(k, len(candidates))
     for k in [1, 4, 8, 16]:
-        if k <= effective_sampling_num:
+        if k <= sampling_num:
             pass_acc = compute_pass_at_k_fast(exec_infos_list, gold_results_list, k)
             results[f'pass@{k}'] = pass_acc
             print(f"Pass@{k:2d} Accuracy: {pass_acc:.4f}")

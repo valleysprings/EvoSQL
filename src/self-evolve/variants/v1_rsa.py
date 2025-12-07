@@ -5,6 +5,7 @@ This is the baseline implementation:
 - First iteration: elicit prompt (generate from scratch)
 - Subsequent iterations: aggregation prompt with sampled candidates
 - Random uniform sampling for candidate selection
+- Executes SQL and records exec_info for fast evaluation
 """
 
 import os
@@ -20,6 +21,9 @@ from core.base_evolve import BaseSelfEvolve
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../..'))
 from prompt.v1_rsa import build_rsa_aggregate_prompt as aggregate_prompt
 
+# Default execution timeout
+DEFAULT_EXEC_TIMEOUT = 30.0
+
 
 class RSASelfEvolve(BaseSelfEvolve):
     """
@@ -28,6 +32,7 @@ class RSASelfEvolve(BaseSelfEvolve):
     Simple baseline that uses:
     - Elicit prompt for first iteration
     - Aggregation prompt with randomly sampled candidates for subsequent iterations
+    - Records exec_info for each candidate (enables fast evaluation)
     """
 
     def __init__(
@@ -35,6 +40,7 @@ class RSASelfEvolve(BaseSelfEvolve):
         model_name: str,
         context_window: int = 1,
         first_round_temperature: float = None,
+        exec_timeout: float = DEFAULT_EXEC_TIMEOUT,
         **kwargs
     ):
         """
@@ -44,11 +50,13 @@ class RSASelfEvolve(BaseSelfEvolve):
             model_name: Model path
             context_window: Context window size (1=Markovian, -1=all)
             first_round_temperature: Temperature for round 0 (None = use default)
+            exec_timeout: SQL execution timeout in seconds
             **kwargs: Additional args passed to base
         """
         super().__init__(model_name, **kwargs)
         self.context_window = context_window
         self.first_round_temperature = first_round_temperature
+        self.exec_timeout = exec_timeout
 
     def build_prompt(
         self,
@@ -103,6 +111,32 @@ class RSASelfEvolve(BaseSelfEvolve):
         """
         return self.sample_candidates(candidates, M, seed)
 
+    def process_responses(
+        self,
+        responses: List[str],
+        db_path: Optional[str]
+    ) -> List[Dict]:
+        """
+        Process raw responses: extract SQL, execute, and create candidate dicts.
+
+        Args:
+            responses: List of raw response strings
+            db_path: Database path for execution
+
+        Returns:
+            List of candidate dicts with sql, raw_response, exec_info
+        """
+        candidates = []
+        for resp in responses:
+            sql = self.extract_sql(resp)
+            exec_info = self.execute_sql(db_path, sql, self.exec_timeout) if db_path else {}
+            candidates.append({
+                'sql': sql,
+                'raw_response': resp,
+                'exec_info': exec_info,
+            })
+        return candidates
+
     def run_iteration(
         self,
         problems: List[Dict],
@@ -120,6 +154,9 @@ class RSASelfEvolve(BaseSelfEvolve):
         - Round 0: Generate K candidates (elicit)
         - Round 1+: Create K//M prompts, each with M uniformly sampled candidates
                     Each prompt generates M outputs, total = K
+
+        All candidates are executed against the database to record exec_info
+        for fast evaluation.
 
         Args:
             problems: List of problems
@@ -150,19 +187,31 @@ class RSASelfEvolve(BaseSelfEvolve):
             print(requests[0][:2000] + "..." if len(requests[0]) > 2000 else requests[0])
             print("=" * 50)
 
-            print(f"Generating {K} candidates (temp={round_temp})...")
+            print(f"[vLLM #1] Generating {K} candidates (temp={round_temp})...")
             all_responses = self.generate_candidates(requests, K, round_temp, max_tokens)
 
             print("\n=== First response example ===")
             print(all_responses[0][0][:1000] + "..." if len(all_responses[0][0]) > 1000 else all_responses[0][0])
             print("=" * 50)
 
-            # Update problems
+            # Process responses: extract SQL and execute
+            print(f"[CPU] Executing SQL for {len(problems)} problems × {K} candidates...")
             for problem, responses in zip(problems, all_responses):
+                db_path = problem.get('db_path')
+                candidates = self.process_responses(responses, db_path)
+
+                # Count valid
+                valid_count = sum(1 for c in candidates if c['exec_info'].get('syntax_valid') and c['exec_info'].get('has_result'))
+
                 old_history = problem.get('candidate_history', [])
-                new_history = self.manage_history(old_history, responses, self.context_window)
+                new_history = self.manage_history(old_history, candidates, self.context_window)
                 problem['candidate_history'] = new_history
-                problem['candidates'] = responses
+                problem['candidates'] = candidates
+
+            # Print execution stats for first problem
+            first_cands = problems[0]['candidates']
+            valid = sum(1 for c in first_cands if c['exec_info'].get('syntax_valid') and c['exec_info'].get('has_result'))
+            print(f"✓ Round {iteration} complete: {valid}/{len(first_cands)} valid for first problem")
 
         else:
             # Round 1+: K//M prompts, each with M sampled candidates, each generates M outputs
@@ -187,12 +236,15 @@ class RSASelfEvolve(BaseSelfEvolve):
                         request_metadata.append(prob_idx)
                 else:
                     # Create K//M prompts with different random samples
+                    # Extract SQL strings for prompt (candidates are now dicts)
+                    all_sqls = [c['sql'] if isinstance(c, dict) else c for c in all_candidates]
+
                     for prompt_idx in range(num_prompts):
                         # Uniform sample M candidates (with replacement if needed)
-                        if len(all_candidates) >= M:
-                            sampled = random.sample(all_candidates, M)
+                        if len(all_sqls) >= M:
+                            sampled = random.sample(all_sqls, M)
                         else:
-                            sampled = random.choices(all_candidates, k=M)
+                            sampled = random.choices(all_sqls, k=M)
 
                         prompt = self.build_prompt(problem, iteration, sampled_candidates=sampled)
                         all_requests.append(prompt)
@@ -205,7 +257,7 @@ class RSASelfEvolve(BaseSelfEvolve):
                 print("=" * 50)
 
             # Generate M outputs per prompt
-            print(f"Generating {len(all_requests)} prompts × {outputs_per_prompt} outputs...")
+            print(f"[vLLM #2] Generating {len(all_requests)} prompts × {outputs_per_prompt} outputs...")
             from vllm import SamplingParams
             sampling_params = SamplingParams(
                 n=outputs_per_prompt,
@@ -220,15 +272,23 @@ class RSASelfEvolve(BaseSelfEvolve):
                 for out in output.outputs:
                     problem_responses[prob_idx].append(out.text)
 
-            # Update problems
+            # Process responses: extract SQL and execute
+            print(f"[CPU] Executing SQL for {len(problems)} problems...")
             for prob_idx, problem in enumerate(problems):
                 responses = problem_responses[prob_idx]
-                old_history = problem.get('candidate_history', [])
-                new_history = self.manage_history(old_history, responses, self.context_window)
-                problem['candidate_history'] = new_history
-                problem['candidates'] = responses
+                db_path = problem.get('db_path')
+                candidates = self.process_responses(responses, db_path)
 
-            print(f"✓ Generated {sum(len(r) for r in problem_responses.values())} total candidates")
+                old_history = problem.get('candidate_history', [])
+                new_history = self.manage_history(old_history, candidates, self.context_window)
+                problem['candidate_history'] = new_history
+                problem['candidates'] = candidates
+
+            # Print stats
+            total_generated = sum(len(r) for r in problem_responses.values())
+            first_cands = problems[0]['candidates']
+            valid = sum(1 for c in first_cands if c['exec_info'].get('syntax_valid') and c['exec_info'].get('has_result'))
+            print(f"✓ Round {iteration} complete: {total_generated} candidates, {valid}/{len(first_cands)} valid for first problem")
 
         return problems
 
@@ -245,4 +305,6 @@ class RSASelfEvolve(BaseSelfEvolve):
         print(f"  Temperature: {temperature}")
         if self.first_round_temperature is not None:
             print(f"  First round temperature: {self.first_round_temperature}")
+        print(f"  Exec timeout: {self.exec_timeout}s")
+        print(f"  SQL execution: enabled (for fast eval)")
         print(f"{'='*60}\n")

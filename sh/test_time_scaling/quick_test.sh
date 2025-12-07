@@ -55,9 +55,12 @@ M=2        # Fewer samples
 T=2        # Only 2 iterations (0, 1)
 LIMIT=100  # Only 100 samples
 
+# Calculate LIMIT_PREFIX
+if [ "$LIMIT" -gt 0 ] 2>/dev/null; then LIMIT_PREFIX="limit${LIMIT}/"; else LIMIT_PREFIX="full/"; fi
+
 OUTPUT_DIR="results/test_time_scaling/quick_test/${VERSION}"
-mkdir -p logs/test_time_scaling
-LOG_FILE="logs/test_time_scaling/quick_test_${VERSION}_$(date +'%Y%m%d_%H%M%S').log"
+mkdir -p logs/test_time_scaling/${LIMIT_PREFIX}
+LOG_FILE="logs/test_time_scaling/${LIMIT_PREFIX}quick_test_${VERSION}_$(date +'%Y%m%d_%H%M%S').log"
 
 echo "Running quick test..."
 echo "This will process only 100 samples with K=4, Final K=8, M=2, T=2"

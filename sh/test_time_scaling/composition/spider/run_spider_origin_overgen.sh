@@ -11,13 +11,16 @@ VERSION=v3-overgen
 DELAY=${DELAY:-0}
 LIMIT=${LIMIT:-0}
 export VERSION LIMIT
+# Calculate LIMIT_PREFIX
+if [ "$LIMIT" -gt 0 ] 2>/dev/null; then LIMIT_PREFIX="limit${LIMIT}/"; else LIMIT_PREFIX="full/"; fi
+export LIMIT_PREFIX
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BASE_DIR="${SCRIPT_DIR}/../.."
 SPIDER_TEST_DIR="${BASE_DIR}/standard/spider-test"
 SPIDER_DEV_DIR="${BASE_DIR}/standard/spider-dev"
-LOG_DIR_TEST="logs/test_time_scaling/${VERSION}/spider-test/origin"
-LOG_DIR_DEV="logs/test_time_scaling/${VERSION}/spider-dev/origin"
+LOG_DIR_TEST="logs/test_time_scaling/${LIMIT_PREFIX}${VERSION}/spider-test/origin"
+LOG_DIR_DEV="logs/test_time_scaling/${LIMIT_PREFIX}${VERSION}/spider-dev/origin"
 
 # Create log directories
 mkdir -p "$LOG_DIR_TEST" "$LOG_DIR_DEV"

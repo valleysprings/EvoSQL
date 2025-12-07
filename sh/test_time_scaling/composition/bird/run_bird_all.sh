@@ -1,19 +1,32 @@
 #!/bin/bash
 # Bird All: 顺序运行所有 6 个 origin 配置 (GPU 0-3)
+#
+# Usage:
+#   LIMIT=100 bash run_bird_all.sh   # 测试模式
+#   LIMIT=0 bash run_bird_all.sh     # 完整数据集
 
 set -e
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LOG_FILE="logs/test_time_scaling/bird_all.log"
+# ============================================================
+# Configuration
+# ============================================================
+LIMIT=${LIMIT:-200}  # 默认完整数据集
+export LIMIT
 
-# 创建日志目录
-mkdir -p "$(dirname "$LOG_FILE")"
+# Calculate LIMIT_PREFIX
+if [ "$LIMIT" -gt 0 ] 2>/dev/null; then LIMIT_PREFIX="limit${LIMIT}/"; else LIMIT_PREFIX="full/"; fi
+export LIMIT_PREFIX
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # 忽略 SIGHUP，SSH断开后继续运行
 trap '' HUP
 
 echo "========================================================================"
 echo "Bird All: 运行所有 6 个 Origin 配置 (GPU 0-3)"
+echo "========================================================================"
+echo "LIMIT: ${LIMIT} (0 = full dataset)"
+echo "LIMIT_PREFIX: ${LIMIT_PREFIX}"
 echo "========================================================================"
 echo "1. v1"
 echo "2. v2"

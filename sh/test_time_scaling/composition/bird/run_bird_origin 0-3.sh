@@ -11,11 +11,14 @@ VERSION=${1:-${VERSION:-v3}}
 DELAY=${DELAY:-0}
 LIMIT=${LIMIT:-0}
 export VERSION LIMIT
+# Calculate LIMIT_PREFIX
+if [ "$LIMIT" -gt 0 ] 2>/dev/null; then LIMIT_PREFIX="limit${LIMIT}/"; else LIMIT_PREFIX="full/"; fi
+export LIMIT_PREFIX
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BASE_DIR="${SCRIPT_DIR}/../.."
 BIRD_DIR="${BASE_DIR}/standard/bird"
-LOG_DIR="logs/test_time_scaling/${VERSION}/bird/origin"
+LOG_DIR="logs/test_time_scaling/${LIMIT_PREFIX}${VERSION}/bird/origin"
 
 # Create log directory
 mkdir -p "$LOG_DIR"

@@ -21,11 +21,14 @@ VERSION=${VERSION:-v3}
 DELAY=${DELAY:-0}    # 默认不等待，可通过环境变量设置延迟秒数
 LIMIT=${LIMIT:-50}  # 默认50，全量设置为0
 export VERSION LIMIT
+# Calculate LIMIT_PREFIX
+if [ "$LIMIT" -gt 0 ] 2>/dev/null; then LIMIT_PREFIX="limit${LIMIT}/"; else LIMIT_PREFIX="full/"; fi
+export LIMIT_PREFIX
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BASE_DIR="${SCRIPT_DIR}/../.."
 SPIDER_DIR="${BASE_DIR}/standard/spider-dev"
-LOG_DIR="logs/test_time_scaling/${VERSION}"
+LOG_DIR="${LIMIT_PREFIX}logs/test_time_scaling/${VERSION}"
 
 # Create log directory
 mkdir -p "$LOG_DIR"
