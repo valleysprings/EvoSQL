@@ -117,7 +117,7 @@ class RSASelfEvolve(BaseSelfEvolve):
         db_path: Optional[str]
     ) -> List[Dict]:
         """
-        Process raw responses: extract SQL, execute, and create candidate dicts.
+        Process raw responses: extract SQL, execute in parallel, and create candidate dicts.
 
         Args:
             responses: List of raw response strings
@@ -126,12 +126,18 @@ class RSASelfEvolve(BaseSelfEvolve):
         Returns:
             List of candidate dicts with sql, raw_response, exec_info
         """
+        # Execute in parallel using sql_utils.execute_candidates_parallel (via base class)
+        # It handles extract_sql internally and returns exec_info with 'sql' field
+        if db_path:
+            exec_infos = self.execute_parallel(responses, db_path, timeout=self.exec_timeout)
+        else:
+            exec_infos = [{'sql': self.extract_sql(resp)} for resp in responses]
+
+        # Build candidates
         candidates = []
-        for resp in responses:
-            sql = self.extract_sql(resp)
-            exec_info = self.execute_sql(db_path, sql, self.exec_timeout) if db_path else {}
+        for resp, exec_info in zip(responses, exec_infos):
             candidates.append({
-                'sql': sql,
+                'sql': exec_info.get('sql', ''),
                 'raw_response': resp,
                 'exec_info': exec_info,
             })

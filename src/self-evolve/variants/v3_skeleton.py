@@ -538,52 +538,75 @@ class SkeletonSelfEvolve(BaseSelfEvolve):
         return problems
 
     def _execute_and_add_to_pool(self, problems: List[Dict], responses: List[List[str]]) -> int:
-        """Execute SQL and add to pools. Returns total added."""
+        """Execute SQL in parallel and add to pools. Returns total added."""
         total_added = 0
         for prob_idx, (problem, resps) in enumerate(zip(problems, responses)):
             pool = problem['pool']
             db_path = problem.get('db_path')
 
-            for resp in resps:
-                sql = self.extract_sql(resp)
-                exec_info = self.execute_sql(db_path, sql, self.exec_timeout) if db_path else {}
-                skel = extract_skeleton(sql)
+            # Execute in parallel using sql_utils.execute_candidates_parallel (via base class)
+            if db_path:
+                exec_infos = self.execute_parallel(resps, db_path, timeout=self.exec_timeout)
+            else:
+                exec_infos = [{'sql': self.extract_sql(resp)} for resp in resps]
 
+            # Add to pool
+            for resp, exec_info in zip(resps, exec_infos):
+                sql = exec_info.get('sql', '')
+                skel = extract_skeleton(sql)
                 cand = {
                     'sql': sql,
                     'raw_response': resp,
                     'skeleton': skel,
                     'exec_info': exec_info,
                 }
-
                 if pool.add(cand):
                     total_added += 1
 
         return total_added
 
     def _execute_mutations_to_pool(self, problems: List[Dict], outputs, metadata: List[Dict]) -> int:
-        """Execute mutation outputs and add to pools. Returns total added."""
-        total_added = 0
+        """Execute mutation outputs in parallel and add to pools. Returns total added."""
+        from collections import defaultdict
+
+        # Step 1: Group by prob_idx
+        grouped = defaultdict(list)  # prob_idx -> [(raw_text, target), ...]
         for output, meta in zip(outputs, metadata):
             prob_idx = meta['prob_idx']
+            target = meta.get('target', 'GENERAL')
+            for out in output.outputs:
+                grouped[prob_idx].append((out.text, target))
+
+        if not grouped:
+            return 0
+
+        # Step 2: Execute per problem using execute_parallel
+        total_added = 0
+        for prob_idx, items in grouped.items():
             problem = problems[prob_idx]
             pool = problem['pool']
             db_path = problem.get('db_path')
-            target = meta.get('target', 'GENERAL')
 
-            for out in output.outputs:
-                sql = self.extract_sql(out.text)
-                exec_info = self.execute_sql(db_path, sql, self.exec_timeout) if db_path else {}
+            # Extract responses for parallel execution
+            responses = [item[0] for item in items]
 
+            # Execute in parallel using sql_utils.execute_candidates_parallel (via base class)
+            if db_path:
+                exec_infos = self.execute_parallel(responses, db_path, timeout=self.exec_timeout)
+            else:
+                exec_infos = [{'sql': self.extract_sql(resp)} for resp in responses]
+
+            # Add to pool
+            for (raw_text, target), exec_info in zip(items, exec_infos):
                 cand = {
-                    'sql': sql,
-                    'raw_response': out.text,
+                    'sql': exec_info.get('sql', ''),
+                    'raw_response': raw_text,
                     'exec_info': exec_info,
                     'mutation_target': target,
                 }
-
                 if pool.add(cand):
                     total_added += 1
+
         return total_added
 
     def _verify_unscored_in_pools(self, problems: List[Dict]):

@@ -151,7 +151,7 @@ def execute_candidates_parallel(
     candidates: List[str],
     db_path: str,
     timeout: float = 30.0,
-    num_workers: int = 8
+    num_workers: int = 32
 ) -> List[Dict[str, Any]]:
     """
     Execute multiple SQL candidates in parallel.

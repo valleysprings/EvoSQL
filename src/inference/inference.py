@@ -46,11 +46,17 @@ if __name__ == '__main__':
     parser.add_argument("--table_value_cache_path", type = str)
     parser.add_argument("--table_info_cache_path", type = str)
     parser.add_argument("--think_mode", type = bool, default=False)
+    parser.add_argument("--limit", type = int, default = 0, help = "limit the number of samples to process (0 = all)")
 
     opt = parser.parse_args()
     print(opt)
 
     input_dataset = json.load(open(opt.input_file))
+
+    # Apply limit if specified
+    if opt.limit > 0:
+        input_dataset = input_dataset[:opt.limit]
+        print(f"Limited to first {opt.limit} samples (actual: {len(input_dataset)})")
     tokenizer = AutoTokenizer.from_pretrained(opt.nl2sql_ckpt_path, trust_remote_code=True, local_files_only=True)
     
     if "Qwen2.5-" in opt.nl2sql_ckpt_path:
