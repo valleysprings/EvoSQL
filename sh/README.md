@@ -6,259 +6,227 @@ This directory contains all training and inference scripts for the SQL-R2 projec
 
 ```
 sh/
-├── inference/              # All inference scripts organized by model
-│   ├── qwen3B/            # Qwen2.5-Coder-3B-Instruct inference scripts
-│   ├── qwen7B/            # Qwen2.5-Coder-7B-Instruct inference scripts
-│   ├── qwen3_30b/         # Qwen3-30B inference scripts
-│   ├── qwen3_4b/          # Qwen3-4B inference scripts
-│   ├── omni7B/            # OmniSQL-7B inference scripts
-│   ├── sql3B/             # SQL-3B inference scripts
-│   ├── sql7B/             # SQL-7B inference scripts
-│   └── gptoss20b/         # GPT-OSS-20B inference scripts
-├── training/              # All training scripts
-├── merge_checkpoints.sh   # Utility script for merging checkpoints
-└── README.md              # This file
+├── multi-turn/                 # Multi-turn test-time scaling experiments
+│   ├── common_config.sh        # Shared configuration (VERSION, LIMIT, methods)
+│   ├── analyze.sh              # Analysis script for all T,M,K combinations
+│   ├── evaluate_grid_search.sh # Common evaluation script
+│   ├── standard/               # Standard inference scripts (single model)
+│   │   ├── bird/               # BIRD dataset
+│   │   │   ├── origin/         # Base models (qwen3-4b.sh, qwen3b.sh, ...)
+│   │   │   ├── grpo/           # GRPO checkpoints
+│   │   │   ├── drgrpo/         # DRGRPO checkpoints
+│   │   │   └── dapo/           # DAPO checkpoints
+│   │   ├── spider-dev/         # Spider Dev dataset (same structure)
+│   │   └── spider-test/        # Spider Test dataset (same structure)
+│   └── composition/            # Batch composition scripts (multiple models)
+│       ├── bird/               # BIRD batch runners
+│       │   ├── origin/         # run.sh, run_overgen.sh, run_force.sh, ...
+│       │   ├── grpo/
+│       │   ├── drgrpo/
+│       │   └── dapo/
+│       ├── spider/             # Spider batch runners (same structure)
+│       └── group/              # Cross-dataset batch runners
+│           ├── bird/
+│           ├── spider-dev/
+│           ├── spider-test/
+│           └── run_all.sh
+│
+├── one-pass/                   # One-pass (single-turn) inference experiments
+│   ├── common_config.sh        # Shared configuration (LIMIT, GPU_IDS)
+│   ├── standard/               # Standard inference scripts
+│   │   ├── bird/               # BIRD dataset
+│   │   │   ├── origin/         # Base models (8 models)
+│   │   │   ├── grpo/           # GRPO checkpoints
+│   │   │   ├── drgrpo/         # DRGRPO checkpoints
+│   │   │   └── dapo/           # DAPO checkpoints
+│   │   ├── spider-dev/         # Spider Dev (same structure)
+│   │   └── spider-test/        # Spider Test (same structure)
+│   └── composition/            # Batch runners
+│       ├── run_bird.sh         # Run all 20 models on BIRD
+│       ├── run_spider_dev.sh   # Run all 20 models on Spider Dev
+│       └── run_spider_test.sh  # Run all 20 models on Spider Test
+│
+├── training/                   # Training scripts
+│   ├── merge_checkpoints.sh    # Utility for merging checkpoints
+│   ├── qwen3B/                 # Qwen2.5-Coder-3B training
+│   ├── qwen7B/                 # Qwen2.5-Coder-7B training
+│   ├── qwen3_4b/               # Qwen3-4B training
+│   └── qwen3_30b/              # Qwen3-30B training
+│
+└── README.md                   # This file
 ```
 
-## Inference Scripts
+## Multi-Turn Test-Time Scaling
 
-Location: `sh/inference/`
+Multi-turn experiments use iterative self-evolution with configurable methods.
 
-Organized by model type into subdirectories. Each model has:
-- **Trained model scripts**: For checkpoints from training (DRGRPO/GRPO/DAPO at different steps)
-- **Origin scripts**: For base models from `models/` directory (with `-origin` suffix)
+### Version Methods
 
-### Qwen2.5-Coder-3B-Instruct (`sh/inference/qwen3B/`)
+Configure via `VERSION` environment variable:
 
-**Trained models (12 scripts):**
-- DRGRPO: `qwen3B_drgrpo_step{15,30,90}_inference.sh`
-- GRPO: `qwen3B_grpo_step{15,30,90}_inference.sh`
-- DAPO: `qwen3B_dapo_step{15,30}_inference.sh`
+| Version | Description |
+|---------|-------------|
+| `v1` | Random Sample Aggregation (baseline) |
+| `v2` | Execution-based Selection |
+| `v3` | Skeleton-based with LLM Verifier (recommended) |
+| `v3-fast` | v3 without verifier |
+| `v3-full` | v3 without skipping consistent samples |
+| `v3-overgen` | v3 with over-generation (x4 rollouts) |
+| `v3-force` | v3 with forced mutation |
+| `v3-force-overgen` | v3 with forced mutation + over-generation |
 
-**Origin model (1 script):**
-- `qwen3B_origin_inference.sh` - Base Qwen2.5-Coder-3B-Instruct model
+### Running Multi-Turn Experiments
 
-### Qwen2.5-Coder-7B-Instruct (`sh/inference/qwen7B/`)
-
-**Trained models (12 scripts):**
-- DRGRPO: `qwen7B_drgrpo_step{15,30,90}_inference.sh`
-- GRPO: `qwen7B_grpo_step{15,30,90}_inference.sh`
-- DAPO: `qwen7B_dapo_step{15,30}_inference.sh`
-
-**Origin model (1 script):**
-- `qwen7B_origin_inference.sh` - Base Qwen2.5-Coder-7B-Instruct model
-
-### Qwen3-30B (`sh/inference/qwen3_30b/`)
-
-**Trained models (9 scripts):**
-- DRGRPO: `qwen3_30b_drgrpo_step{15,30}_inference.sh`
-- GRPO: `qwen3_30b_grpo_step{15,30}_inference.sh`
-- DAPO: `qwen3_30b_dapo_step{15,30}_inference.sh`
-
-**Origin model (1 script):**
-- `qwen3_30b_origin_inference.sh` - Base Qwen3-30B model
-
-### Qwen3-4B (`sh/inference/qwen3_4b/`)
-
-**Trained models (9 scripts):**
-- DRGRPO: `qwen3_4b_drgrpo_step{15,30}_inference.sh`
-- GRPO: `qwen3_4b_grpo_step{15,30}_inference.sh`
-- DAPO: `qwen3_4b_dapo_step{15,30}_inference.sh`
-
-**Origin model (1 script):**
-- `qwen3_4b_origin_inference.sh` - Base Qwen3-4B model
-
-### OmniSQL-7B (`sh/inference/omni7B/`)
-
-**Origin model (1 script):**
-- `omni7B_origin_inference.sh` - Base OmniSQL-7B model
-
-### SQL-3B (`sh/inference/sql3B/`)
-
-**Origin model (1 script):**
-- `sql3B_origin_inference.sh` - Base SQL-3B model
-
-### SQL-7B (`sh/inference/sql7B/`)
-
-**Origin model (1 script):**
-- `sql7B_origin_inference.sh` - Base SQL-7B model
-
-### GPT-OSS-20B (`sh/inference/gptoss20b/`)
-
-**Origin model (1 script):**
-- `gptoss20b_origin_inference.sh` - Base GPT-OSS-20B model
-
-## GPU Allocation for Origin Models
-
-Each origin model is assigned a dedicated single GPU to avoid conflicts:
-
-| Model | GPU | Script |
-|-------|-----|--------|
-| qwen3B | 0 | `qwen3B/qwen3B_origin_inference.sh` |
-| qwen7B | 1 | `qwen7B/qwen7B_origin_inference.sh` |
-| qwen3_30b | 2 | `qwen3_30b/qwen3_30b_origin_inference.sh` |
-| qwen3_4b | 3 | `qwen3_4b/qwen3_4b_origin_inference.sh` |
-| omni7B | 4 | `omni7B/omni7B_origin_inference.sh` |
-| sql3B | 5 | `sql3B/sql3B_origin_inference.sh` |
-| sql7B | 6 | `sql7B/sql7B_origin_inference.sh` |
-| gptoss20b | 7 | `gptoss20b/gptoss20b_origin_inference.sh` |
-
-This allows all 8 origin models to run inference simultaneously without GPU conflicts.
-
-### Total Inference Scripts: **36 scripts**
-- 28 trained model scripts (checkpoints from DRGRPO/GRPO/DAPO)
-- 8 origin model scripts (base models)
-
-## Training Scripts
-
-Location: `sh/training/`
-
-Contains **15 training scripts**:
-
-### Qwen2.5-Coder-3B-Instruct
-- `train_8gpu_qwen3B_dapo.sh`
-- `train_8gpu_qwen3B_dr.sh` (DRGRPO)
-- `train_8gpu_qwen3B_rl.sh` (GRPO)
-
-### Qwen2.5-Coder-7B-Instruct
-- `train_8gpu_qwen7B_dapo.sh`
-- `train_8gpu_qwen7B_dr.sh` (DRGRPO)
-- `train_8gpu_qwen7B_rl.sh` (GRPO)
-
-### Qwen3-30B
-- `train_8gpu_qwen3-30b_dapo.sh`
-- `train_8gpu_qwen3-30b_dr.sh` (DRGRPO)
-- `train_8gpu_qwen3-30b_rl.sh` (GRPO)
-
-### Qwen3-4B
-- `train_8gpu_qwen3-4b_dapo.sh`
-- `train_8gpu_qwen3-4b_dr.sh` (DRGRPO)
-- `train_8gpu_qwen3-4b_rl.sh` (GRPO)
-
-### OmniSQL-7B
-- `train_8gpu_omni7B_dapo.sh`
-- `train_8gpu_omni7B_dr.sh` (DRGRPO)
-- `train_8gpu_omni7B_rl.sh` (GRPO)
-
-## Batch Scripts
-
-### Run All Origin Models
-
-For convenience, a batch script is provided to run all 8 origin models in parallel:
-
+**Single model (standard):**
 ```bash
-# Run all origin models simultaneously
-bash sh/inference/run_all_origin_models.sh
+# Run single model with specific version
+VERSION=v3 LIMIT=200 bash sh/multi-turn/standard/bird/origin/qwen3-4b.sh
 
-# Check status of running jobs
-bash sh/inference/check_origin_status.sh
+# Full dataset
+VERSION=v3 LIMIT=0 bash sh/multi-turn/standard/spider-dev/grpo/qwen7b.sh
 ```
 
-Each origin model will:
-- Run on its dedicated GPU (0-7)
-- Log to a separate file in `logs/inference/origin/`
-- Process Spider Test, Spider Dev, and BIRD Dev datasets
-- Run in background with nohup
-
-See `sh/inference/README.md` for detailed usage.
-
-## Usage
-
-### Running Inference
-
-**Trained models:**
+**Multiple models (composition):**
 ```bash
-# Qwen3B DRGRPO step 30
-bash sh/inference/qwen3B/qwen3B_drgrpo_step30_inference.sh
+# Run all origin models on BIRD with v3-overgen
+LIMIT=200 bash sh/multi-turn/composition/bird/origin/run_overgen.sh
 
-# Qwen7B DAPO step 15
-bash sh/inference/qwen7B/qwen7B_dapo_step15_inference.sh
+# Run all GRPO models on Spider
+LIMIT=100 bash sh/multi-turn/composition/spider/grpo/run.sh
 
-# Qwen3-30B GRPO step 30
-bash sh/inference/qwen3_30b/qwen3_30b_grpo_step30_inference.sh
-
-# Qwen3-4B DAPO step 15
-bash sh/inference/qwen3_4b/qwen3_4b_dapo_step15_inference.sh
+# Run all experiments across datasets
+bash sh/multi-turn/composition/group/run_all.sh
 ```
 
-**Origin (base) models:**
+### Analysis
+
 ```bash
-# Base Qwen2.5-Coder-3B-Instruct
-bash sh/inference/qwen3B/qwen3B_origin_inference.sh
+# Analyze results for BIRD dataset (limit200)
+bash sh/multi-turn/analyze.sh 200 bird
 
-# Base Qwen2.5-Coder-7B-Instruct
-bash sh/inference/qwen7B/qwen7B_origin_inference.sh
+# Analyze full dataset results
+bash sh/multi-turn/analyze.sh 0 spider-dev
+```
 
-# Base OmniSQL-7B
-bash sh/inference/omni7B/omni7B_origin_inference.sh
+### Output Directories
 
-# Base SQL-3B
-bash sh/inference/sql3B/sql3B_origin_inference.sh
+- Inference results: `eval_tmp/inference/{limit${N}|full}/{VERSION}/{model}/{method}/{dataset}/`
+- Evaluation results: `eval_res/evolve/{limit${N}|full}/{VERSION}/{dataset}/{method}/`
+- Logs: `logs/multi-turn/{limit${N}|full}/{VERSION}/{dataset}/{method}/`
 
-# Base GPT-OSS-20B
-bash sh/inference/gptoss20b/gptoss20b_origin_inference.sh
+## One-Pass Inference
+
+Single-turn inference using data parallel mode.
+
+### Running One-Pass Experiments
+
+**Single model (standard):**
+```bash
+# Run single model with specific GPUs
+GPU_IDS=0,1 LIMIT=200 bash sh/one-pass/standard/bird/origin/qwen3-4b.sh
+
+# Full dataset with 4 GPUs
+GPU_IDS=0,1,2,3 LIMIT=0 bash sh/one-pass/standard/spider-dev/grpo/qwen7b.sh
+```
+
+**Batch runners (composition):**
+```bash
+# Run all 20 models on BIRD (runs 4 models in parallel)
+LIMIT=200 bash sh/one-pass/composition/run_bird.sh
+
+# Run all models on Spider Dev
+LIMIT=0 bash sh/one-pass/composition/run_spider_dev.sh
+```
+
+### Output Directories
+
+- Results: `eval_tmp/inference/{limit${N}|full}/one-pass/{model}/{method}/{dataset}/`
+- Logs: `logs/one-pass/{limit${N}|full}/{dataset}/{method}/`
+
+## Training
+
+### Available Training Scripts
+
+Each model directory contains three training algorithms:
+
+```bash
+sh/training/qwen3B/
+├── qwen3B_dapo_training.sh   # DAPO training
+├── qwen3B_dr_training.sh     # DRGRPO training
+└── qwen3B_rl_training.sh     # GRPO training
 ```
 
 ### Running Training
 
 ```bash
 # Train Qwen3B with DAPO
-bash sh/training/train_8gpu_qwen3B_dapo.sh
+bash sh/training/qwen3B/qwen3B_dapo_training.sh
 
 # Train Qwen7B with DRGRPO
-bash sh/training/train_8gpu_qwen7B_dr.sh
+bash sh/training/qwen7B/qwen7B_dr_training.sh
 
 # Train Qwen3-30B with GRPO
-bash sh/training/train_8gpu_qwen3-30b_rl.sh
+bash sh/training/qwen3_30b/qwen3_30b_rl_training.sh
 ```
 
-## Script Features
-
-### Inference Scripts
-
-All inference scripts:
-- Run 3 parallel tasks (Spider Test, Spider Dev, BIRD Dev)
-- Use data parallel mode for faster inference
-- **Trained models**: Default configuration: 2 GPUs (CUDA_VISIBLE_DEVICES=6,7)
-- **Origin models**: Single GPU per model (GPU 0-7, one GPU per model)
-- Temperature: 0.8, N: 16 generations per prompt
-- Logs organized by model: `logs/inference/{model_name}/`
-- Log filenames include model and algorithm: `{dataset}-{model_name}-{timestamp}.log`
-- Results saved to `results/`
-
-**Output naming convention:**
-- Trained models: `{dataset}{mode}-dp-{model_name}_{algo}_step{N}-generated_sql.json`
-- Origin models: `{dataset}{mode}-dp-{model_name}_origin-generated_sql.json`
-
-Examples:
-- `results/spiderdev-dp-qwen3B_drgrpo_step30-generated_sql.json`
-- `results/birddev-dp-qwen3B_origin-generated_sql.json`
-
-### Training Scripts
-
-All training scripts:
-- 8 GPU training configuration
-- Logs saved to `logs/training/`
-- Checkpoints saved to `checkpoints/`
-- Metrics logged to `logs/metrics/`
-
-## Regenerating Inference Scripts
-
-To regenerate all inference scripts (e.g., after adding new checkpoints or models):
+### Merge Checkpoints
 
 ```bash
-cd /mnt/shared-storage-user/zhoujiawei/simple_pj_SQL/SQL-R2
-python generate_inference_scripts.py
+bash sh/training/merge_checkpoints.sh
 ```
 
-This will:
-1. Generate scripts for all trained checkpoints in `checkpoints/`
-2. Generate origin scripts for all base models in `models/`
-3. Organize scripts into appropriate subdirectories under `sh/inference/`
+## Models
 
-## Notes
+### Trained Models (4 base models x 3 algorithms = 12)
 
-- The inference scripts are auto-generated from the template in `generate_inference_scripts.py`
-- All scripts use the data parallel inference method (`src/inference_dp.py`)
-- Make sure to adjust `CUDA_VISIBLE_DEVICES` in scripts if your GPU configuration differs
-- Origin models point to `models/` directory, trained models point to `checkpoints/` directory
+| Model | GRPO | DRGRPO | DAPO |
+|-------|------|--------|------|
+| Qwen2.5-Coder-3B | checkpoints/qwen3b_grpo | checkpoints/qwen3b_drgrpo | checkpoints/qwen3b_dapo |
+| Qwen2.5-Coder-7B | checkpoints/qwen7b_grpo | checkpoints/qwen7b_drgrpo | checkpoints/qwen7b_dapo |
+| Qwen3-4B | checkpoints/qwen3-4b_grpo | checkpoints/qwen3-4b_drgrpo | checkpoints/qwen3-4b_dapo |
+| Qwen3-30B | checkpoints/qwen3-30b_grpo | checkpoints/qwen3-30b_drgrpo | checkpoints/qwen3-30b_dapo |
+
+### Base Models (8 origin models)
+
+| Model | Path |
+|-------|------|
+| Qwen2.5-Coder-3B-Instruct | models/qwen3b |
+| Qwen2.5-Coder-7B-Instruct | models/qwen7b |
+| Qwen3-4B | models/qwen3-4b |
+| Qwen3-30B | models/qwen3-30b |
+| OmniSQL-7B | models/omni7b |
+| SQL-3B | models/sql3b |
+| SQL-7B | models/sql7b |
+| GPT-OSS-20B | models/gptoss20b |
+
+## Environment Variables
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `VERSION` | Multi-turn method version | `v3` |
+| `LIMIT` | Sample limit (0 = full) | `100` (multi-turn), `0` (one-pass) |
+| `GPU_IDS` | GPU IDs for one-pass | `0,1` |
+| `DELAY` | Delay start in seconds | `0` |
+| `VERBOSE` | Print config debug info | unset |
+
+## Quick Reference
+
+```bash
+# Multi-turn: Single experiment
+VERSION=v3 LIMIT=200 bash sh/multi-turn/standard/bird/origin/qwen3-4b.sh
+
+# Multi-turn: Batch with over-generation
+LIMIT=200 bash sh/multi-turn/composition/bird/origin/run_overgen.sh
+
+# One-pass: Single experiment
+GPU_IDS=0,1 LIMIT=200 bash sh/one-pass/standard/bird/origin/qwen3-4b.sh
+
+# One-pass: Batch all models
+LIMIT=200 bash sh/one-pass/composition/run_bird.sh
+
+# Training
+bash sh/training/qwen3B/qwen3B_dapo_training.sh
+
+# Analysis
+bash sh/multi-turn/analyze.sh 200 bird
+```

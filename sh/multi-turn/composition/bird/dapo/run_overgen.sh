@@ -1,7 +1,7 @@
 #!/bin/bash
 # Bird DAPO with Over-Generation
 # over-generation (x4)
-# 运行 4 个 dapo 模型 on GPU 0-3
+# 运行 4 个 dapo 模型 on GPU 4-7
 
 set -e
 
@@ -25,7 +25,7 @@ LOG_DIR="logs/multi-turn/${LIMIT_PREFIX}${VERSION}/bird/dapo"
 mkdir -p "$LOG_DIR"
 
 echo "========================================================================"
-echo "Bird DAPO (Over-Gen): Running 4 dapo models on GPU 0-3"
+echo "Bird DAPO (Over-Gen): Running 4 dapo models on GPU 4-7"
 echo "========================================================================"
 echo "Dataset: Bird"
 echo "Version: ${VERSION}"
@@ -53,16 +53,16 @@ run_on_gpu() {
     fi
 }
 
-# Run 4 dapo models - GPU 0-3
+# Run 4 dapo models - GPU 4-7
 echo "Starting Bird dapo experiments with overgen..."
-run_on_gpu 0 "${BIRD_DIR}/dapo/qwen3b.sh" "${LOG_DIR}/qwen3b.log"
-run_on_gpu 1 "${BIRD_DIR}/dapo/qwen3-4b.sh" "${LOG_DIR}/qwen3-4b.log"
-run_on_gpu 2 "${BIRD_DIR}/dapo/qwen7b.sh" "${LOG_DIR}/qwen7b.log"
-run_on_gpu 3 "${BIRD_DIR}/dapo/qwen3-30b.sh" "${LOG_DIR}/qwen3-30b.log"
+run_on_gpu 4 "${BIRD_DIR}/dapo/qwen3b.sh" "${LOG_DIR}/qwen3b.log"
+run_on_gpu 5 "${BIRD_DIR}/dapo/qwen3-4b.sh" "${LOG_DIR}/qwen3-4b.log"
+run_on_gpu 6 "${BIRD_DIR}/dapo/qwen7b.sh" "${LOG_DIR}/qwen7b.log"
+run_on_gpu 7 "${BIRD_DIR}/dapo/qwen3-30b.sh" "${LOG_DIR}/qwen3-30b.log"
 
 echo ""
 echo "========================================================================"
-echo "Bird DAPO (Over-Gen) started! 4 experiments running on GPU 0-3"
+echo "Bird DAPO (Over-Gen) started! 4 experiments running on GPU 4-7"
 echo "========================================================================"
 echo ""
 echo "Monitor logs:"

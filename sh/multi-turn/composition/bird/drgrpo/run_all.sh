@@ -1,5 +1,5 @@
 #!/bin/bash
-# Bird DRGRPO All: 顺序运行所有 6 个版本 (GPU 0-3)
+# Bird DRGRPO All: 顺序运行所有 6 个版本 (GPU 4-7)
 # Usage: LIMIT=200 bash run_all.sh
 
 set -e
@@ -13,7 +13,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 trap '' HUP
 
 echo "========================================================================"
-echo "Bird DRGRPO All: 运行所有 6 个版本 (GPU 0-3)"
+echo "Bird DRGRPO All: 运行所有 6 个版本 (GPU 4-7)"
 echo "========================================================================"
 echo "LIMIT: ${LIMIT}"
 echo "1. v1  2. v2  3. v3  4. v3-force  5. v3-overgen  6. v3-force-overgen"
@@ -21,17 +21,17 @@ echo "========================================================================"
 
 # 1. v1
 echo "[$(date '+%H:%M:%S')] Starting: v1"
-bash "${SCRIPT_DIR}/run_0-3.sh" v1
+bash "${SCRIPT_DIR}/run_4-7.sh" v1
 echo "[$(date '+%H:%M:%S')] Completed: v1"
 
 # 2. v2
 echo "[$(date '+%H:%M:%S')] Starting: v2"
-bash "${SCRIPT_DIR}/run_0-3.sh" v2
+bash "${SCRIPT_DIR}/run_4-7.sh" v2
 echo "[$(date '+%H:%M:%S')] Completed: v2"
 
 # 3. v3
 echo "[$(date '+%H:%M:%S')] Starting: v3"
-bash "${SCRIPT_DIR}/run_0-3.sh" v3
+bash "${SCRIPT_DIR}/run_4-7.sh" v3
 echo "[$(date '+%H:%M:%S')] Completed: v3"
 
 # 4. v3-force
