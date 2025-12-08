@@ -33,7 +33,6 @@ NUM_GPUS=$(echo $GPU_IDS | tr "," "\n" | wc -l)
 
 # Paths
 OUTPUT_DIR="eval_tmp/inference/one-pass/${LIMIT_PREFIX}${MODEL_SHORT}/drgrpo_step15/bird"
-LOG_DIR="logs/one-pass/${LIMIT_PREFIX}${MODEL_SHORT}/drgrpo_step15/bird"
 
 # Dataset specific paths
 INPUT_FILE="data/BIRD/dev.json"
@@ -47,9 +46,8 @@ TEMPERATURE=0.8
 N=16
 TP_SIZE=1
 
-mkdir -p "$OUTPUT_DIR" "$LOG_DIR"
+mkdir -p "$OUTPUT_DIR"
 
-TIMESTAMP=$(date +'%Y%m%d-%H%M%S')
 
 echo "================================================================================"
 echo "Combined Inference + Evaluation"
@@ -86,7 +84,7 @@ else
         --table_value_cache_path "$TABLE_VALUE_CACHE" \
         --table_info_cache_path "$TABLE_INFO_CACHE" \
         --limit $LIMIT \
-        2>&1 | tee "$LOG_DIR/inference-$TIMESTAMP.log"
+        
 
     if [ ! -f "$PRED_FILE" ]; then
         echo "ERROR: Inference failed - prediction file not created"
@@ -109,7 +107,7 @@ python $EVAL_SCRIPT \
     --save_dir "$OUTPUT_DIR" \
     --mode all_metrics \
     --sampling_num 16 \
-    2>&1 | tee "$LOG_DIR/eval-$TIMESTAMP.log"
+    
 
 echo "[Phase 2] Evaluation - DONE"
 
@@ -122,5 +120,4 @@ echo "COMPLETED: qwen3b-drgrpo_step15 on bird"
 echo "================================================================================"
 echo "Predictions: $PRED_FILE"
 echo "Results:     $OUTPUT_DIR"
-echo "Logs:        $LOG_DIR"
 echo "================================================================================"

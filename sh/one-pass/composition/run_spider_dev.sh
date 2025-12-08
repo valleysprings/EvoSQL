@@ -7,7 +7,7 @@
 set -e
 
 # Set LIMIT before sourcing common_config (like multi-turn style)
-LIMIT=${LIMIT:-200}
+LIMIT=${LIMIT:-0}
 export LIMIT
 if [ "$LIMIT" -gt 0 ] 2>/dev/null; then LIMIT_PREFIX="limit${LIMIT}/"; else LIMIT_PREFIX="full/"; fi
 export LIMIT_PREFIX
@@ -28,9 +28,7 @@ echo "LIMIT: ${LIMIT} (0 = full dataset)"
 echo "LIMIT_PREFIX: ${LIMIT_PREFIX}"
 echo "========================================================================"
 
-LOG_DIR="logs/one-pass/${LIMIT_PREFIX}batch"
-mkdir -p "$LOG_DIR"
-
+LOG_BASE="logs/one-pass/${LIMIT_PREFIX}spider-dev"
 SCRIPT_BASE="sh/one-pass/standard/spider-dev"
 
 # All 20 scripts
@@ -58,20 +56,26 @@ SCRIPTS=(
 )
 
 run_on_gpu() {
-    local gpu_ids=$1; local script=$2; local log=$3
-    GPU_IDS=$gpu_ids LIMIT=$LIMIT bash "$script" > "$log" 2>&1 &
-    echo "  GPU $gpu_ids: $(basename $script) (PID: $!)"
+    local gpu_ids=$1; local script=$2; local log_path=$3
+    mkdir -p "$(dirname "$log_path")"
+    GPU_IDS=$gpu_ids LIMIT=$LIMIT bash "$script" > "$log_path" 2>&1 &
+    echo "  GPU $gpu_ids: $(basename $script) -> $log_path (PID: $!)"
+}
+
+get_log_path() {
+    local script=$1  # e.g., "grpo/qwen3-4b.sh"
+    echo "${LOG_BASE}/${script%.sh}.log"  # e.g., "logs/.../spider-dev/grpo/qwen3-4b.log"
 }
 
 run_quad() {
     local s1=$1 s2=$2 s3=$3 s4=$4
     echo "[$(date '+%H:%M:%S')] Running 4 models in parallel..."
-    [ -n "$s1" ] && run_on_gpu "0,1" "${SCRIPT_BASE}/$s1" "$LOG_DIR/spider_dev_$(echo $s1 | tr '/' '_').log"
-    [ -n "$s2" ] && run_on_gpu "2,3" "${SCRIPT_BASE}/$s2" "$LOG_DIR/spider_dev_$(echo $s2 | tr '/' '_').log"
-    [ -n "$s3" ] && run_on_gpu "4,5" "${SCRIPT_BASE}/$s3" "$LOG_DIR/spider_dev_$(echo $s3 | tr '/' '_').log"
-    [ -n "$s4" ] && run_on_gpu "6,7" "${SCRIPT_BASE}/$s4" "$LOG_DIR/spider_dev_$(echo $s4 | tr '/' '_').log"
+    [ -n "$s1" ] && run_on_gpu "0,1" "${SCRIPT_BASE}/$s1" "$(get_log_path $s1)"
+    [ -n "$s2" ] && run_on_gpu "2,3" "${SCRIPT_BASE}/$s2" "$(get_log_path $s2)"
+    [ -n "$s3" ] && run_on_gpu "4,5" "${SCRIPT_BASE}/$s3" "$(get_log_path $s3)"
+    [ -n "$s4" ] && run_on_gpu "6,7" "${SCRIPT_BASE}/$s4" "$(get_log_path $s4)"
     echo ""
-    echo "Monitor: tail -f ${LOG_DIR}/*.log"
+    echo "Monitor: tail -f ${LOG_BASE}/*/*.log"
     wait
     echo "[$(date '+%H:%M:%S')] Batch completed"
 }

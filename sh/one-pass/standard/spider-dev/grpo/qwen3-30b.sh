@@ -33,7 +33,6 @@ NUM_GPUS=$(echo $GPU_IDS | tr "," "\n" | wc -l)
 
 # Paths
 OUTPUT_DIR="eval_tmp/inference/one-pass/${LIMIT_PREFIX}${MODEL_SHORT}/grpo_step15/spider-dev"
-LOG_DIR="logs/one-pass/${LIMIT_PREFIX}${MODEL_SHORT}/grpo_step15/spider-dev"
 
 # Dataset specific paths
 INPUT_FILE="data/Spider/dev.json"
@@ -47,9 +46,8 @@ TEMPERATURE=0.8
 N=16
 TP_SIZE=2
 
-mkdir -p "$OUTPUT_DIR" "$LOG_DIR"
+mkdir -p "$OUTPUT_DIR"
 
-TIMESTAMP=$(date +'%Y%m%d-%H%M%S')
 
 echo "================================================================================"
 echo "Combined Inference + Evaluation"
@@ -75,7 +73,7 @@ else
 
     python src/inference/inference_dp.py \
         --nl2sql_ckpt_path "$MODEL_PATH" \
-        --dataset_name "spider" \
+        --dataset_name "spider-dev" \
         --input_file "$INPUT_FILE" \
         --output_file "$PRED_FILE" \
         --database_path "$DATABASE_PATH" \
@@ -86,7 +84,7 @@ else
         --table_value_cache_path "$TABLE_VALUE_CACHE" \
         --table_info_cache_path "$TABLE_INFO_CACHE" \
         --limit $LIMIT \
-        2>&1 | tee "$LOG_DIR/inference-$TIMESTAMP.log"
+        
 
     if [ ! -f "$PRED_FILE" ]; then
         echo "ERROR: Inference failed - prediction file not created"
@@ -104,12 +102,12 @@ echo "  Computing all metrics (greedy, major voting, pass@k)..."
 
 python $EVAL_SCRIPT \
     --pred "$PRED_FILE" \
-    --gold "$INPUT_FILE" \
+    --gold "data/Spider/dev_gold.sql" \
     --db_path "$DATABASE_PATH" \
     --save_dir "$OUTPUT_DIR" \
     --mode all_metrics \
     --sampling_num 16 \
-    2>&1 | tee "$LOG_DIR/eval-$TIMESTAMP.log"
+    
 
 echo "[Phase 2] Evaluation - DONE"
 
@@ -122,5 +120,4 @@ echo "COMPLETED: qwen3-30b-grpo_step15 on spider-dev"
 echo "================================================================================"
 echo "Predictions: $PRED_FILE"
 echo "Results:     $OUTPUT_DIR"
-echo "Logs:        $LOG_DIR"
 echo "================================================================================"
