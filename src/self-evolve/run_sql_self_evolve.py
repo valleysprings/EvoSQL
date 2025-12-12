@@ -49,6 +49,8 @@ from base import (
     save_checkpoint,
     load_latest_checkpoint,
     DEFAULT_CONSISTENCY_THRESHOLD,
+    DEFAULT_VERIFIER_TEMPERATURE,
+    DEFAULT_VERIFIER_MAX_TOKENS,
 )
 from variants.v1_rsa import RSASelfEvolve
 from variants.v2_execution import ExecutionBasedSelfEvolve
@@ -203,6 +205,79 @@ def load_bird(
     return data
 
 
+def load_synsql(
+    split: str = 'train',
+    data_dir: str = 'data',
+    database_path: str = None,
+    limit: Optional[int] = None
+):
+    """
+    Load SynSQL-2.5M dataset from parquet files.
+
+    Args:
+        split: 'train' or 'test'
+        data_dir: Directory containing parquet files
+        database_path: Path to databases
+        limit: Limit number of samples
+    """
+    import pandas as pd
+
+    if split == 'train':
+        data_file = os.path.join(data_dir, 'train.parquet')
+    elif split == 'test':
+        data_file = os.path.join(data_dir, 'test.parquet')
+    else:
+        raise ValueError(f"Unknown split: {split}")
+
+    if database_path is None:
+        database_path = os.path.join(data_dir, 'NL2SQL/SynSQL-2.5M/databases')
+
+    print(f"Loading SynSQL {split} dataset from: {data_file}")
+
+    df = pd.read_parquet(data_file)
+
+    if limit:
+        df = df.head(limit)
+
+    data = []
+    for idx, row in tqdm(df.iterrows(), desc=f"Processing SynSQL {split}", total=len(df)):
+        db_id = row['db_id']
+        db_path = os.path.join(database_path, db_id, f'{db_id}.sqlite')
+
+        # Extract prompt from the prompt field (it's a list of dicts)
+        prompt_data = row['prompt']
+        if isinstance(prompt_data, list) and len(prompt_data) > 0:
+            # Get the user message content which contains the full prompt
+            prompt_text = prompt_data[0].get('content', '') if isinstance(prompt_data[0], dict) else str(prompt_data[0])
+        else:
+            prompt_text = str(prompt_data)
+
+        # Get gold SQL from reward_model field
+        reward_model = row.get('reward_model', {})
+        if isinstance(reward_model, dict):
+            ground_truth = reward_model.get('ground_truth', {})
+            gold_sql = ground_truth.get('sql', row.get('sql', ''))
+        else:
+            gold_sql = row.get('sql', '')
+
+        data.append({
+            'prompt': prompt_text,
+            'ground_truth': {
+                'db_id': db_id,
+                'sql': gold_sql,
+                'question': row['question'],
+            },
+            'instruction': '',
+            'db_id': db_id,
+            'question': row['question'],
+            'gold_sql': gold_sql,
+            'db_path': db_path,
+        })
+
+    print(f"Loaded {len(data)} problems from SynSQL {split}")
+    return data
+
+
 # ========== SQL-specific Evaluation ==========
 
 def sql_evaluator_wrapper(candidates: List[str], ground_truth: Dict, data_source: str = 'spider') -> Dict:
@@ -354,11 +429,20 @@ def main():
 
     # Model and dataset
     parser.add_argument("--model", type=str, required=True, help="Model name or path")
-    parser.add_argument("--dataset", type=str, default="spider-dev", choices=["spider-dev", "spider-test", "bird"])
-    parser.add_argument("--split", type=str, default="dev", choices=["dev", "test"])
+    parser.add_argument("--critic-model", type=str, default=None,
+                       help="Separate critic model for scoring (if different from --model)")
+    parser.add_argument("--dataset", type=str, default="spider-dev",
+                       choices=["spider-dev", "spider-test", "bird", "synsql"])
+    parser.add_argument("--split", type=str, default="dev", choices=["dev", "test", "train"])
     parser.add_argument("--data-dir", type=str, default=None, help="Dataset directory")
     parser.add_argument("--database-path", type=str, default=None, help="Database path")
     parser.add_argument("--limit", type=int, default=None, help="Limit number of samples (for testing)")
+
+    # Data sharding for parallel execution
+    parser.add_argument("--shard-id", type=int, default=None,
+                       help="Shard ID for data parallel (0-indexed). Use with --num-shards")
+    parser.add_argument("--num-shards", type=int, default=None,
+                       help="Total number of shards. Each shard processes 1/num_shards of data")
 
     # Output
     parser.add_argument("--output", type=str, required=True, help="Output directory")
@@ -418,6 +502,10 @@ def main():
     parser.add_argument("--rollout-multiplier", type=int, default=1,
                        help="[V3] Over-generate N*K candidates when valid <= K//2 (default 1 = no over-sampling, recommend 3)")
 
+    # Debug options
+    parser.add_argument("--debug", action="store_true", default=False,
+                       help="Enable on-the-fly debug detection of high-confidence wrong predictions (logs to logs/debug/)")
+
     args = parser.parse_args()
 
     # Set default data directories
@@ -426,6 +514,8 @@ def main():
             args.data_dir = 'data/Spider'
         elif args.dataset == 'bird':
             args.data_dir = 'data/BIRD'
+        elif args.dataset == 'synsql':
+            args.data_dir = 'data'
 
     # Select dataset loader
     if args.dataset in ['spider-dev', 'spider-test']:
@@ -444,6 +534,14 @@ def main():
             'database_path': args.database_path,
             'limit': args.limit
         }
+    elif args.dataset == 'synsql':
+        dataset_loader = load_synsql
+        dataset_kwargs = {
+            'split': args.split,
+            'data_dir': args.data_dir,
+            'database_path': args.database_path,
+            'limit': args.limit
+        }
 
     # Parse M values (single or list)
     if args.M_list:
@@ -454,6 +552,18 @@ def main():
         print(f"{'='*60}\n")
     else:
         M_values = [args.M]
+
+    # Helper function to apply sharding to dataset
+    def apply_sharding(dataset, shard_id, num_shards):
+        """Split dataset into shards and return the shard for this worker."""
+        if shard_id is None or num_shards is None:
+            return dataset
+        total = len(dataset)
+        shard_size = (total + num_shards - 1) // num_shards  # ceiling division
+        start = shard_id * shard_size
+        end = min(start + shard_size, total)
+        print(f"Sharding: shard {shard_id}/{num_shards}, samples {start}-{end} of {total}")
+        return dataset[start:end]
 
     # Run SQL self-evolve based on method selection
     if args.method == "v1":
@@ -477,6 +587,7 @@ def main():
         # Load dataset ONCE
         print("Loading dataset...")
         dataset = dataset_loader(**dataset_kwargs)
+        dataset = apply_sharding(dataset, args.shard_id, args.num_shards)
 
         for M in M_values:
             output_dir = args.output if len(M_values) == 1 else os.path.join(args.output, f'M{M}')
@@ -528,16 +639,38 @@ def main():
         # V3: Skeleton-based with LLM verifier (recommended)
         print(f"\n{'='*60}")
         print(f"Using V3 (Skeleton-based with LLM Verifier) method")
+        if args.critic_model and args.critic_model != args.model:
+            print(f"Dual model mode: generator={args.model}, critic={args.critic_model}")
         print(f"{'='*60}\n")
 
-        # Load model ONCE
-        print("Loading model (will be shared across all M values)...")
+        # Extract debug config from output path and args
+        # Expected path format: eval_tmp/inference/{limit_prefix}/{version}/{model}/{method}/{dataset}/
+        debug_config = {
+            'dataset': args.dataset,
+        }
+        # Try to extract from output path
+        output_parts = args.output.replace('\\', '/').split('/')
+        # Look for limit prefix (limitXXX or full)
+        for part in output_parts:
+            if part.startswith('limit') or part == 'full':
+                debug_config['limit_prefix'] = part
+            elif part in ['v1', 'v2', 'v3', 'v3-overgen', 'v3-force', 'v3-force-overgen']:
+                debug_config['version'] = part
+            elif part in ['origin', 'dapo', 'drgrpo', 'grpo']:
+                debug_config['method'] = part
+            elif 'qwen' in part.lower():
+                debug_config['model'] = part
+
+        # Load model(s)
+        print("Loading model(s)...")
         evolve = SkeletonSelfEvolve(
             model_name=args.model,
+            critic_model_name=args.critic_model,
+            critic_tp_size=1,  # Use single GPU for critic
             use_llm_skeleton=args.use_llm_skeleton,
             use_verifier=args.use_verifier,
-            verifier_temperature=0.1,
-            verifier_max_tokens=64,
+            verifier_temperature=DEFAULT_VERIFIER_TEMPERATURE,
+            verifier_max_tokens=DEFAULT_VERIFIER_MAX_TOKENS,
             first_round_temperature=args.first_round_temperature,
             consistency_threshold=args.consistency_threshold,
             skip_mutation_if_consistent=not args.no_skip_consistent,
@@ -545,15 +678,20 @@ def main():
             only_mutate_valid=args.only_mutate_valid,
             force_mutation=args.force_mutation,
             rollout_multiplier=args.rollout_multiplier,
+            debug=args.debug,
+            debug_log_dir='logs/debug',
             tp_size=args.tp_size,
             dtype=args.dtype,
             seed=args.seed,
         )
+        # Set debug config for structured logging
+        evolve.debug_config = debug_config
         evolve.setup()  # Load model once
 
         # Load dataset ONCE
         print("Loading dataset...")
         dataset = dataset_loader(**dataset_kwargs)
+        dataset = apply_sharding(dataset, args.shard_id, args.num_shards)
 
         # Run experiments for each M value
         for M in M_values:
@@ -624,6 +762,7 @@ def main():
         # Load dataset ONCE
         print("Loading dataset...")
         dataset = dataset_loader(**dataset_kwargs)
+        dataset = apply_sharding(dataset, args.shard_id, args.num_shards)
 
         for M in M_values:
             output_dir = args.output if len(M_values) == 1 else os.path.join(args.output, f'M{M}')

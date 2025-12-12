@@ -4,9 +4,30 @@ Candidate Pool for SQL Self-Evolve.
 - Each candidate has a 'valid' flag set at creation
 - get_top_k returns by confidence (mixed valid/invalid)
 - Final pass@K evaluation uses only valid candidates
+- Greedy selection uses result clustering to break ties
 """
 from typing import List, Dict, Optional
 from dataclasses import dataclass, field
+from collections import Counter
+
+
+def _normalize_result(result) -> Optional[tuple]:
+    """
+    Normalize SQL execution result for comparison.
+    Converts to tuple of tuples for hashability.
+    """
+    if result is None:
+        return None
+    try:
+        normalized = []
+        for row in result:
+            if isinstance(row, (list, tuple)):
+                normalized.append(tuple(row))
+            else:
+                normalized.append((row,))
+        return tuple(sorted(normalized))  # Sort for order-independent comparison
+    except:
+        return None
 
 
 @dataclass
@@ -16,6 +37,7 @@ class CandidatePool:
     - No deduplication to preserve diversity for maj@K
     - Keeps ALL candidates with 'valid' flag
     - get_top_k returns top-k by confidence (regardless of valid)
+    - Greedy selection breaks ties using result clustering (majority vote)
     """
 
     candidates: List[Dict] = field(default_factory=list)
@@ -83,12 +105,71 @@ class CandidatePool:
 
     def get_top_k_valid(self, k: int) -> List[Dict]:
         """
-        Get top-K valid candidates by confidence only.
-        For final pass@K evaluation output.
+        Get top-K valid candidates by confidence, with result clustering for ties.
+
+        When multiple candidates have the same confidence, prefer the one whose
+        execution result appears most frequently among all candidates at that
+        confidence level (majority vote). This helps select the most likely
+        correct answer when the verifier gives the same score to multiple candidates.
         """
         valid = self.get_valid()
-        sorted_valid = sorted(valid, key=lambda x: x.get('confidence', 0), reverse=True)
-        return sorted_valid[:k]
+        if not valid:
+            return []
+
+        # Group by confidence
+        conf_groups = {}
+        for cand in valid:
+            conf = cand.get('confidence', 0)
+            if conf not in conf_groups:
+                conf_groups[conf] = []
+            conf_groups[conf].append(cand)
+
+        # Sort confidence levels descending
+        sorted_confs = sorted(conf_groups.keys(), reverse=True)
+
+        result = []
+        for conf in sorted_confs:
+            if len(result) >= k:
+                break
+
+            group = conf_groups[conf]
+
+            if len(group) == 1:
+                # No tie, just add
+                result.append(group[0])
+            else:
+                # Tie at this confidence level - use result clustering
+                # Count result frequencies
+                result_counts = Counter()
+                result_to_cands = {}
+
+                for cand in group:
+                    exec_result = cand.get('exec_info', {}).get('result')
+                    norm_result = _normalize_result(exec_result)
+                    if norm_result is not None:
+                        result_counts[norm_result] += 1
+                        if norm_result not in result_to_cands:
+                            result_to_cands[norm_result] = []
+                        result_to_cands[norm_result].append(cand)
+
+                # Sort by frequency (most common first), then add candidates
+                for norm_result, count in result_counts.most_common():
+                    if len(result) >= k:
+                        break
+                    for cand in result_to_cands[norm_result]:
+                        if len(result) >= k:
+                            break
+                        if cand not in result:
+                            result.append(cand)
+
+                # Add any remaining candidates (those with None results)
+                for cand in group:
+                    if len(result) >= k:
+                        break
+                    if cand not in result:
+                        result.append(cand)
+
+        return result[:k]
 
     def get_best_base(self) -> Optional[Dict]:
         """Get the candidate with highest confidence as base for over-gen."""
@@ -97,7 +178,7 @@ class CandidatePool:
         return max(self.candidates, key=lambda x: x.get('confidence', 0))
 
     def update_scores(self, scored_candidates: List[Dict]):
-        """Update confidence scores for candidates by matching SQL."""
+        """Update confidence scores and next_target for candidates by matching SQL."""
         score_map = {}
         for c in scored_candidates:
             sql = c.get('sql', '')
@@ -109,6 +190,13 @@ class CandidatePool:
                 scored = score_map[sql]
                 cand['confidence'] = scored.get('confidence', 0)
                 cand['verifier_scores'] = scored.get('verifier_scores', {})
+                # New: also update next_target, issues, and verifier_raw_response
+                if 'next_target' in scored:
+                    cand['next_target'] = scored['next_target']
+                if 'issues' in scored:
+                    cand['issues'] = scored['issues']
+                if 'verifier_raw_response' in scored:
+                    cand['verifier_raw_response'] = scored['verifier_raw_response']
 
     def mark_invalid_zero(self):
         """Mark all invalid candidates with confidence=0."""

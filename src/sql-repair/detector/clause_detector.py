@@ -9,14 +9,26 @@ Can use either:
 
 import re
 import json
+import os
+import sys
 from typing import Dict, List, Optional, Any, Union
 from dataclasses import dataclass
 
-from .error_types import (
-    ClauseType, ErrorType, ClauseError, DetectionResult,
-    classify_error_severity
-)
-from .sql_parser import SQLParser, ParsedSQL
+# Handle both package and standalone imports
+try:
+    from .error_types import (
+        ClauseType, ErrorType, ClauseError, DetectionResult,
+        classify_error_severity
+    )
+    from .sql_parser import SQLParser, ParsedSQL
+except ImportError:
+    # Standalone import
+    sys.path.insert(0, os.path.dirname(__file__))
+    from error_types import (
+        ClauseType, ErrorType, ClauseError, DetectionResult,
+        classify_error_severity
+    )
+    from sql_parser import SQLParser, ParsedSQL
 
 
 # ==============================================================================

@@ -10,74 +10,8 @@ from typing import List, Dict, Any
 from concurrent.futures import ThreadPoolExecutor
 from func_timeout import func_timeout, FunctionTimedOut
 
-
-def extract_sql_from_response(response: str) -> str:
-    """
-    Extract SQL query from model response.
-
-    Tries multiple patterns in order:
-    1. SQL code block (```sql ... ```)
-    2. Generic code block (``` ... ```)
-    3. Answer tags (<answer> ... </answer>)
-    4. Raw SELECT statement with FROM clause (to avoid matching natural language)
-
-    Args:
-        response: Model response text
-
-    Returns:
-        Extracted SQL query string
-    """
-    if not response:
-        return ""
-
-    # Try to find SQL in sql code block
-    pattern = r"```sql\s*(.*?)\s*```"
-    matches = re.findall(pattern, response, re.DOTALL | re.IGNORECASE)
-    if matches:
-        return matches[-1].strip()
-
-    # Try to find SQL in generic code block
-    pattern = r"```\s*(SELECT\s+.*?)\s*```"
-    matches = re.findall(pattern, response, re.DOTALL | re.IGNORECASE)
-    if matches:
-        return matches[-1].strip()
-
-    # Try to find SQL in answer tags
-    pattern = r"<answer>\s*(.*?)\s*</answer>"
-    matches = re.findall(pattern, response, re.DOTALL | re.IGNORECASE)
-    if matches:
-        sql = matches[-1].strip()
-        # Remove ```sql``` if present inside answer tags
-        sql = re.sub(r"```sql\s*", "", sql, flags=re.IGNORECASE)
-        sql = re.sub(r"\s*```", "", sql)
-        # Check if this looks like valid SQL
-        if re.search(r'\bSELECT\b.*\bFROM\b', sql, re.IGNORECASE | re.DOTALL):
-            return sql.strip()
-        # Might be just explanation, continue to fallback
-
-    # Fallback: try to find SELECT statement with FROM clause
-    # This pattern requires SELECT ... FROM to avoid matching natural language like
-    # "Select from the frpm table" or "Select only the column"
-    pattern = r"(SELECT\s+(?:DISTINCT\s+)?(?:\*|[\w\s,`'\[\]().*]+)\s+FROM\s+.+?)(?:;|$)"
-    matches = re.findall(pattern, response, re.DOTALL | re.IGNORECASE)
-    if matches:
-        sql = matches[-1].strip()
-        # Validate it looks like proper SQL (has actual column/table references)
-        # Reject if it looks like natural language (has numbered steps, bullet points, etc.)
-        if not re.search(r'^\d+\.\s', sql, re.MULTILINE) and not re.search(r'^-\s', sql, re.MULTILINE):
-            return sql
-
-    # Last resort: try to find any SELECT ... FROM pattern
-    pattern = r"(SELECT\s+.+?\s+FROM\s+.+?)(?:;|$)"
-    matches = re.findall(pattern, response, re.DOTALL | re.IGNORECASE)
-    if matches:
-        sql = matches[-1].strip()
-        # Reject natural language patterns
-        if not re.search(r'^\d+\.\s', sql, re.MULTILINE) and not re.search(r'^-\s', sql, re.MULTILINE):
-            return sql
-
-    # If nothing found, return empty string rather than natural language
-    return ""
+# Import from centralized parsing module
+from utils.parsing_utils import extract_sql_from_response, get_exec_status_string
 
 
 def execute_sql_check(db_path: str, sql: str, timeout: float = 30.0) -> Dict[str, Any]:
@@ -176,26 +110,3 @@ def execute_candidates_parallel(
             results.append(future.result())
 
     return results
-
-
-def get_exec_status_string(exec_info: Dict[str, Any]) -> str:
-    """
-    Convert execution info to human-readable string.
-
-    Args:
-        exec_info: Execution result dict from execute_sql_check
-
-    Returns:
-        Human-readable status string
-    """
-    if not exec_info:
-        return "NOT EXECUTED"
-    if exec_info.get('timeout'):
-        return "TIMEOUT"
-    elif not exec_info.get('syntax_valid'):
-        error_msg = exec_info.get('error_msg', 'unknown')[:50]
-        return f"SYNTAX ERROR: {error_msg}"
-    elif exec_info.get('has_result'):
-        return f"OK, {exec_info.get('num_rows', '?')} rows returned"
-    else:
-        return "OK, empty result"

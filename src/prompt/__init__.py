@@ -30,21 +30,22 @@ from .v2_execution import (
 )
 
 # ==============================================================================
-# V3 Skeleton prompts (skeleton extraction + mutation + verifier)
+# V3 Skeleton prompts (refactored: mutation + combined score/target)
 # ==============================================================================
 from .v3_skeleton import (
-    build_skeleton_extract_prompt,
     build_mutation_prompt,
-    build_verifier_prompt,
-    build_target_selection_prompt,
-    parse_target_selection,
-    parse_verifier_score,
+    build_score_and_target_prompt,
+    parse_score_and_target,
+    get_mutation_instruction,
     MUTATION_TARGETS,
     MUTATION_INSTRUCTIONS,
-    SKELETON_EXTRACT_PROMPT,
+    MUTATION_INSTRUCTIONS_MODIFY,
+    MUTATION_INSTRUCTIONS_ADD,
+    SKELETON_KEYWORDS,
+    GENERAL_TARGET,
     SQL_MUTATION_SYSTEM,
     SQL_MUTATION_TEMPLATE,
-    SQL_VERIFIER_PROMPT,
+    SQL_SCORE_AND_TARGET_PROMPT,
 )
 
 # ==============================================================================
@@ -72,19 +73,20 @@ __all__ = [
     'SQL_AGGREGATION_SYSTEM',
     'SQL_AGGREGATION_INSTRUCTIONS',
 
-    # ===== V3 Skeleton prompts =====
-    'build_skeleton_extract_prompt',
+    # ===== V3 Skeleton prompts (refactored) =====
     'build_mutation_prompt',
-    'build_verifier_prompt',
-    'build_target_selection_prompt',
-    'parse_target_selection',
-    'parse_verifier_score',
+    'build_score_and_target_prompt',
+    'parse_score_and_target',
+    'get_mutation_instruction',
     'MUTATION_TARGETS',
     'MUTATION_INSTRUCTIONS',
-    'SKELETON_EXTRACT_PROMPT',
+    'MUTATION_INSTRUCTIONS_MODIFY',
+    'MUTATION_INSTRUCTIONS_ADD',
+    'SKELETON_KEYWORDS',
+    'GENERAL_TARGET',
     'SQL_MUTATION_SYSTEM',
     'SQL_MUTATION_TEMPLATE',
-    'SQL_VERIFIER_PROMPT',
+    'SQL_SCORE_AND_TARGET_PROMPT',
 
     # ===== Inference prompts =====
     'INPUT_PROMPT_TEMPLATE',

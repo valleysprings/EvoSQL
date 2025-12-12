@@ -4,7 +4,7 @@
 
 set -e
 
-VERSION=${1:-${VERSION:-v3}}
+VERSION=${1:-${VERSION:-v1}}
 DELAY=${DELAY:-0}
 LIMIT=${LIMIT:-200}
 export VERSION LIMIT

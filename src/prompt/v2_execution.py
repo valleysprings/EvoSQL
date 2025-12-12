@@ -23,6 +23,11 @@ Instructions:
 - Note that while the reasoning process and SQL query need to be enclosed within <think> </think> and <answer> </answer> tags respectively, this should not affect the quality of the SQL generation.
 - The answer must contain the SQL query within ```sql ``` tags.
 
+IMPORTANT - Pay attention to column data types in the schema:
+- `text` columns need quotes: WHERE col = 'value'
+- `integer` columns should NOT have quotes: WHERE col = 123
+- `text` columns storing numeric strings (e.g., '01', '02') must use quotes to preserve leading zeros
+
 Output Format:
 In your answer, please enclose the generated SQL query in a code block:
 ```sql

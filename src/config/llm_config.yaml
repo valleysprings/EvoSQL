@@ -30,9 +30,10 @@ skeleton_extraction:
   max_tokens: 512
 
 # Verifier settings
+# Note: max_tokens must be high enough for Qwen3 models which use <think> tags
 verifier:
   temperature: 0.1
-  max_tokens: 256
+  max_tokens: 1024
 
 # Consistency check thresholds (simplified, removed skeleton_consistency)
 # Note: Higher thresholds make mutation MORE likely (harder to skip)

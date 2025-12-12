@@ -1,10 +1,14 @@
 """
-Skeleton-Based Self-Evolve.
+Skeleton-Based Self-Evolve (Refactored).
 
-Key improvements over RSA/V2:
-- Extract skeleton after round 0 (structural template)
-- Mutation focuses on specific SQL parts (WHERE, SELECT, JOIN, etc.)
-- LLM confidence scoring for selection (no gold answer leakage)
+Key architecture:
+- Two unified operators:
+  1. Execute: Generate → SQL extraction → Execute → Add to pool (with skeleton)
+  2. ScoreAndTarget: LLM scoring + mutation target selection (one vLLM call)
+
+Flow:
+- Round 0: Elicit → Execute → ScoreAndTarget
+- Round 1+: Mutate (using targets from previous round) → Execute → ScoreAndTarget
 """
 
 import os
@@ -18,24 +22,16 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../..'))
 
 from prompt.v2_execution import build_elicit_prompt
 from prompt.v3_skeleton import (
-    build_skeleton_extract_prompt,
     build_mutation_prompt,
-    build_verifier_prompt,
-    build_target_selection_prompt,
-    parse_target_selection,
-    parse_verifier_score,
+    build_score_and_target_prompt,
+    parse_score_and_target,
     MUTATION_TARGETS,
-    MUTATION_INSTRUCTIONS,
 )
 from core.base_evolve import BaseSelfEvolve
 from base.candidate_pool import CandidatePool
 from utils.skeleton_utils import (
     extract_skeleton,
-    extract_skeleton_simple,
     check_consistency,
-    run_verifier_batch,
-    DEFAULT_SKELETON_TEMPERATURE,
-    DEFAULT_SKELETON_MAX_TOKENS,
     DEFAULT_VERIFIER_TEMPERATURE,
     DEFAULT_VERIFIER_MAX_TOKENS,
     DEFAULT_EXEC_TIMEOUT,
@@ -46,17 +42,27 @@ from utils.skeleton_utils import (
 
 class SkeletonSelfEvolve(BaseSelfEvolve):
     """
-    Skeleton-Based implementation.
+    Skeleton-Based implementation with unified operators.
 
-    Uses skeleton extraction and targeted mutation:
-    - Iter 0: Elicit + extract skeleton from best candidate
-    - Iter 1+: Mutation prompts targeting different SQL parts
-    - LLM confidence scoring for selection
+    Two core operators:
+    1. _execute_to_pool: Execute SQL and add to pool (with skeleton extraction)
+    2. _score_and_select_targets: Combined scoring + target selection
+
+    Flow per round:
+    - Round 0: Elicit → Execute → ScoreAndTarget
+    - Round 1+: Mutate → Execute → ScoreAndTarget
+
+    Supports dual-model mode:
+    - generator_llm: For elicit/mutation (main model)
+    - critic_llm: For scoring/target selection (can be separate model)
     """
 
     def __init__(
         self,
         model_name: str,
+        # Dual model support
+        critic_model_name: str = None,
+        critic_tp_size: int = 1,
         # Skeleton extraction
         use_llm_skeleton: bool = False,
         # Verifier
@@ -64,25 +70,29 @@ class SkeletonSelfEvolve(BaseSelfEvolve):
         verifier_temperature: float = DEFAULT_VERIFIER_TEMPERATURE,
         verifier_max_tokens: int = DEFAULT_VERIFIER_MAX_TOKENS,
         # Temperature control
-        first_round_temperature: float = None,  # If set, use different temp for round 0
+        first_round_temperature: float = None,
         # Consistency check
         consistency_threshold: float = DEFAULT_CONSISTENCY_THRESHOLD,
         valid_ratio_threshold: float = DEFAULT_VALID_RATIO_THRESHOLD,
         skip_mutation_if_consistent: bool = True,
         # Execution
         exec_timeout: float = DEFAULT_EXEC_TIMEOUT,
-        # Result-oriented mutation strategy (NEW)
-        only_mutate_valid: bool = True,  # Only mutate candidates with valid results
-        force_mutation: bool = False,  # Force mutation even if LLM selects NONE
-        # Over-sampling strategy (NEW)
-        rollout_multiplier: int = 1,  # Generate rollout_multiplier * K candidates, filter to K valid ones
+        # Mutation strategy
+        force_mutation: bool = False,
+        # Over-sampling strategy
+        rollout_multiplier: int = 1,
+        # Debug mode
+        debug: bool = False,
+        debug_log_dir: str = 'logs/debug',
         **kwargs
     ):
         """
         Initialize skeleton-based self-evolve.
 
         Args:
-            model_name: Model path
+            model_name: Model path for generator (elicit/mutation)
+            critic_model_name: Model path for critic (scoring). If None, uses model_name.
+            critic_tp_size: Tensor parallel size for critic model (default 1 for single GPU)
             use_llm_skeleton: Use LLM for skeleton extraction
             use_verifier: Use LLM verifier for confidence scoring
             verifier_temperature: Temperature for verifier generation
@@ -92,12 +102,20 @@ class SkeletonSelfEvolve(BaseSelfEvolve):
             valid_ratio_threshold: Min ratio of syntax-valid candidates
             skip_mutation_if_consistent: Skip mutation for consistent problems
             exec_timeout: SQL execution timeout
-            only_mutate_valid: Only select candidates with syntax_valid AND has_result for mutation
             force_mutation: Force mutation even when LLM selects NONE (use GENERAL target)
-            rollout_multiplier: Generate N*K candidates per round, keep top-K valid (default 1 = no over-sampling)
+            rollout_multiplier: Generate N*K candidates when valid <= K//2 (default 1 = no over-sampling)
+            debug: Enable on-the-fly debug detection of high-confidence wrong predictions
+            debug_log_dir: Directory for debug logs
             **kwargs: Additional args
         """
         super().__init__(model_name, **kwargs)
+
+        # Dual model support
+        self.critic_model_name = critic_model_name
+        self.critic_tp_size = critic_tp_size
+        self.use_dual_model = critic_model_name is not None and critic_model_name != model_name
+        self.critic_llm = None  # Will be initialized in setup()
+
         self.use_llm_skeleton = use_llm_skeleton
         self.use_verifier = use_verifier
         self.verifier_temperature = verifier_temperature
@@ -107,9 +125,52 @@ class SkeletonSelfEvolve(BaseSelfEvolve):
         self.valid_ratio_threshold = valid_ratio_threshold
         self.skip_mutation_if_consistent = skip_mutation_if_consistent
         self.exec_timeout = exec_timeout
-        self.only_mutate_valid = only_mutate_valid
         self.force_mutation = force_mutation
         self.rollout_multiplier = rollout_multiplier
+
+        # Debug mode
+        self.debug = debug
+        self.debug_log_dir = debug_log_dir
+        self.debug_config = {}  # Will be set in evolve_loop
+        self.debugger = None
+        # Debugger initialization is deferred to evolve_loop when we have dataset info
+
+    def setup(self):
+        """Initialize model(s) and tokenizer(s)."""
+        from transformers import AutoTokenizer
+        from config import create_llm
+
+        # Load main tokenizer
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            self.model_name,
+            trust_remote_code=True,
+            local_files_only=True
+        )
+
+        # Load generator model
+        print(f"Loading generator model: {self.model_name}")
+        self.llm = create_llm(
+            model_name=self.model_name,
+            tp_size=self.tp_size,
+            dtype=self.dtype,
+            seed=self.seed
+        )
+
+        # Load critic model if different
+        if self.use_dual_model:
+            print(f"Loading critic model: {self.critic_model_name} (tp_size={self.critic_tp_size})")
+            self.critic_llm = create_llm(
+                model_name=self.critic_model_name,
+                tp_size=self.critic_tp_size,
+                dtype=self.dtype,
+                seed=self.seed
+            )
+            print(f"✓ Dual model mode enabled: generator + critic")
+        else:
+            # Use same model for both
+            self.critic_llm = self.llm
+            if self.critic_model_name:
+                print(f"Using single model for both generation and scoring")
 
     def get_extra_problem_fields(self, row: Dict) -> Dict:
         """Add skeleton-specific fields."""
@@ -176,138 +237,244 @@ class SkeletonSelfEvolve(BaseSelfEvolve):
         sorted_cands = sorted(candidates, key=lambda x: x.get('confidence', 0), reverse=True)
         return sorted_cands[:M]
 
-    def extract_skeleton(self, sql: str) -> str:
-        """
-        Extract skeleton from SQL.
+    # ==========================================================================
+    # OPERATOR 1: Execute - Unified execution and pool management
+    # ==========================================================================
 
-        Args:
-            sql: SQL query
-
-        Returns:
-            Skeleton template
-        """
-        if self.use_llm_skeleton:
-            return self._extract_skeleton_llm(sql)
-        return extract_skeleton_simple(sql)
-
-    def _extract_skeletons_batch(self, sqls: List[str]) -> List[str]:
-        """
-        Batch extract skeletons using LLM.
-
-        Args:
-            sqls: List of SQL queries
-
-        Returns:
-            List of skeleton templates
-        """
-        import re
-
-        if not sqls:
-            return []
-
-        # Build all prompts
-        prompts = []
-        for sql in sqls:
-            prompt = build_skeleton_extract_prompt(sql)
-            chat_prompt = self.render_prompt(prompt)
-            prompts.append(chat_prompt)
-
-        # Single batch LLM call (use config values)
-        print(f"Extracting {len(prompts)} skeletons with LLM...")
-        from vllm import SamplingParams
-        sampling_params = SamplingParams(
-            n=1,
-            temperature=DEFAULT_SKELETON_TEMPERATURE,
-            max_tokens=DEFAULT_SKELETON_MAX_TOKENS
-        )
-        outputs = self.llm.generate(prompts, sampling_params)
-
-        # Parse results
-        skeletons = []
-        for output, sql in zip(outputs, sqls):
-            response = output.outputs[0].text
-            skeleton_match = re.search(r'skeleton[:\s]*(.*?)(?:\n\n|mutable|$)', response, re.IGNORECASE | re.DOTALL)
-            if skeleton_match:
-                skeletons.append(skeleton_match.group(1).strip())
-            else:
-                skeletons.append(extract_skeleton_simple(sql))
-
-        return skeletons
-
-    def _run_verifier(
+    def _execute_to_pool(
         self,
         problems: List[Dict],
-        all_candidates: List[List[Dict]]
-    ) -> List[List[Dict]]:
+        responses_or_outputs,
+        metadata: List[Dict] = None,
+        source: str = "elicit"
+    ) -> int:
         """
-        Run LLM verifier on all candidates.
+        Unified Execute Operator: Execute SQL and add to pool.
+
+        Handles both:
+        - Round 0 elicit responses: List[List[str]] (responses per problem)
+        - Round 1+ mutation outputs: vLLM outputs with metadata
 
         Args:
             problems: List of problem dicts
-            all_candidates: List of candidate lists (one per problem)
+            responses_or_outputs: Either List[List[str]] or vLLM outputs
+            metadata: Metadata list for mutation outputs (prob_idx, target)
+            source: Source label ("elicit" or "mutation")
 
         Returns:
-            Updated candidate lists with confidence scores added
+            Total number of candidates added
         """
-        return run_verifier_batch(
-            llm=self.llm,
-            problems=problems,
-            all_candidates=all_candidates,
-            render_prompt_fn=self.render_prompt,
-            get_status_string_fn=self.get_status_string,
-            build_verifier_prompt_fn=build_verifier_prompt,
-            parse_verifier_score_fn=parse_verifier_score,
-            verifier_temperature=self.verifier_temperature,
-            verifier_max_tokens=self.verifier_max_tokens,
-        )
+        from collections import defaultdict
 
-    def _finalize_top_k(
-        self,
-        problems: List[Dict],
-        K: int,
-        M: int,
-        iteration: int
-    ):
-        """
-        Step 4: Select top-K from ALL history for final output.
-        Called on last iteration.
-        """
-        print(f"\n=== Final Round (iteration {iteration}) - Selecting top-K from all history ===")
+        # Normalize input to grouped format: prob_idx -> [(raw_text, target), ...]
+        grouped = defaultdict(list)
 
+        if metadata is not None:
+            # Mutation outputs with metadata
+            for output, meta in zip(responses_or_outputs, metadata):
+                prob_idx = meta['prob_idx']
+                target = meta.get('target', 'GENERAL')
+                for out in output.outputs:
+                    grouped[prob_idx].append((out.text, target))
+        else:
+            # Elicit responses: List[List[str]]
+            for prob_idx, resps in enumerate(responses_or_outputs):
+                for resp in resps:
+                    grouped[prob_idx].append((resp, "ELICIT"))
+
+        if not grouped:
+            return 0
+
+        # Execute per problem
+        total_added = 0
+        for prob_idx, items in grouped.items():
+            problem = problems[prob_idx]
+            pool = problem['pool']
+            db_path = problem.get('db_path')
+
+            # Extract raw texts for parallel execution
+            raw_texts = [item[0] for item in items]
+
+            # Execute in parallel
+            if db_path:
+                exec_infos = self.execute_parallel(raw_texts, db_path, timeout=self.exec_timeout)
+            else:
+                exec_infos = [{'sql': self.extract_sql(resp)} for resp in raw_texts]
+
+            # Add to pool with skeleton
+            for (raw_text, target), exec_info in zip(items, exec_infos):
+                sql = exec_info.get('sql', '')
+                skeleton = extract_skeleton(sql)
+                cand = {
+                    'sql': sql,
+                    'raw_response': raw_text,
+                    'skeleton': skeleton,
+                    'exec_info': exec_info,
+                    'mutation_target': target,
+                    'source': source,
+                }
+                if pool.add(cand):
+                    total_added += 1
+
+        return total_added
+
+    # ==========================================================================
+    # OPERATOR 2: ScoreAndTarget - Combined scoring + target selection
+    # ==========================================================================
+
+    def _score_and_select_targets(self, problems: List[Dict]) -> int:
+        """
+        Unified ScoreAndTarget Operator: Score candidates AND select mutation targets.
+
+        One vLLM call per candidate that:
+        1. Assigns confidence score (1-10)
+        2. Selects mutation target for next round
+
+        Only processes unscored valid candidates.
+
+        Args:
+            problems: List of problem dicts
+
+        Returns:
+            Total number of candidates scored
+        """
+        from vllm import SamplingParams
+
+        # Collect all unscored valid candidates
+        all_prompts = []
+        prompt_to_idx = []  # (prob_idx, cand_idx_in_unscored_list)
+
+        unscored_lists = []
         for prob_idx, problem in enumerate(problems):
-            all_history = []
-            for round_cands in problem.get('candidate_history', []):
-                all_history.extend(round_cands)
+            unscored = problem['pool'].get_unscored_valid()
+            unscored_lists.append(unscored)
 
-            if all_history:
-                # Sort by confidence and select top-K
-                sorted_all = sorted(
-                    all_history,
-                    key=lambda x: x.get('confidence', 0),
-                    reverse=True
+            for cand_idx, cand in enumerate(unscored):
+                sql = cand.get('sql', '')
+                exec_status = self.get_status_string(cand.get('exec_info', {}))
+                prompt = build_score_and_target_prompt(
+                    question=problem['orig_prompt'],
+                    sql=sql,
+                    exec_status=exec_status
                 )
-                problem['top_k_candidates'] = sorted_all[:K]
-                problem['selected_candidates'] = self.select_candidates(sorted_all, M)
+                all_prompts.append(self.render_prompt(prompt))
+                prompt_to_idx.append((prob_idx, cand_idx))
 
-                # Log scoring summary for this problem
-                top_k = sorted_all[:K]
-                print(f"\n[Problem {prob_idx}] Top-{K} candidates by confidence:")
-                for rank, cand in enumerate(top_k, 1):
-                    conf = cand.get('confidence', 0)
-                    scores = cand.get('verifier_scores', {})
-                    syntax = scores.get('syntax', '-')
-                    schema = scores.get('schema', '-')
-                    logic = scores.get('logic', '-')
-                    completeness = scores.get('completeness', '-')
-                    sql_preview = cand.get('sql', '')[:80].replace('\n', ' ')
-                    target = cand.get('mutation_target', 'elicit')
-                    print(f"  #{rank}: conf={conf}, syntax={syntax}, schema={schema}, "
-                          f"logic={logic}, comp={completeness}, target={target}")
-                    print(f"       SQL: {sql_preview}...")
+        total_unscored = len(all_prompts)
+        if total_unscored == 0:
+            print(f"         No unscored candidates to process")
+            return 0
 
-        print(f"\n{'='*60}")
-        print(f"Final Summary: {len(problems)} problems, each with top-{K} candidates")
-        print(f"{'='*60}")
+        print(f"         Scoring {total_unscored} valid candidates...")
+
+        # Single batch vLLM call using critic model
+        sampling_params = SamplingParams(
+            n=1,
+            temperature=self.verifier_temperature,
+            max_tokens=self.verifier_max_tokens
+        )
+        # Use critic_llm for scoring (may be same as llm or different)
+        outputs = self.critic_llm.generate(all_prompts, sampling_params)
+
+        # Parse and assign scores + targets
+        for output, (prob_idx, cand_idx) in zip(outputs, prompt_to_idx):
+            response = output.outputs[0].text
+            parsed = parse_score_and_target(response)
+
+            cand = unscored_lists[prob_idx][cand_idx]
+
+            # If parsing failed (target is None), set confidence to 0
+            # This ensures PARSE_FAILED candidates don't pollute greedy selection
+            if parsed['target'] is None:
+                cand['confidence'] = 0
+                cand['verifier_scores'] = {
+                    'syntax': 0, 'schema': 0, 'logic': 0, 'completeness': 0,
+                    'confidence': 0, 'parse_failed': True,
+                }
+            else:
+                cand['confidence'] = parsed['confidence']
+                cand['verifier_scores'] = {
+                    'syntax': parsed['syntax'],
+                    'schema': parsed['schema'],
+                    'logic': parsed['logic'],
+                    'completeness': parsed['completeness'],
+                    'confidence': parsed['confidence'],
+                }
+
+            cand['next_target'] = parsed['target']
+            cand['issues'] = parsed['issues']
+            # Save raw verifier response for debugging
+            cand['verifier_raw_response'] = response
+
+        # Update pools with scores
+        for problem, scored in zip(problems, unscored_lists):
+            problem['pool'].update_scores(scored)
+
+        # Count invalid candidates by category (these weren't sent to verifier)
+        exec_error_count = 0  # syntax_valid=False (syntax error, runtime error)
+        empty_result_count = 0  # syntax_valid=True, has_result=False (empty result)
+        timeout_count = 0  # timeout=True
+
+        for problem in problems:
+            for cand in problem['pool'].get_invalid():
+                exec_info = cand.get('exec_info', {})
+                if exec_info.get('timeout', False):
+                    timeout_count += 1
+                elif exec_info.get('syntax_valid', False) and not exec_info.get('has_result', False):
+                    empty_result_count += 1
+                else:
+                    exec_error_count += 1
+
+        # Log target distribution and confidence stats for scored candidates
+        target_counts = {}
+        confidence_stats = {'scores': []}
+
+        for scored_list in unscored_lists:
+            for cand in scored_list:
+                target = cand.get('next_target')  # Can be None now
+                if target is None:
+                    target = 'PARSE_FAILED'
+                target_counts[target] = target_counts.get(target, 0) + 1
+
+                # Track confidence for successfully parsed
+                if target != 'PARSE_FAILED':
+                    confidence_stats['scores'].append(cand.get('confidence', 0))
+
+        # Separate into categories:
+        # 1. Actionable mutation targets (e.g., SELECT, WHERE, JOIN)
+        # 2. NONE - model says SQL is correct (has valid confidence)
+        # 3. Errors - split into 4 types, all get conf=0
+        parse_failed_count = target_counts.pop('PARSE_FAILED', 0)
+        none_count = target_counts.pop('NONE', 0)
+
+        # Log actionable mutation targets
+        if target_counts:
+            target_dist = ", ".join(f"{k}:{v}" for k, v in sorted(target_counts.items()))
+            print(f"         Mutation targets: {target_dist}")
+        else:
+            print(f"         Mutation targets: (none)")
+
+        # Log model-selected NONE (these have valid confidence scores)
+        if none_count > 0:
+            print(f"         Model says OK:    NONE:{none_count} (model thinks SQL is correct)")
+
+        # Log error cases separately (all get conf=0)
+        # 4 categories: EXEC_ERROR (syntax/runtime), EMPTY_RESULT, TIMEOUT, PARSE_FAILED
+        print(f"         Errors (conf=0):  EXEC_ERROR:{exec_error_count}, EMPTY_RESULT:{empty_result_count}, TIMEOUT:{timeout_count}, PARSE_FAILED:{parse_failed_count}")
+
+        # Log confidence distribution for valid scores (NONE + mutation targets)
+        if confidence_stats['scores']:
+            scores = confidence_stats['scores']
+            avg_conf = sum(scores) / len(scores)
+            high_conf = sum(1 for s in scores if s >= 8)
+            low_conf = sum(1 for s in scores if s < 5)
+            print(f"         Confidence stats: avg={avg_conf:.1f}, high(>=8):{high_conf}, low(<5):{low_conf}")
+
+        return total_unscored
+
+    # ==========================================================================
+    # Main iteration logic
+    # ==========================================================================
 
     def run_iteration(
         self,
@@ -320,15 +487,35 @@ class SkeletonSelfEvolve(BaseSelfEvolve):
         **kwargs
     ) -> List[Dict]:
         """
-        Run single skeleton-based iteration using V3Core.
+        Run single skeleton-based iteration.
 
-        VLLM calls:
-        - Round 0: generate + [over-gen] + verifier = 2-3 calls
-        - Round 1+: target_select + generate + [over-gen] + verifier = 3-4 calls
+        Flow:
+        - Round 0: Elicit → Execute → ScoreAndTarget
+        - Round 1+: Mutate (using targets from previous round) → Execute → ScoreAndTarget
+
+        vLLM calls per round:
+        - Round 0: generate + [over-gen] + score_and_target = 2-3 calls
+        - Round 1+: mutation + [over-gen] + score_and_target = 2-3 calls
         """
         T = kwargs.get('T', 5)
         seed = kwargs.get('seed', self.seed) + iteration
         random.seed(seed)
+
+        # Initialize debugger on first iteration if debug is enabled
+        if self.debug and self.debugger is None:
+            try:
+                from debug.on_the_fly import OnTheFlyDebugger, create_eval_func
+                eval_func = create_eval_func(timeout=int(self.exec_timeout))
+                self.debugger = OnTheFlyDebugger(
+                    log_dir=self.debug_log_dir,
+                    confidence_threshold=8.0,
+                    enabled=True,
+                    eval_func=eval_func,
+                    config=self.debug_config,
+                )
+            except ImportError as e:
+                print(f"[Warning] Could not initialize debugger: {e}")
+                self.debug = False
 
         # Use first_round_temperature for round 0
         round_temp = self.first_round_temperature if (iteration == 0 and self.first_round_temperature) else temperature
@@ -340,46 +527,55 @@ class SkeletonSelfEvolve(BaseSelfEvolve):
 
         if iteration == 0:
             # ===== Round 0: Initial generation =====
-            # Operations: [vLLM #1] Generate → [CPU] Execute → [vLLM #2?] Over-gen → [CPU] Execute → [vLLM #3] Verify
             print(f"\n{'='*60}")
             print(f"Iteration {iteration}/{T-1}")
             print(f"{'='*60}")
             print(f"\n=== Round 0: Elicit (temp={round_temp}) ===")
-            print(f"Operations: Generate → Execute → [Over-gen?] → LLM-Verify")
+            print(f"Flow: Generate → Execute → ScoreAndTarget")
+
             prompts = [self.build_prompt(p, 0) for p in problems]
 
             # Step 1: Generate K candidates
             print(f"\n[vLLM #1] Generate: Elicit {K} candidates per problem...")
             responses = self.generate_candidates(prompts, K, round_temp, max_tokens)
 
-            # Step 2: Execute and add to pool
+            # Step 2: Execute and add to pool (unified operator)
             print(f"[CPU] Execute: Running SQL and adding to pool...")
-            n_added = self._execute_and_add_to_pool(problems, responses)
+            n_added = self._execute_to_pool(problems, responses, source="elicit")
             print(f"         Added {n_added} candidates to pools")
 
-            # Step 3: Over-gen if needed (per-problem)
+            # Step 3: Over-gen if needed
             if self.rollout_multiplier > 1:
-                # Find problems that need over-gen
                 overgen_indices = [i for i, p in enumerate(problems) if p['pool'].valid_size <= K // 2]
                 if overgen_indices:
                     extra_K = (self.rollout_multiplier - 1) * K
                     overgen_prompts = [prompts[i] for i in overgen_indices]
-                    overgen_problems = [problems[i] for i in overgen_indices]
                     print(f"\n[vLLM #2] Over-gen: {len(overgen_indices)} problems with valid_size <= {K//2}")
                     print(f"         Generating {extra_K} more candidates each...")
                     extra_responses = self.generate_candidates(overgen_prompts, extra_K, round_temp, max_tokens)
+
+                    # Map back to original problem indices
+                    extra_responses_full = [[] for _ in problems]
+                    for i, resp in zip(overgen_indices, extra_responses):
+                        extra_responses_full[i] = resp
+
                     print(f"[CPU] Execute: Running SQL for over-gen candidates...")
-                    n_extra = self._execute_and_add_to_pool(overgen_problems, extra_responses)
+                    n_extra = self._execute_to_pool(problems, extra_responses_full, source="overgen")
                     print(f"         Added {n_extra} over-gen candidates")
                 else:
-                    print(f"\n[Skip] Over-gen: All problems have valid_size > {K//2}, no over-gen needed")
+                    print(f"\n[Skip] Over-gen: All problems have valid_size > {K//2}")
 
-            # Step 4: Verify all unscored valid
+            # Step 4: Score and select targets (unified operator)
             if self.use_verifier:
-                print(f"\n[vLLM #{'3' if self.rollout_multiplier > 1 else '2'}] LLM-Verify: Scoring candidates with LLM confidence...")
-                self._verify_unscored_in_pools(problems)
+                vllm_num = '3' if self.rollout_multiplier > 1 else '2'
+                print(f"\n[vLLM #{vllm_num}] ScoreAndTarget: Combined scoring + target selection...")
+                self._score_and_select_targets(problems)
+
+                # Debug: check for high-confidence wrong predictions
+                if self.debugger:
+                    self.debugger.check_candidates(problems, iteration=0, phase="elicit")
             else:
-                print(f"\n[Skip] LLM-Verify: use_verifier=False")
+                print(f"\n[Skip] ScoreAndTarget: use_verifier=False")
 
             # Step 5: Mark invalid as 0, set top_k
             for problem in problems:
@@ -393,21 +589,23 @@ class SkeletonSelfEvolve(BaseSelfEvolve):
             print(f"Round 0 Summary: avg valid = {total_valid/len(problems):.1f}")
 
         else:
-            # ===== Round 1+: Target selection + mutation =====
-            # Operations: [vLLM #1] TargetSelect → [vLLM #2] Mutation → [CPU] Execute → [vLLM #3?] Over-gen → [CPU] Execute → [vLLM #4] Verify
+            # ===== Round 1+: Mutation using targets from previous round =====
             num_groups = K // M
             print(f"\n{'='*60}")
             print(f"Iteration {iteration}/{T-1}")
             print(f"{'='*60}")
-            print(f"\n=== Round {iteration}: {num_groups} groups × {M} outputs ===")
-            print(f"Operations: TargetSelect → Mutation → Execute → [Over-gen?] → LLM-Verify")
+            print(f"\n=== Round {iteration}: Mutation ({num_groups} groups × {M} outputs) ===")
+            print(f"Flow: Mutate → Execute → ScoreAndTarget")
 
-            # Step 1: Build target selection prompts - always num_groups prompts per problem
-            target_prompts = []
-            target_metadata = []
-
+            # Step 1: Build mutation prompts using targets from previous scoring
+            mutation_prompts = []
+            mutation_metadata = []
+            target_counts = {}
             n_skipped_consistent = 0
             n_skipped_empty = 0
+            n_none = 0
+            n_no_target = 0
+
             for prob_idx, problem in enumerate(problems):
                 if self.skip_mutation_if_consistent and problem.get('is_consistent', False):
                     n_skipped_consistent += 1
@@ -418,78 +616,70 @@ class SkeletonSelfEvolve(BaseSelfEvolve):
                     n_skipped_empty += 1
                     continue
 
-                # Get top num_groups by confidence (valid first, then invalid)
+                # Get top num_groups candidates by confidence
                 base_candidates = pool.get_top_k(num_groups)
 
                 for group_idx, base_cand in enumerate(base_candidates):
-                    prompt = build_target_selection_prompt(
-                        question=problem['orig_prompt'],
-                        sql=base_cand.get('sql', ''),
-                        exec_status=self.get_status_string(base_cand.get('exec_info', {}))
+                    # Use target from previous scoring
+                    target = base_cand.get('next_target')
+
+                    # Skip if no valid target (parse failed)
+                    if target is None:
+                        n_no_target += 1
+                        continue
+
+                    if target == "NONE" and not self.force_mutation:
+                        n_none += 1
+                        continue
+                    if target == "NONE":
+                        # force_mutation is True, but NONE means "good enough"
+                        # skip anyway since we don't have a specific target
+                        n_none += 1
+                        continue
+
+                    target_counts[target] = target_counts.get(target, 0) + 1
+                    prompt = self.build_prompt(
+                        problem, iteration,
+                        base_candidate=base_cand,
+                        mutation_target=target
                     )
-                    target_prompts.append(self.render_prompt(prompt))
-                    target_metadata.append({
+                    mutation_prompts.append(prompt)
+                    mutation_metadata.append({
                         'prob_idx': prob_idx,
                         'base_cand': base_cand,
-                        'group_idx': group_idx,
+                        'target': target,
                     })
 
-            if n_skipped_consistent > 0 or n_skipped_empty > 0:
-                print(f"         Skipped: {n_skipped_consistent} consistent, {n_skipped_empty} empty pools")
-
-            if not target_prompts:
-                print("[Skip] No candidates to mutate")
-                return problems
-
-            # Step 2: Target selection (1 vllm call)
-            print(f"\n[vLLM #1] TargetSelect: Selecting mutation targets for {len(target_prompts)} groups...")
-            from vllm import SamplingParams
-            target_params = SamplingParams(n=1, temperature=0.1, max_tokens=32)
-            target_outputs = self.llm.generate(target_prompts, target_params)
-
-            # Parse targets
-            mutation_prompts = []
-            mutation_metadata = []
-            target_counts = {}
-            n_none = 0
-            for output, meta in zip(target_outputs, target_metadata):
-                target = parse_target_selection(output.outputs[0].text)
-                if target == "NONE" and not self.force_mutation:
-                    n_none += 1
-                    continue
-                if target == "NONE":
-                    target = "GENERAL"
-
-                target_counts[target] = target_counts.get(target, 0) + 1
-                prompt = self.build_prompt(
-                    problems[meta['prob_idx']], iteration,
-                    base_candidate=meta['base_cand'],
-                    mutation_target=target
-                )
-                mutation_prompts.append(prompt)
-                mutation_metadata.append({**meta, 'target': target})
+            if n_skipped_consistent > 0 or n_skipped_empty > 0 or n_no_target > 0:
+                print(f"         Skipped: {n_skipped_consistent} consistent, {n_skipped_empty} empty, {n_no_target} no_target")
 
             # Log target distribution
             target_dist = ", ".join(f"{k}:{v}" for k, v in sorted(target_counts.items()))
-            print(f"         Targets: {target_dist}" + (f", NONE:{n_none}" if n_none > 0 else ""))
+            skip_info = []
+            if n_none > 0:
+                skip_info.append(f"NONE:{n_none}")
+            if n_no_target > 0:
+                skip_info.append(f"NO_TARGET:{n_no_target}")
+            skip_str = ", ".join(skip_info)
+            print(f"         Targets: {target_dist}" + (f" (skipped: {skip_str})" if skip_str else ""))
 
             if not mutation_prompts:
-                print("[Skip] All NONE, no mutations")
+                print("[Skip] No candidates to mutate")
                 return problems
 
-            # Step 3: Generate mutations (1 vllm call)
-            print(f"\n[vLLM #2] Mutation: Generating {len(mutation_prompts)} × {M} = {len(mutation_prompts)*M} candidates...")
+            # Step 2: Generate mutations
+            print(f"\n[vLLM #1] Mutation: Generating {len(mutation_prompts)} × {M} = {len(mutation_prompts)*M} candidates...")
+            from vllm import SamplingParams
             mutation_params = SamplingParams(n=M, temperature=temperature, max_tokens=max_tokens)
             mutation_outputs = self.llm.generate(mutation_prompts, mutation_params)
 
-            # Step 4: Execute and add to pool
+            # Step 3: Execute and add to pool (unified operator)
             print(f"[CPU] Execute: Running SQL and adding mutations to pool...")
-            n_mutations = self._execute_mutations_to_pool(problems, mutation_outputs, mutation_metadata)
+            n_mutations = self._execute_to_pool(problems, mutation_outputs, mutation_metadata, source="mutation")
             print(f"         Added {n_mutations} mutation candidates")
 
-            # Step 5: Over-gen if needed (per-problem)
+            # Step 4: Over-gen if needed
             if self.rollout_multiplier > 1:
-                # Only over-gen for problems with valid_size <= K // 2
                 overgen_prompts = []
                 overgen_metadata = []
                 for prob_idx, problem in enumerate(problems):
@@ -502,25 +692,29 @@ class SkeletonSelfEvolve(BaseSelfEvolve):
 
                 if overgen_prompts:
                     extra_K = (self.rollout_multiplier - 1) * K
-                    print(f"\n[vLLM #3] Over-gen: {len(overgen_prompts)} problems with valid_size <= {K//2}")
+                    print(f"\n[vLLM #2] Over-gen: {len(overgen_prompts)} problems with valid_size <= {K//2}")
                     print(f"         Generating {extra_K} more candidates each...")
                     extra_params = SamplingParams(n=extra_K, temperature=temperature, max_tokens=max_tokens)
                     extra_outputs = self.llm.generate(overgen_prompts, extra_params)
                     print(f"[CPU] Execute: Running SQL for over-gen candidates...")
-                    n_extra = self._execute_mutations_to_pool(problems, extra_outputs, overgen_metadata)
+                    n_extra = self._execute_to_pool(problems, extra_outputs, overgen_metadata, source="overgen")
                     print(f"         Added {n_extra} over-gen candidates")
                 else:
                     print(f"\n[Skip] Over-gen: All problems have valid_size > {K//2}")
 
-            # Step 6: Verify all unscored valid (1 vllm call)
+            # Step 5: Score and select targets (unified operator)
             if self.use_verifier:
-                vllm_num = '4' if self.rollout_multiplier > 1 else '3'
-                print(f"\n[vLLM #{vllm_num}] LLM-Verify: Scoring candidates with LLM confidence...")
-                self._verify_unscored_in_pools(problems)
-            else:
-                print(f"\n[Skip] LLM-Verify: use_verifier=False")
+                vllm_num = '3' if self.rollout_multiplier > 1 else '2'
+                print(f"\n[vLLM #{vllm_num}] ScoreAndTarget: Combined scoring + target selection...")
+                self._score_and_select_targets(problems)
 
-            # Step 7: Update top_k (valid only for final output)
+                # Debug: check for high-confidence wrong predictions
+                if self.debugger:
+                    self.debugger.check_candidates(problems, iteration=iteration, phase="mutation")
+            else:
+                print(f"\n[Skip] ScoreAndTarget: use_verifier=False")
+
+            # Step 6: Update top_k
             for problem in problems:
                 problem['pool'].mark_invalid_zero()
                 problem['top_k_candidates'] = problem['pool'].get_top_k_valid(K)
@@ -535,103 +729,49 @@ class SkeletonSelfEvolve(BaseSelfEvolve):
             if iteration == T - 1:
                 self._finalize_top_k(problems, K, M, iteration)
 
+                # Print debug summary at the end
+                if self.debugger:
+                    self.debugger.print_summary()
+
         return problems
 
-    def _execute_and_add_to_pool(self, problems: List[Dict], responses: List[List[str]]) -> int:
-        """Execute SQL in parallel and add to pools. Returns total added."""
-        total_added = 0
-        for prob_idx, (problem, resps) in enumerate(zip(problems, responses)):
+    def _finalize_top_k(
+        self,
+        problems: List[Dict],
+        K: int,
+        M: int,
+        iteration: int
+    ):
+        """
+        Final round: Select top-K from ALL history for final output.
+        """
+        print(f"\n=== Final Round (iteration {iteration}) - Selecting top-K from pool ===")
+
+        for prob_idx, problem in enumerate(problems):
             pool = problem['pool']
-            db_path = problem.get('db_path')
+            top_k = pool.get_top_k_valid(K)
+            problem['top_k_candidates'] = top_k
+            problem['selected_candidates'] = self.select_candidates(top_k, M)
 
-            # Execute in parallel using sql_utils.execute_candidates_parallel (via base class)
-            if db_path:
-                exec_infos = self.execute_parallel(resps, db_path, timeout=self.exec_timeout)
-            else:
-                exec_infos = [{'sql': self.extract_sql(resp)} for resp in resps]
+            # Log scoring summary
+            print(f"\n[Problem {prob_idx}] Top-{K} candidates by confidence:")
+            for rank, cand in enumerate(top_k[:5], 1):  # Show top 5
+                conf = cand.get('confidence', 0)
+                scores = cand.get('verifier_scores', {})
+                target = cand.get('mutation_target', 'ELICIT')
+                next_target = cand.get('next_target', '-')
+                sql_preview = cand.get('sql', '')[:60].replace('\n', ' ')
+                print(f"  #{rank}: conf={conf}, target={target}, next={next_target}")
+                print(f"       SQL: {sql_preview}...")
 
-            # Add to pool
-            for resp, exec_info in zip(resps, exec_infos):
-                sql = exec_info.get('sql', '')
-                skel = extract_skeleton(sql)
-                cand = {
-                    'sql': sql,
-                    'raw_response': resp,
-                    'skeleton': skel,
-                    'exec_info': exec_info,
-                }
-                if pool.add(cand):
-                    total_added += 1
-
-        return total_added
-
-    def _execute_mutations_to_pool(self, problems: List[Dict], outputs, metadata: List[Dict]) -> int:
-        """Execute mutation outputs in parallel and add to pools. Returns total added."""
-        from collections import defaultdict
-
-        # Step 1: Group by prob_idx
-        grouped = defaultdict(list)  # prob_idx -> [(raw_text, target), ...]
-        for output, meta in zip(outputs, metadata):
-            prob_idx = meta['prob_idx']
-            target = meta.get('target', 'GENERAL')
-            for out in output.outputs:
-                grouped[prob_idx].append((out.text, target))
-
-        if not grouped:
-            return 0
-
-        # Step 2: Execute per problem using execute_parallel
-        total_added = 0
-        for prob_idx, items in grouped.items():
-            problem = problems[prob_idx]
-            pool = problem['pool']
-            db_path = problem.get('db_path')
-
-            # Extract responses for parallel execution
-            responses = [item[0] for item in items]
-
-            # Execute in parallel using sql_utils.execute_candidates_parallel (via base class)
-            if db_path:
-                exec_infos = self.execute_parallel(responses, db_path, timeout=self.exec_timeout)
-            else:
-                exec_infos = [{'sql': self.extract_sql(resp)} for resp in responses]
-
-            # Add to pool
-            for (raw_text, target), exec_info in zip(items, exec_infos):
-                cand = {
-                    'sql': exec_info.get('sql', ''),
-                    'raw_response': raw_text,
-                    'exec_info': exec_info,
-                    'mutation_target': target,
-                }
-                if pool.add(cand):
-                    total_added += 1
-
-        return total_added
-
-    def _verify_unscored_in_pools(self, problems: List[Dict]):
-        """Run LLM verifier on all unscored valid candidates in pools."""
-        unscored_lists = [p['pool'].get_unscored_valid() for p in problems]
-        total_unscored = sum(len(u) for u in unscored_lists)
-
-        if total_unscored == 0:
-            print(f"         No unscored candidates to verify")
-            return
-
-        print(f"         Scoring {total_unscored} valid candidates with LLM verifier...")
-        scored_lists = self._run_verifier(problems, unscored_lists)
-
-        # Count scored candidates
-        total_scored = sum(len(s) for s in scored_lists)
-        print(f"         Scored {total_scored} candidates")
-
-        for problem, scored in zip(problems, scored_lists):
-            problem['pool'].update_scores(scored)
+        print(f"\n{'='*60}")
+        print(f"Final Summary: {len(problems)} problems, each with top-{K} candidates")
+        print(f"{'='*60}")
 
     def print_config(self, K: int, M: int, T: int, temperature: float, max_tokens: int):
         """Print skeleton-specific configuration."""
         print(f"\n{'='*60}")
-        print(f"Skeleton-Based Self-Evolve Configuration:")
+        print(f"Skeleton-Based Self-Evolve Configuration (Refactored):")
         print(f"  Model: {self.model_name}")
         print(f"  K (candidates per iteration): {K}")
         print(f"  M (selected for next): {M}")
@@ -641,11 +781,12 @@ class SkeletonSelfEvolve(BaseSelfEvolve):
             print(f"  First round temperature: {self.first_round_temperature}")
         print(f"  Use LLM skeleton: {self.use_llm_skeleton}")
         print(f"  Use verifier: {self.use_verifier}")
+        print(f"  Verifier max_tokens: {self.verifier_max_tokens}")
         print(f"  Skip mutation if consistent: {self.skip_mutation_if_consistent}")
         print(f"  Consistency threshold: {self.consistency_threshold}")
-        print(f"  Only mutate valid: {self.only_mutate_valid}")
         print(f"  Force mutation: {self.force_mutation}")
         print(f"  Rollout multiplier: {self.rollout_multiplier}")
+        print(f"  Debug mode: {self.debug}")
         print(f"{'='*60}\n")
 
 
@@ -680,11 +821,13 @@ def skeleton_evolve_loop(
     skip_mutation_if_consistent: bool = True,
     # Execution
     exec_timeout: float = DEFAULT_EXEC_TIMEOUT,
-    # Result-oriented mutation strategy (NEW)
-    only_mutate_valid: bool = True,
+    # Mutation strategy
     force_mutation: bool = False,
-    # Over-sampling strategy (NEW)
+    # Over-sampling strategy
     rollout_multiplier: int = 1,
+    # Debug mode
+    debug: bool = False,
+    debug_log_dir: str = 'logs/debug',
     **dataset_kwargs
 ):
     """
@@ -713,9 +856,10 @@ def skeleton_evolve_loop(
         valid_ratio_threshold: Min ratio of syntax-valid candidates
         skip_mutation_if_consistent: Skip mutation for consistent problems
         exec_timeout: SQL execution timeout
-        only_mutate_valid: Only select valid candidates (syntax_valid AND has_result) for mutation
         force_mutation: Force mutation even when LLM selects NONE
         rollout_multiplier: Over-generate N*K candidates when valid <= K//2 (default 1 = no over-sampling)
+        debug: Enable on-the-fly debug detection
+        debug_log_dir: Directory for debug logs
     """
     evolve = SkeletonSelfEvolve(
         model_name=model_name,
@@ -728,9 +872,10 @@ def skeleton_evolve_loop(
         valid_ratio_threshold=valid_ratio_threshold,
         skip_mutation_if_consistent=skip_mutation_if_consistent,
         exec_timeout=exec_timeout,
-        only_mutate_valid=only_mutate_valid,
         force_mutation=force_mutation,
         rollout_multiplier=rollout_multiplier,
+        debug=debug,
+        debug_log_dir=debug_log_dir,
         tp_size=tp_size,
         dtype=dtype,
         seed=seed,

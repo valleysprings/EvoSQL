@@ -92,7 +92,8 @@ temp/
 .temp/
 *.tmp
 verl*/
-checkpoints/
+**/checkpoints/
+!sh/**/checkpoints/
 sh/old_inference/
 eval_res/
 eval_tmp/

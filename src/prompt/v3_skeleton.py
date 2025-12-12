@@ -1,41 +1,124 @@
 """
-Skeleton-based Mutation Prompts for SQL Generation
+Skeleton-based Prompts for SQL Generation (Refactored).
 
-Key ideas:
-1. Extract SQL skeleton after round 0
-2. Mutation focuses on specific parts (WHERE, JOIN, SELECT, etc.)
-3. LLM judge provides confidence score
-4. No gold answer leakage - only syntax check
+Core prompts:
+1. Mutation prompt - generate SQL variants targeting specific parts
+2. Score+Target prompt - combined scoring AND target selection (one vLLM call)
+
+Skeleton extraction is done by rule-based function in skeleton_utils.py.
+Parsing functions are in utils/parsing_utils.py.
 """
 
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any
+
+# Import shared constants and parsing functions from centralized module
+from utils.parsing_utils import (
+    MUTATION_TARGETS,
+    parse_score_and_target,
+    extract_sql_from_response,
+    extract_skeleton,
+    get_exec_status_string,
+)
+
+# GENERAL is a fallback, not a selectable target
+GENERAL_TARGET = "GENERAL"
+
+# Instructions when the clause EXISTS in skeleton (modify)
+MUTATION_INSTRUCTIONS_MODIFY = {
+    "SELECT": "MODIFY the SELECT clause: fix column selection, aliases, or expressions.",
+    "FROM": "MODIFY the FROM clause: fix table selection or table aliases.",
+    "JOIN": "MODIFY the JOIN: fix join type (INNER/LEFT/RIGHT), join conditions, or add/remove joins.",
+    "WHERE": "MODIFY the WHERE clause: fix filter conditions, comparisons, or logical operators.",
+    "GROUP_BY": "MODIFY the GROUP BY: fix grouping columns to match non-aggregated SELECT columns.",
+    "HAVING": "MODIFY the HAVING clause: fix post-aggregation filter conditions.",
+    "ORDER_BY": "MODIFY the ORDER BY: fix sorting columns or direction (ASC/DESC).",
+    "LIMIT": "MODIFY the LIMIT: fix the row limit value.",
+    "AGGREGATION": "MODIFY aggregation functions: fix COUNT/SUM/AVG/MAX/MIN usage.",
+    "DISTINCT": "MODIFY DISTINCT usage: add or remove DISTINCT as needed.",
+    "SUBQUERY": "MODIFY the subquery: fix its structure, placement, or logic.",
+    "GENERAL": "Make any improvements you see fit.",
+    "NONE": "No changes needed.",
+}
+
+# Instructions when the clause is MISSING from skeleton (add)
+MUTATION_INSTRUCTIONS_ADD = {
+    "SELECT": "The SELECT clause needs fixing: ensure correct columns are selected.",
+    "FROM": "The FROM clause needs fixing: ensure correct tables are used.",
+    "JOIN": "ADD a JOIN clause: the query may need to join additional tables.",
+    "WHERE": "ADD a WHERE clause: the query is missing necessary filter conditions.",
+    "GROUP_BY": "ADD a GROUP BY clause: the query uses aggregation but lacks grouping.",
+    "HAVING": "ADD a HAVING clause: add post-aggregation filtering.",
+    "ORDER_BY": "ADD an ORDER BY clause: the results need to be sorted.",
+    "LIMIT": "ADD a LIMIT clause: the results need to be limited.",
+    "AGGREGATION": "ADD aggregation: use COUNT/SUM/AVG/MAX/MIN functions.",
+    "DISTINCT": "ADD DISTINCT: remove duplicate results.",
+    "SUBQUERY": "ADD a subquery: the logic requires a nested query.",
+    "GENERAL": "Make any improvements you see fit.",
+    "NONE": "No changes needed.",
+}
+
+# Mapping from target to skeleton keywords for detection
+SKELETON_KEYWORDS = {
+    "SELECT": ["SELECT"],
+    "FROM": ["FROM"],
+    "JOIN": ["JOIN"],
+    "WHERE": ["WHERE"],
+    "GROUP_BY": ["GROUP BY"],
+    "HAVING": ["HAVING"],
+    "ORDER_BY": ["ORDER BY"],
+    "LIMIT": ["LIMIT"],
+    "AGGREGATION": ["AGGREGATION", "COUNT(", "SUM(", "AVG(", "MAX(", "MIN("],
+    "DISTINCT": ["DISTINCT"],
+    "SUBQUERY": ["SUBQUERY", "CONDITIONS WITH SUBQUERY"],
+}
+
+
+def get_mutation_instruction(target: str, skeleton: str) -> str:
+    """
+    Get appropriate mutation instruction based on whether target exists in skeleton.
+
+    Args:
+        target: Mutation target (e.g., "WHERE", "JOIN")
+        skeleton: SQL skeleton string
+
+    Returns:
+        Instruction string (either "modify" or "add" version)
+    """
+    if target in ("GENERAL", "NONE"):
+        return MUTATION_INSTRUCTIONS_MODIFY.get(target, "")
+
+    # Check if target exists in skeleton
+    keywords = SKELETON_KEYWORDS.get(target, [target])
+    skeleton_upper = skeleton.upper()
+
+    exists = any(kw.upper() in skeleton_upper for kw in keywords)
+
+    if exists:
+        return MUTATION_INSTRUCTIONS_MODIFY.get(target, "")
+    else:
+        return MUTATION_INSTRUCTIONS_ADD.get(target, "")
+
+
+# Instructions for target selection prompt (shown to LLM)
+MUTATION_INSTRUCTIONS = {
+    "SELECT": "Fix column selection and aliases. Check if correct columns are selected.",
+    "FROM": "Fix table selection. Check if correct tables are used.",
+    "JOIN": "Fix or add joins: join types (INNER/LEFT/RIGHT), join conditions (ON clause).",
+    "WHERE": "Fix or add WHERE: filter conditions, comparisons, IN/NOT IN, LIKE, NULL checks.",
+    "GROUP_BY": "Fix or add GROUP BY. Ensure all non-aggregated SELECT columns are grouped.",
+    "HAVING": "Fix or add HAVING for post-aggregation filtering.",
+    "ORDER_BY": "Fix or add ORDER BY: sorting columns and direction (ASC/DESC).",
+    "LIMIT": "Fix or add LIMIT value.",
+    "AGGREGATION": "Fix or add aggregation functions (COUNT, SUM, AVG, MAX, MIN).",
+    "DISTINCT": "Add or remove DISTINCT as needed.",
+    "SUBQUERY": "Fix or add subquery: structure, placement (WHERE/FROM/SELECT), logic.",
+    "NONE": "The query looks correct. No mutation needed.",
+    # GENERAL is NOT a selectable target - it's only used as internal fallback
+}
 
 
 # ==============================================================================
-# SKELETON EXTRACTION PROMPT
-# ==============================================================================
-SKELETON_EXTRACT_PROMPT = """You are a SQL expert. Given the following SQL query, extract its structural skeleton.
-
-A skeleton should:
-1. Keep the overall structure (SELECT, FROM, JOIN, WHERE, GROUP BY, ORDER BY, etc.)
-2. Replace specific values/conditions with placeholders like [CONDITION], [VALUE], [COLUMN]
-3. Preserve table names and join relationships
-
-Example:
-Original: SELECT name, age FROM users WHERE age > 25 AND city = 'NYC' ORDER BY age DESC
-Skeleton: SELECT [COLUMNS] FROM users WHERE [CONDITIONS] ORDER BY [ORDER]
-
-SQL Query:
-```sql
-{sql}
-```
-
-Extract the skeleton and identify the mutable parts:
-"""
-
-
-# ==============================================================================
-# MUTATION PROMPT - Generate variants focusing on different parts
+# MUTATION PROMPT
 # ==============================================================================
 SQL_MUTATION_SYSTEM = """You are a SQL expert. You are given:
 1. A database schema and question
@@ -43,7 +126,12 @@ SQL_MUTATION_SYSTEM = """You are a SQL expert. You are given:
 3. Previous candidate that follows this skeleton
 
 Your task: Generate an IMPROVED SQL query by modifying specific parts of the skeleton.
-Focus on the specified mutation target."""
+Focus on the specified mutation target.
+
+IMPORTANT - Pay attention to column data types in the schema:
+- `text` columns need quotes: WHERE col = 'value'
+- `integer` columns should NOT have quotes: WHERE col = 123
+- `text` columns storing numeric strings (e.g., '01', '02') must use quotes to preserve leading zeros"""
 
 SQL_MUTATION_TEMPLATE = """
 Database Schema and Question:
@@ -58,11 +146,7 @@ Previous Candidate:
 ```
 
 Mutation Target: {mutation_target}
-- If "WHERE": Focus on improving WHERE conditions, filters, comparisons
-- If "SELECT": Focus on column selection, aggregations, DISTINCT
-- If "FROM_JOIN": Focus on join types, join conditions, table relationships
-- If "GROUP_ORDER": Focus on ordering, grouping, HAVING clauses
-- If "GENERAL": Make any improvements you see fit
+{mutation_instruction}
 
 Instructions:
 1. Keep the skeleton structure intact
@@ -72,72 +156,6 @@ Instructions:
 
 Output your improved SQL in ```sql ``` tags.
 """
-
-
-# ==============================================================================
-# VERIFIER PROMPT - LLM judges query correctness
-# ==============================================================================
-SQL_VERIFIER_PROMPT = """You are a SQL expert evaluating query correctness.
-
-Database Schema and Question:
-{question}
-
-SQL Query to evaluate:
-```sql
-{sql}
-```
-
-Execution Status: {exec_status}
-
-Evaluate this query on the following criteria (1-10 each):
-
-1. **SYNTAX** (1-10): Is the SQL syntactically correct for SQLite?
-2. **SCHEMA** (1-10): Does it use correct table and column names from the schema?
-3. **LOGIC** (1-10): Does the query logic match what the question asks?
-   - Are the JOIN conditions correct?
-   - Are the WHERE conditions appropriate?
-   - Are the aggregations/groupings correct?
-4. **COMPLETENESS** (1-10): Does it answer the FULL question without missing parts?
-
-Output ONLY in this exact format:
-```
-SYNTAX: [score]
-SCHEMA: [score]
-LOGIC: [score]
-COMPLETENESS: [score]
-CONFIDENCE: [overall 1-10]
-ISSUES: [brief list of issues, or "None"]
-```
-"""
-
-
-# ==============================================================================
-# AGGREGATION WITH CONFIDENCE - Select best based on confidence scores
-# ==============================================================================
-SQL_AGGREGATE_WITH_CONFIDENCE = """You are a SQL expert. You are given multiple candidate SQL queries with their confidence scores.
-
-Database Schema and Question:
-{question}
-
-Candidates with scores:
-{candidates_with_scores}
-
-Your task:
-1. Analyze each candidate's strengths and weaknesses
-2. Consider the confidence scores but also use your own judgment
-3. Produce the BEST SQL query, either by selecting the best candidate or combining ideas
-
-Output your final SQL in ```sql ``` tags, followed by your reasoning.
-"""
-
-
-# ==============================================================================
-# Prompt Building Functions
-# ==============================================================================
-
-def build_skeleton_extract_prompt(sql: str) -> str:
-    """Build prompt to extract SQL skeleton."""
-    return SKELETON_EXTRACT_PROMPT.format(sql=sql)
 
 
 def build_mutation_prompt(
@@ -153,141 +171,108 @@ def build_mutation_prompt(
         question: Original problem with schema
         skeleton: SQL skeleton template
         previous_sql: Previous candidate SQL
-        mutation_target: One of "WHERE", "SELECT", "JOIN", "ORDER/GROUP", "GENERAL"
+        mutation_target: One of MUTATION_TARGETS
     """
+    # Get context-aware instruction based on skeleton
+    instruction = get_mutation_instruction(mutation_target, skeleton)
+
     return SQL_MUTATION_SYSTEM + "\n" + SQL_MUTATION_TEMPLATE.format(
         question=question,
         skeleton=skeleton,
         previous_sql=previous_sql,
-        mutation_target=mutation_target
-    )
-
-
-def build_verifier_prompt(
-    question: str,
-    sql: str,
-    exec_status: str = "Not executed"
-) -> str:
-    """
-    Build prompt for verifier scoring.
-
-    Args:
-        question: Original problem with schema
-        sql: SQL query to evaluate
-        exec_status: Execution status (e.g., "SYNTAX OK, 5 rows returned")
-    """
-    return SQL_VERIFIER_PROMPT.format(
-        question=question,
-        sql=sql,
-        exec_status=exec_status
-    )
-
-
-def build_aggregate_with_confidence_prompt(
-    question: str,
-    candidates_with_scores: List[Dict[str, Any]]
-) -> str:
-    """
-    Build aggregation prompt with confidence scores.
-
-    Args:
-        question: Original problem with schema
-        candidates_with_scores: List of dicts with 'sql', 'confidence', 'exec_status'
-    """
-    # Format candidates
-    parts = []
-    for i, cand in enumerate(candidates_with_scores, 1):
-        sql = cand.get('sql', '').strip()
-        confidence = cand.get('confidence', 'N/A')
-        exec_status = cand.get('exec_status', 'Unknown')
-
-        parts.append(f"---- Candidate {i} ----")
-        parts.append(f"Confidence Score: {confidence}/10")
-        parts.append(f"Execution: {exec_status}")
-        parts.append(f"```sql\n{sql}\n```\n")
-
-    candidates_text = "\n".join(parts)
-
-    return SQL_AGGREGATE_WITH_CONFIDENCE.format(
-        question=question,
-        candidates_with_scores=candidates_text
+        mutation_target=mutation_target,
+        mutation_instruction=instruction
     )
 
 
 # ==============================================================================
-# Mutation Targets for Different SQL Parts
+# COMBINED SCORE + TARGET SELECTION PROMPT
 # ==============================================================================
-MUTATION_TARGETS = [
-    "SELECT",       # Column selection, aliases
-    "FROM",         # Table selection
-    "JOIN",         # JOIN type (INNER/LEFT/RIGHT) and conditions
-    "WHERE",        # Filter conditions
-    "GROUP_BY",     # GROUP BY columns
-    "HAVING",       # Post-aggregation filter
-    "ORDER_BY",     # Sorting columns and direction
-    "LIMIT",        # Row limit
-    "AGGREGATION",  # COUNT, SUM, AVG, MAX, MIN functions
-    "DISTINCT",     # DISTINCT usage
-    "SUBQUERY",     # Subquery structure and logic
-    "NONE",         # No mutation needed - query is good enough
-]
-
-MUTATION_INSTRUCTIONS = {
-    "SELECT": "Focus on: column selection and aliases. Check if correct columns are selected.",
-    "FROM": "Focus on: table selection. Check if correct tables are used.",
-    "JOIN": "Focus on: join types (INNER/LEFT/RIGHT/FULL), join conditions (ON clause correctness).",
-    "WHERE": "Focus on: filter conditions, comparisons (=, <, >, !=), IN/NOT IN, LIKE patterns, NULL checks.",
-    "GROUP_BY": "Focus on: GROUP BY columns. Ensure all non-aggregated columns in SELECT are in GROUP BY.",
-    "HAVING": "Focus on: HAVING conditions for post-aggregation filtering.",
-    "ORDER_BY": "Focus on: ORDER BY columns and direction (ASC/DESC).",
-    "LIMIT": "Focus on: LIMIT value correctness.",
-    "AGGREGATION": "Focus on: aggregation functions (COUNT, SUM, AVG, MAX, MIN). Check correct usage and placement.",
-    "DISTINCT": "Focus on: DISTINCT keyword usage. Add or remove DISTINCT as needed.",
-    "SUBQUERY": "Focus on: subquery structure, placement (WHERE/FROM/SELECT), and logic.",
-    "NONE": "The query looks correct. No mutation needed.",
-}
-
-
-# ==============================================================================
-# TARGET SELECTION PROMPT - LLM decides which part to mutate
-# ==============================================================================
-TARGET_SELECTION_PROMPT = """You are a SQL expert. Analyze the following SQL query and decide which part (if any) needs improvement.
+SQL_SCORE_AND_TARGET_PROMPT = """You are a strict SQL expert evaluating query correctness.
 
 Database Schema and Question:
 {question}
 
-Current SQL Query:
+SQL Query to evaluate:
 ```sql
 {sql}
 ```
+
 Execution Status: {exec_status}
 
-Available mutation targets:
+## Evaluate the query STRICTLY (1-10 each)
+
+**IMPORTANT: Be strict! Only give 10 when absolutely perfect. Most queries have subtle issues.**
+
+1. **SYNTAX** (1-10): SQLite syntax correctness
+   - 10: Perfect syntax, no issues at all
+   - 7-9: Minor style issues but correct
+   - 4-6: Has issues but may still run
+   - 1-3: Syntax errors that prevent execution
+
+2. **SCHEMA** (1-10): Correct table/column usage from the schema
+   - 10: All tables and columns exactly match schema, perfect usage
+   - 7-9: Correct but could use better column choices
+   - 4-6: Some wrong column names or missing tables
+   - 1-3: Major schema errors
+   - **Check data types**: text columns need quotes ('value'), integers don't (123)
+
+3. **LOGIC** (1-10): Does the logic correctly answer the question?
+   - 10: Logic is EXACTLY what the question asks - perfect interpretation
+   - 7-9: Logic is mostly correct but has minor interpretation issues
+   - 4-6: Partially correct logic, missing key conditions or wrong joins
+   - 1-3: Logic is fundamentally wrong or misunderstands the question
+   - **Be critical**: Check JOIN conditions, WHERE filters, aggregations, ORDER BY, LIMIT
+
+4. **COMPLETENESS** (1-10): Does it answer the FULL question?
+   - 10: Returns exactly what's asked, nothing more, nothing less
+   - 7-9: Answers most of the question
+   - 4-6: Missing some required parts (columns, conditions, etc.)
+   - 1-3: Incomplete answer
+
+## Decide mutation target
+
+Select which part needs the MOST improvement:
 {targets_list}
 
-Instructions:
-1. Carefully analyze if the SQL correctly answers the question
-2. If the query is correct and complete, select "NONE"
-3. If improvement is needed, select the MOST important target to fix
+Only select "NONE" if ALL four scores are 9 or above.
 
-Output ONLY the target name (one of the options above), nothing else.
-Example output: WHERE
+Output ONLY in this exact format:
+```
+SYNTAX: [score]
+SCHEMA: [score]
+LOGIC: [score]
+COMPLETENESS: [score]
+ISSUES: [specific issues found, or "None" only if all scores are 9+]
+TARGET: [mutation target]
+```
 """
 
 
-def build_target_selection_prompt(
+def build_score_and_target_prompt(
     question: str,
     sql: str,
-    exec_status: str,
+    exec_status: str = "Not executed",
     available_targets: list = None
 ) -> str:
-    """Build prompt for LLM to select mutation target."""
+    """
+    Build combined prompt for scoring AND target selection (one vLLM call).
+
+    Args:
+        question: Original problem with schema
+        sql: SQL query to evaluate
+        exec_status: Execution status
+        available_targets: List of mutation targets
+
+    Returns:
+        Formatted prompt
+    """
     if available_targets is None:
-        available_targets = MUTATION_TARGETS
+        available_targets = MUTATION_TARGETS  # GENERAL is not in the list anymore
 
     targets_list = "\n".join([f"- {t}: {MUTATION_INSTRUCTIONS.get(t, '')}" for t in available_targets])
 
-    return TARGET_SELECTION_PROMPT.format(
+    return SQL_SCORE_AND_TARGET_PROMPT.format(
         question=question,
         sql=sql,
         exec_status=exec_status,
@@ -295,65 +280,4 @@ def build_target_selection_prompt(
     )
 
 
-def parse_target_selection(response: str) -> str:
-    """Parse LLM response to extract selected target."""
-    response = response.strip().upper()
-
-    # Direct match
-    for target in MUTATION_TARGETS:
-        if target in response:
-            return target
-
-    # Default to NONE if can't parse
-    return "NONE"
-
-
-def get_mutation_targets_for_iteration(iteration: int, total_iterations: int) -> List[str]:
-    """
-    Get mutation targets for a specific iteration.
-    (Deprecated - now LLM selects targets dynamically)
-    """
-    # Return all targets except NONE for LLM to choose from
-    return [t for t in MUTATION_TARGETS if t != "NONE"]
-
-
-def parse_verifier_score(response: str) -> Dict[str, Any]:
-    """
-    Parse verifier score from LLM response.
-
-    Returns:
-        Dict with 'syntax', 'schema', 'logic', 'completeness', 'confidence', 'issues'
-    """
-    import re
-
-    result = {
-        'syntax': 5,
-        'schema': 5,
-        'logic': 5,
-        'completeness': 5,
-        'confidence': 5,
-        'issues': ''
-    }
-
-    patterns = {
-        'syntax': r'SYNTAX:\s*(\d+)',
-        'schema': r'SCHEMA:\s*(\d+)',
-        'logic': r'LOGIC:\s*(\d+)',
-        'completeness': r'COMPLETENESS:\s*(\d+)',
-        'confidence': r'CONFIDENCE:\s*(\d+)',
-    }
-
-    for key, pattern in patterns.items():
-        match = re.search(pattern, response, re.IGNORECASE)
-        if match:
-            try:
-                result[key] = min(10, max(1, int(match.group(1))))
-            except ValueError:
-                pass
-
-    # Extract issues
-    issues_match = re.search(r'ISSUES:\s*(.+?)(?:\n|$)', response, re.IGNORECASE)
-    if issues_match:
-        result['issues'] = issues_match.group(1).strip()
-
-    return result
+# parse_score_and_target is now imported from utils.parsing_utils
