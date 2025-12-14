@@ -60,8 +60,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 export PYTHONPATH="${PROJECT_ROOT}/src/self-evolve:${PROJECT_ROOT}/src:${PYTHONPATH:-}"
 
-# Use the extract_checkpoint.py from utils directory
-EXTRACT_SCRIPT="${PROJECT_ROOT}/src/utils/extract_checkpoint.py"
+# Use the extract for_eval.py from utils/extraction directory
+EXTRACT_SCRIPT="${PROJECT_ROOT}/src/utils/extraction/for_eval.py"
 
 # Extract T=1,2,3,4 from checkpoints for each M
 for M in 1 2 4; do

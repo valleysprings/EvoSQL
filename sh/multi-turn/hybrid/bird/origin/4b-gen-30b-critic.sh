@@ -52,7 +52,6 @@ python src/self-evolve/run_sql_self_evolve.py \
     --output "${BASE_DIR}" $LIMIT_ARG \
     --K 16 --final-K 16 --M-list "1,2,4" --T 4 --context-window 1 \
     --temperature 0.8 --max-tokens 2048 --tp-size 1 --dtype bfloat16 --seed 42 \
-    --debug \
     $METHOD_ARGS \
     || { echo "Error in experiment"; exit 1; }
 echo "✓ Phase 1 completed"

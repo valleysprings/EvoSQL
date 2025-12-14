@@ -41,11 +41,11 @@ mkdir -p "$BASE_DIR" "$EVAL_DIR"
 echo "PHASE 1: Running experiments with debug mode..."
 echo "Running M=4 T=4, K=16 (${VERSION})..."
 python src/self-evolve/run_sql_self_evolve.py \
-    --model "$MODEL_PATH" --dataset "$DATASET" --split train \
+    --model "$MODEL_PATH" --dataset "$DATASET" --split full \
     --output "${BASE_DIR}" $LIMIT_ARG \
     --K 16 --final-K 16 --M 4 --T 4 --context-window 1 \
     --temperature 0.8 --max-tokens 2048 --tp-size ${TP_SIZE} --dtype bfloat16 --seed 42 \
-    --debug \
+    \
     $METHOD_ARGS \
     || { echo "Error in experiment"; exit 1; }
 echo "✓ Phase 1 completed"

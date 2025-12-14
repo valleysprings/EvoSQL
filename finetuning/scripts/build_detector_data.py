@@ -31,7 +31,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 sys.path.insert(0, str(PROJECT_ROOT / "src" / "sql-repair"))
 
 try:
-    from detector.sql_parser import SQLParser
+    from utils.sql_parser import SQLParser
     from detector.clause_detector import ClauseErrorDetector
     from detector.error_types import ClauseType, ErrorType
 except ImportError as e:

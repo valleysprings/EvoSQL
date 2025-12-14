@@ -13,7 +13,7 @@ from ..detector.error_types import (
     ClauseType, ErrorType, ClauseError, DetectionResult,
     classify_error_severity
 )
-from ..detector.sql_parser import SQLParser
+from utils.parser.sql import SQLParser
 from .repair_prompt import build_repair_prompt, build_multi_error_prompt, REPAIR_SYSTEM_PROMPT
 
 

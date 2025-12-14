@@ -11,7 +11,7 @@ Detects errors at the clause level:
 """
 
 from .error_types import ErrorType, ClauseError, DetectionResult
-from .sql_parser import SQLParser
+from utils.sql_parser import SQLParser
 from .clause_detector import ClauseErrorDetector
 
 __all__ = ['ErrorType', 'ClauseError', 'DetectionResult', 'SQLParser', 'ClauseErrorDetector']

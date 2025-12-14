@@ -175,11 +175,117 @@ def parse_sql_from_answer(answer_text: str) -> Optional[str]:
 # VERIFIER RESPONSE PARSING
 # =============================================================================
 
+def _try_parse_json_format(response: str) -> Optional[Dict[str, Any]]:
+    """
+    Try to parse JSON format output from trained critic model.
+
+    Expected JSON format:
+    {
+        "scores": {"syntax": 10, "schema": 10, "logic": 4, "completeness": 6, "confidence": 4},
+        "target": "WHERE",
+        "reasoning": "..."
+    }
+
+    Returns:
+        Parsed result dict if successful, None otherwise
+    """
+    import json as json_module
+
+    # Try to find JSON in response - handle nested objects
+    # Pattern 1: JSON in code block
+    code_block_match = re.search(r'```(?:json)?\s*(\{[\s\S]*?\})\s*```', response)
+    if code_block_match:
+        try:
+            data = json_module.loads(code_block_match.group(1))
+            result = _parse_json_data(data)
+            if result:
+                return result
+        except (json_module.JSONDecodeError, ValueError, TypeError):
+            pass
+
+    # Pattern 2: Find JSON object with nested braces
+    # Look for { ... "scores": { ... } ... } or { ... "target": ... }
+    brace_count = 0
+    start_idx = -1
+    for i, char in enumerate(response):
+        if char == '{':
+            if brace_count == 0:
+                start_idx = i
+            brace_count += 1
+        elif char == '}':
+            brace_count -= 1
+            if brace_count == 0 and start_idx >= 0:
+                json_str = response[start_idx:i+1]
+                try:
+                    data = json_module.loads(json_str)
+                    result = _parse_json_data(data)
+                    if result:
+                        return result
+                except (json_module.JSONDecodeError, ValueError, TypeError):
+                    pass
+                start_idx = -1
+
+    return None
+
+
+def _parse_json_data(data: Dict) -> Optional[Dict[str, Any]]:
+    """Parse JSON data dict into result format."""
+    if not isinstance(data, dict):
+        return None
+
+    # Check if it has expected keys
+    if 'scores' not in data and 'target' not in data:
+        return None
+
+    result = {
+        'syntax': 5,
+        'schema': 5,
+        'logic': 5,
+        'completeness': 5,
+        'confidence': 5,
+        'issues': '',
+        'target': None
+    }
+
+    # Extract scores
+    scores = data.get('scores', {})
+    if scores and isinstance(scores, dict):
+        result['syntax'] = min(10, max(1, int(scores.get('syntax', 5))))
+        result['schema'] = min(10, max(1, int(scores.get('schema', 5))))
+        result['logic'] = min(10, max(1, int(scores.get('logic', 5))))
+        result['completeness'] = min(10, max(1, int(scores.get('completeness', 5))))
+        # Confidence from scores or compute
+        if 'confidence' in scores:
+            result['confidence'] = min(10, max(1, int(scores['confidence'])))
+        else:
+            min_score = min(result['syntax'], result['schema'], result['logic'], result['completeness'])
+            result['confidence'] = min(min_score, 7) if min_score < 8 else min_score
+
+    # Extract target
+    target = str(data.get('target', '')).upper()
+    if target:
+        # Normalize
+        if target in ("GROUP", "GROUPBY"):
+            target = "GROUP_BY"
+        elif target in ("ORDER", "ORDERBY"):
+            target = "ORDER_BY"
+        if target in MUTATION_TARGETS:
+            result['target'] = target
+
+    # Extract reasoning as issues
+    reasoning = data.get('reasoning', '')
+    if reasoning:
+        result['issues'] = str(reasoning)[:500]  # Truncate long reasoning
+
+    return result
+
+
 def parse_score_and_target(response: str) -> Dict[str, Any]:
     """
     Parse combined score + target response from verifier.
 
     Handles various formats:
+    - JSON format: {"scores": {...}, "target": "...", "reasoning": "..."}
     - Direct format: "SYNTAX: 8\\n..."
     - Code blocks: "```plaintext\\nSYNTAX: 8\\n...```"
     - Think tags: "<think>...</think>\\nSYNTAX: 8\\n..."
@@ -208,6 +314,11 @@ def parse_score_and_target(response: str) -> Dict[str, Any]:
         'issues': '',
         'target': None  # None means parse failed or LLM didn't select valid target
     }
+
+    # FIRST: Try to parse JSON format (from trained critic model)
+    json_result = _try_parse_json_format(response)
+    if json_result is not None:
+        return json_result
 
     text = response
 

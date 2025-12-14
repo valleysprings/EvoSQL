@@ -1,12 +1,23 @@
 #!/usr/bin/env python3
 """
-Extract candidates from checkpoint pkl files to JSON format.
+Extract candidates from a single-shard checkpoint for pass@K evaluation.
 
-This script extracts SQL candidates and their execution results from
-pickle checkpoint files, converting them to JSON for evaluation.
+Purpose:
+    Extracts top-k SQL candidates from ONE checkpoint file and outputs
+    JSON format suitable for pass@K evaluation scripts.
+
+Input:
+    - checkpoint.pkl: Single checkpoint pickle file (from any method: V1/V2/V3)
+    - original.json: Original dataset JSON with metadata (db_id, question, gold_sql)
+
+Output:
+    - JSON file with pred_sqls and exec_infos for evaluation
+
+See also:
+    - extract_for_critic.py: Multi-shard extraction for critic training data
 
 Usage:
-    python extract_checkpoint.py <checkpoint.pkl> <output.json> <original.json>
+    python extract_for_eval.py <checkpoint.pkl> <output.json> <original.json>
 """
 
 import pickle

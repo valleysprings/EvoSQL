@@ -20,7 +20,6 @@ try:
         ClauseType, ErrorType, ClauseError, DetectionResult,
         classify_error_severity
     )
-    from .sql_parser import SQLParser, ParsedSQL
 except ImportError:
     # Standalone import
     sys.path.insert(0, os.path.dirname(__file__))
@@ -28,7 +27,9 @@ except ImportError:
         ClauseType, ErrorType, ClauseError, DetectionResult,
         classify_error_severity
     )
-    from sql_parser import SQLParser, ParsedSQL
+
+# Import from utils
+from utils.parser.sql import SQLParser, ParsedSQL
 
 
 # ==============================================================================

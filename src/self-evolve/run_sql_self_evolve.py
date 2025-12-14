@@ -57,7 +57,7 @@ from variants.v2_execution import ExecutionBasedSelfEvolve
 from variants.v3_skeleton import SkeletonSelfEvolve
 
 # Import dataset preparation utilities
-from utils.prepare_input_seq import get_input_seq
+from utils.preprocess.input_seq import get_input_seq
 
 # Import centralized config
 from config import create_llm, get_vllm_config
@@ -206,7 +206,7 @@ def load_bird(
 
 
 def load_synsql(
-    split: str = 'train',
+    split: str = 'full',
     data_dir: str = 'data',
     database_path: str = None,
     limit: Optional[int] = None
@@ -215,7 +215,7 @@ def load_synsql(
     Load SynSQL-2.5M dataset from parquet files.
 
     Args:
-        split: 'train' or 'test'
+        split: 'train', 'test', or 'full' (combined train+test)
         data_dir: Directory containing parquet files
         database_path: Path to databases
         limit: Limit number of samples
@@ -226,11 +226,13 @@ def load_synsql(
         data_file = os.path.join(data_dir, 'train.parquet')
     elif split == 'test':
         data_file = os.path.join(data_dir, 'test.parquet')
+    elif split == 'full':
+        data_file = os.path.join(data_dir, 'full.parquet')
     else:
         raise ValueError(f"Unknown split: {split}")
 
     if database_path is None:
-        database_path = os.path.join(data_dir, 'NL2SQL/SynSQL-2.5M/databases')
+        database_path = os.path.join(data_dir, 'databases')
 
     print(f"Loading SynSQL {split} dataset from: {data_file}")
 
@@ -326,7 +328,7 @@ def sql_evaluator_wrapper(candidates: List[str], ground_truth: Dict, data_source
         db_path = os.path.join('data/BIRD/database', db_name, db_name + '.sqlite')
     else:
         # Default path
-        db_path = os.path.join('data/NL2SQL/SynSQL-2.5M/databases', db_name, db_name + '.sqlite')
+        db_path = os.path.join('data/SynSQL-2.5M/databases', db_name, db_name + '.sqlite')
 
     correct_bools = []
     for candidate in candidates:
@@ -433,7 +435,7 @@ def main():
                        help="Separate critic model for scoring (if different from --model)")
     parser.add_argument("--dataset", type=str, default="spider-dev",
                        choices=["spider-dev", "spider-test", "bird", "synsql"])
-    parser.add_argument("--split", type=str, default="dev", choices=["dev", "test", "train"])
+    parser.add_argument("--split", type=str, default="dev", choices=["dev", "test", "train", "full"])
     parser.add_argument("--data-dir", type=str, default=None, help="Dataset directory")
     parser.add_argument("--database-path", type=str, default=None, help="Database path")
     parser.add_argument("--limit", type=int, default=None, help="Limit number of samples (for testing)")
@@ -515,7 +517,7 @@ def main():
         elif args.dataset == 'bird':
             args.data_dir = 'data/BIRD'
         elif args.dataset == 'synsql':
-            args.data_dir = 'data'
+            args.data_dir = 'data/SynSQL-2.5M'
 
     # Select dataset loader
     if args.dataset in ['spider-dev', 'spider-test']:
@@ -679,7 +681,7 @@ def main():
             force_mutation=args.force_mutation,
             rollout_multiplier=args.rollout_multiplier,
             debug=args.debug,
-            debug_log_dir='logs/debug',
+            debug_log_dir=args.output,  # Each shard writes to its own output dir
             tp_size=args.tp_size,
             dtype=args.dtype,
             seed=args.seed,

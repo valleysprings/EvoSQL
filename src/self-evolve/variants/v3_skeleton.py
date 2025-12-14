@@ -29,7 +29,7 @@ from prompt.v3_skeleton import (
 )
 from core.base_evolve import BaseSelfEvolve
 from base.candidate_pool import CandidatePool
-from utils.skeleton_utils import (
+from utils.parser.skeleton import (
     extract_skeleton,
     check_consistency,
     DEFAULT_VERIFIER_TEMPERATURE,
@@ -511,7 +511,7 @@ class SkeletonSelfEvolve(BaseSelfEvolve):
                     confidence_threshold=8.0,
                     enabled=True,
                     eval_func=eval_func,
-                    config=self.debug_config,
+                    config={},  # Empty config = write debug.jsonl directly to log_dir (shard output dir)
                 )
             except ImportError as e:
                 print(f"[Warning] Could not initialize debugger: {e}")
@@ -767,6 +767,30 @@ class SkeletonSelfEvolve(BaseSelfEvolve):
         print(f"\n{'='*60}")
         print(f"Final Summary: {len(problems)} problems, each with top-{K} candidates")
         print(f"{'='*60}")
+
+    def get_final_candidates(self, problem: Dict) -> List[Any]:
+        """
+        Get final candidates for export from the pool.
+
+        Override base class to use pool-based storage.
+
+        Args:
+            problem: Problem dict with 'pool' or 'top_k_candidates'
+
+        Returns:
+            List of final candidates
+        """
+        # First check for top_k_candidates (set by final_round)
+        if 'top_k_candidates' in problem:
+            return problem['top_k_candidates']
+
+        # Fallback to pool
+        if 'pool' in problem:
+            pool = problem['pool']
+            return pool.get_top_k_valid(16)  # Default to top 16
+
+        # Last fallback to base class behavior
+        return super().get_final_candidates(problem)
 
     def print_config(self, K: int, M: int, T: int, temperature: float, max_tokens: int):
         """Print skeleton-specific configuration."""

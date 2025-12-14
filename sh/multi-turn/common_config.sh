@@ -49,24 +49,24 @@ get_method_args() {
             echo "--method v2"
             ;;
         v3)
-            echo "--method v3 --first-round-temperature 0.6 --debug"
+            echo "--method v3 --first-round-temperature 0.6"
             ;;
         v3-fast)
             echo "--method v3 --no-verifier"
             ;;
         v3-full)
-            echo "--method v3 --no-skip-consistent --debug"
+            echo "--method v3 --no-skip-consistent"
             ;;
         v3-overgen)
-            echo "--method v3 --first-round-temperature 0.6 --rollout-multiplier 4 --debug"
+            echo "--method v3 --first-round-temperature 0.6 --rollout-multiplier 4"
             ;;
         v3-force)
             # 强制mutation：不跳过一致问题 + 即使LLM选NONE也mutation
-            echo "--method v3 --first-round-temperature 0.6 --no-skip-consistent --force-mutation --debug"
+            echo "--method v3 --first-round-temperature 0.6 --no-skip-consistent --force-mutation"
             ;;
         v3-force-overgen)
             # 强制mutation + over-generation
-            echo "--method v3 --first-round-temperature 0.6 --rollout-multiplier 4 --no-skip-consistent --force-mutation --debug"
+            echo "--method v3 --first-round-temperature 0.6 --rollout-multiplier 4 --no-skip-consistent --force-mutation"
             ;;
         *)
             echo "Unknown VERSION: $VERSION" >&2

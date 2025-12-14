@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from func_timeout import func_timeout, FunctionTimedOut
 
 # Import from centralized parsing module
-from utils.parsing_utils import extract_sql_from_response, get_exec_status_string
+from utils.parser.llm import extract_sql_from_response, get_exec_status_string
 
 
 def execute_sql_check(db_path: str, sql: str, timeout: float = 30.0) -> Dict[str, Any]:

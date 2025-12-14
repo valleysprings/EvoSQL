@@ -6,13 +6,13 @@ Core prompts:
 2. Score+Target prompt - combined scoring AND target selection (one vLLM call)
 
 Skeleton extraction is done by rule-based function in skeleton_utils.py.
-Parsing functions are in utils/parsing_utils.py.
+Parsing functions are in utils/llm_parser.py.
 """
 
 from typing import List, Dict, Any
 
 # Import shared constants and parsing functions from centralized module
-from utils.parsing_utils import (
+from utils.parser.llm import (
     MUTATION_TARGETS,
     parse_score_and_target,
     extract_sql_from_response,
@@ -280,4 +280,4 @@ def build_score_and_target_prompt(
     )
 
 
-# parse_score_and_target is now imported from utils.parsing_utils
+# parse_score_and_target is now imported from utils.llm_parser
