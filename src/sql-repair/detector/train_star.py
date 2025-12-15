@@ -93,8 +93,9 @@ class STaRConfig:
 
     # Generation parameters
     gen_batch_size: int = 64
-    gen_temperature: float = 0.3
+    gen_temperature: float = 0.7  # Higher for diversity
     gen_max_tokens: int = 512
+    gen_num_samples: int = 8  # Generate N samples per entry, accept if any matches
     tensor_parallel_size: int = 8
     gpu_memory_utilization: float = 0.9
 
@@ -147,8 +148,10 @@ class RationalizationGenerator:
         self.sampling_params = SamplingParams(
             temperature=self.config.gen_temperature,
             max_tokens=self.config.gen_max_tokens,
+            n=self.config.gen_num_samples,  # Generate N samples per entry
             stop=["```\n\n", "\n\n\n"],
         )
+        print(f"  Samples per entry: {self.config.gen_num_samples}")
         print("  Model loaded successfully")
 
     def unload_model(self):
@@ -218,12 +221,12 @@ class RationalizationGenerator:
             pass
         return None
 
-    def generate(self, entries: List[Dict]) -> List[Tuple[Dict, Optional[Dict]]]:
+    def generate(self, entries: List[Dict]) -> List[Tuple[Dict, List[Dict]]]:
         """
         Generate rationalization for entries.
 
-        Returns list of (entry, generated_result) tuples.
-        generated_result is None if parsing failed.
+        Returns list of (entry, [parsed_samples]) tuples.
+        Each entry has N parsed samples (some may be None if parsing failed).
         """
         if self.llm is None:
             self.load_model()
@@ -239,9 +242,14 @@ class RationalizationGenerator:
             outputs = self.llm.generate(prompts, self.sampling_params)
 
             for entry, output in zip(batch, outputs):
-                response = output.outputs[0].text
-                parsed = self.parse_response(response)
-                results.append((entry, parsed))
+                # Parse all N samples
+                parsed_samples = []
+                for sample_output in output.outputs:
+                    response = sample_output.text
+                    parsed = self.parse_response(response)
+                    if parsed is not None:
+                        parsed_samples.append(parsed)
+                results.append((entry, parsed_samples))
 
         return results
 
@@ -251,13 +259,15 @@ class RationalizationGenerator:
 # =============================================================================
 
 def rejection_sample(
-    results: List[Tuple[Dict, Optional[Dict]]]
+    results: List[Tuple[Dict, List[Dict]]]
 ) -> Tuple[List[Dict], List[Dict]]:
     """
     Apply rejection sampling based on target match.
 
+    Accept if ANY of the N samples matches the expected target.
+
     Args:
-        results: List of (entry, generated_result) tuples
+        results: List of (entry, [parsed_samples]) tuples
 
     Returns:
         (accepted, rejected) - Lists of entries
@@ -265,24 +275,29 @@ def rejection_sample(
     accepted = []
     rejected = []
 
-    for entry, generated in results:
-        if generated is None:
-            # Parsing failed -> reject
+    for entry, samples in results:
+        if not samples:
+            # All parsing failed -> reject
             rejected.append(entry)
             continue
 
         expected_target = entry.get('correct_target', 'GENERAL')
-        generated_target = generated.get('target', 'GENERAL')
 
-        # Check if target matches
-        if generated_target == expected_target:
+        # Check if ANY sample matches
+        matched_sample = None
+        for sample in samples:
+            if sample.get('target', 'GENERAL') == expected_target:
+                matched_sample = sample
+                break
+
+        if matched_sample:
             # Accept: add rationalization to entry
-            entry['rationalized_scores'] = generated['scores']
-            entry['rationalized_target'] = generated['target']
-            entry['rationalized_reasoning'] = generated['reasoning']
+            entry['rationalized_scores'] = matched_sample['scores']
+            entry['rationalized_target'] = matched_sample['target']
+            entry['rationalized_reasoning'] = matched_sample['reasoning']
             accepted.append(entry)
         else:
-            # Reject: target mismatch
+            # Reject: no sample matched
             rejected.append(entry)
 
     return accepted, rejected
@@ -416,6 +431,7 @@ def run_training(
 
         # Dataset
         'dataset': 'critic_train',
+        'eval_dataset': 'critic_val',
         'dataset_dir': str(data_dir),
         'template': 'qwen',
         'cutoff_len': 2048,

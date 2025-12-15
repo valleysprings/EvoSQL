@@ -30,7 +30,7 @@ echo "========================================================================"
         --output "$OUTPUT" \
         --num-rounds "$NUM_ROUNDS" \
         --tensor-parallel 8 \
-        --gen-batch-size 128 \
+        --gen-batch-size 16 \
         --train-batch-size 4 \
         --grad-accum 8 \
         --epochs 1 \

@@ -82,6 +82,7 @@ COMMON_ARGS=(
   data.train_batch_size=1024
   data.val_batch_size=128
   data.gen_batch_size=1024
+  data.dataloader_num_workers=32
 
   # ---- Token 上限 ----
   data.max_prompt_length=4096
@@ -105,10 +106,12 @@ COMMON_ARGS=(
   actor_rollout_ref.actor.grad_clip=1.0
   actor_rollout_ref.actor.loss_agg_mode="token-mean"
 
-  # ---- FSDP 配置 ----
-  # actor_rollout_ref.actor.fsdp_config.param_offload=False
-  # actor_rollout_ref.actor.fsdp_config.grad_offload=False
-  # actor_rollout_ref.actor.fsdp_config.optimizer_offload=False
+  # FSDP 优化配置
+  actor_rollout_ref.actor.fsdp_config.model_dtype=bfloat16
+  actor_rollout_ref.actor.fsdp_config.reshard_after_forward=False
+  actor_rollout_ref.actor.fsdp_config.param_offload=False
+  actor_rollout_ref.actor.fsdp_config.optimizer_offload=False
+
 
   # ---- vLLM Rollout 配置 ----
   actor_rollout_ref.rollout.name=vllm
@@ -117,11 +120,14 @@ COMMON_ARGS=(
   actor_rollout_ref.rollout.gpu_memory_utilization=0.6
   actor_rollout_ref.rollout.n=8
   actor_rollout_ref.rollout.temperature=1.1
+  actor_rollout_ref.rollout.enable_chunked_prefill=True
 
   # ---- Log Prob 配置 ----
   actor_rollout_ref.rollout.log_prob_micro_batch_size=48
   actor_rollout_ref.ref.log_prob_micro_batch_size=48
   actor_rollout_ref.ref.fsdp_config.param_offload=False
+  actor_rollout_ref.ref.fsdp_config.reshard_after_forward=False
+  actor_rollout_ref.ref.fsdp_config.forward_prefetch=True
 
   # ---- 算法配置 ----
   algorithm.adv_estimator=grpo

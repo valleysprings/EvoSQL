@@ -2,9 +2,9 @@
 # Merge LoRA adapter into base model
 #
 # Usage:
-#   bash sh/multi-turn/train-critic/merge_lora.sh qwen3-4b
-#   bash sh/multi-turn/train-critic/merge_lora.sh qwen3-4b checkpoint-432
-#   bash sh/multi-turn/train-critic/merge_lora.sh qwen3-30b
+#   bash sh/multi-turn/critic-train/merge_lora.sh qwen3-4b
+#   bash sh/multi-turn/critic-train/merge_lora.sh qwen3-4b checkpoint-432
+#   bash sh/multi-turn/critic-train/merge_lora.sh qwen3-30b
 set -e
 
 MODEL_TAG="${1:-qwen3-4b}"

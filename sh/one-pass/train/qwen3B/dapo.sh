@@ -21,9 +21,9 @@ export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 DATA_DIR_PATH=data
 
 ALGO=DAPO
-RUN_ID=BASE 
+RUN_ID=BASE
 GPU_ENV=8GPU
-MODEL_ENV=qwen3-30b
+MODEL_ENV=Qwen2.5-Coder-3B-Instruct
 PROJECT_NAME=SQL-R1
 
 CHECKPOINT_PATH=checkpoints
@@ -31,7 +31,7 @@ MODEL_PATH=models/$MODEL_ENV
 EXPERIMENT_NAME=$GPU_ENV-$MODEL_ENV-$ALGO-$RUN_ID
 
 # ====== (可选) 断点续训：把这个路径改成你要继续训练的 ckpt 目录；留空则从头训练 ======
-# 举例：logs/SQL-R1/8GPU-qwen3-30b/checkpoints/step_010000
+# 举例：logs/SQL-R1/8GPU-Qwen2.5-Coder-3B-Instruct-3B/checkpoints/step_010000
 RESUME_CKPT=""   # 留空表示不续训；若要续训，把引号里改成 ckpt 路径
 
 mkdir -p $CHECKPOINT_PATH/$EXPERIMENT_NAME
@@ -88,56 +88,46 @@ COMMON_ARGS=(
   data.max_prompt_length=4096
   data.max_response_length=2048
 
-  # ==================================================================
-  # 🔥 关键优化：模型配置 - 强制使用 bf16
-  # ==================================================================
+  # ---- 模型配置 ----
   actor_rollout_ref.model.path=$MODEL_PATH
   actor_rollout_ref.model.use_remove_padding=True
   actor_rollout_ref.model.enable_gradient_checkpointing=True
 
-  # ==================================================================
-  # 🔥 关键优化：FSDP Actor 配置 - 使用 bf16 训练
-  # ==================================================================
-  actor_rollout_ref.actor.ppo_mini_batch_size=128
-  actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=8
-
-  # 优化器配置
+  # ---- 优化器配置 ----
+  actor_rollout_ref.actor.ppo_mini_batch_size=256
+  actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=32
   actor_rollout_ref.actor.optim.lr=3e-6
   actor_rollout_ref.actor.optim.lr_warmup_steps=10
   actor_rollout_ref.actor.optim.weight_decay=0.1
 
-  # 损失函数配置
+  # ---- 损失函数配置 ----
   actor_rollout_ref.actor.use_kl_loss=False
   actor_rollout_ref.actor.entropy_coeff=0
   actor_rollout_ref.actor.grad_clip=1.0
   actor_rollout_ref.actor.loss_agg_mode="token-mean"
 
-  # 🔥 FSDP Actor 训练精度配置
-  actor_rollout_ref.actor.fsdp_config.model_dtype=bfloat16       # ✅ 新增：核心优化！
-  actor_rollout_ref.actor.fsdp_config.reshard_after_forward=False # ✅ 优化：减少通信开销
+  # FSDP 优化配置
+  actor_rollout_ref.actor.fsdp_config.model_dtype=bfloat16
+  actor_rollout_ref.actor.fsdp_config.reshard_after_forward=False
   actor_rollout_ref.actor.fsdp_config.param_offload=False
   actor_rollout_ref.actor.fsdp_config.optimizer_offload=False
 
-  # ==================================================================
-  # 🔥 关键优化：Reference Model 配置 - 使用 bf16
-  # ==================================================================
-  actor_rollout_ref.ref.log_prob_micro_batch_size=48
-  actor_rollout_ref.ref.fsdp_config.model_dtype=bfloat16
-  actor_rollout_ref.ref.fsdp_config.param_offload=False
-  actor_rollout_ref.ref.fsdp_config.reshard_after_forward=False  # ✅ 优化：同 actor
-  actor_rollout_ref.ref.fsdp_config.forward_prefetch=True        # ✅ 优化：同 actor
 
-  # ==================================================================
-  # 🔥 vLLM Rollout 优化配置
-  # ==================================================================
+  # ---- vLLM Rollout 配置 ----
   actor_rollout_ref.rollout.name=vllm
   actor_rollout_ref.rollout.dtype=bfloat16
   actor_rollout_ref.rollout.tensor_model_parallel_size=1
-  actor_rollout_ref.rollout.gpu_memory_utilization=0.55
-  actor_rollout_ref.rollout.enable_chunked_prefill=True
+  actor_rollout_ref.rollout.gpu_memory_utilization=0.6
   actor_rollout_ref.rollout.n=8
   actor_rollout_ref.rollout.temperature=1.1
+  actor_rollout_ref.rollout.enable_chunked_prefill=True
+
+  # ---- Log Prob 配置 ----
   actor_rollout_ref.rollout.log_prob_micro_batch_size=48
+  actor_rollout_ref.ref.log_prob_micro_batch_size=48
+  actor_rollout_ref.ref.fsdp_config.param_offload=False
+  actor_rollout_ref.ref.fsdp_config.reshard_after_forward=False
+  actor_rollout_ref.ref.fsdp_config.forward_prefetch=True
 
   # ---- 算法配置 ----
   algorithm.adv_estimator=grpo
@@ -156,11 +146,9 @@ COMMON_ARGS=(
   trainer.nnodes=1
   trainer.default_local_dir=$CHECKPOINT_PATH/$EXPERIMENT_NAME
   trainer.default_hdfs_dir=null
-
-  # 频率：适当放宽，减少 I/O 压力
   trainer.save_freq=15
   trainer.test_freq=100
-  trainer.total_epochs=10
+  trainer.total_epochs=15
 
   # ---- 自定义 Reward 函数 ----
   custom_reward_function.name=compute_score
@@ -175,6 +163,8 @@ COMMON_ARGS=(
 
 # ====== 根据是否续训，追加相应参数 ======
 if [ -n "$RESUME_CKPT" ]; then
+  # 一些 VERL 版本使用如下键名（示例）。若你安装的版本键名不同，
+  # 把这两行改成你版本对应的 resume 配置键即可。
   COMMON_ARGS+=(
     trainer.resume_training=True
     trainer.resume_from_checkpoint=$RESUME_CKPT

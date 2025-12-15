@@ -20,10 +20,10 @@ export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 
 DATA_DIR_PATH=data
 
-ALGO=DRGRPO
+ALGO=DR
 RUN_ID=BASE
 GPU_ENV=8GPU
-MODEL_ENV=Qwen2.5-Coder-3B-Instruct
+MODEL_ENV=qwen3-30b
 PROJECT_NAME=SQL-R1
 
 CHECKPOINT_PATH=checkpoints
@@ -31,7 +31,7 @@ MODEL_PATH=models/$MODEL_ENV
 EXPERIMENT_NAME=$GPU_ENV-$MODEL_ENV-$ALGO-$RUN_ID
 
 # ====== (可选) 断点续训：把这个路径改成你要继续训练的 ckpt 目录；留空则从头训练 ======
-# 举例：logs/SQL-R1/8GPU-Qwen2.5-Coder-3B-Instruct-3B/checkpoints/step_010000
+# 举例：logs/SQL-R1/8GPU-qwen3-30b/checkpoints/step_010000
 RESUME_CKPT=""   # 留空表示不续训；若要续训，把引号里改成 ckpt 路径
 
 mkdir -p $CHECKPOINT_PATH/$EXPERIMENT_NAME
@@ -81,6 +81,7 @@ COMMON_ARGS=(
   # 全局一次迭代消耗的样本数
   data.train_batch_size=1024
   data.val_batch_size=128
+  data.dataloader_num_workers=32
 
   # token 上限
   data.max_prompt_length=4096
@@ -94,8 +95,8 @@ COMMON_ARGS=(
   # ---- 优化切分：mini & micro ----
   # 全局 mini-batch（train_batch_size 会被切成 train/mini 次 optimizer step）
   actor_rollout_ref.actor.ppo_mini_batch_size=256
-  # 每卡 micro-batch（显存相关；新版本必须使用 ppo_micro_batch_size_per_gpu）
-  actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=32
+  # 每卡 micro-batch（显存相关；4B 模型可以使用 16）
+  actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=16
 
   # 学习率 & KL（GRPO 常规）
   # ✅ 修复：batch size 增加 8 倍，lr 也相应增加
@@ -106,24 +107,29 @@ COMMON_ARGS=(
   algorithm.kl_ctrl.kl_coef=0.001
   trainer.critic_warmup=0
 
-  # # FSDP/offload（你原本的设定保留）
-  # actor_rollout_ref.actor.fsdp_config.param_offload=False
-  # actor_rollout_ref.actor.fsdp_config.grad_offload=False
-  # actor_rollout_ref.actor.fsdp_config.optimizer_offload=False
+  # FSDP 优化配置
+  actor_rollout_ref.actor.fsdp_config.model_dtype=bfloat16
+  actor_rollout_ref.actor.fsdp_config.reshard_after_forward=False
+  actor_rollout_ref.actor.fsdp_config.param_offload=False
+  actor_rollout_ref.actor.fsdp_config.optimizer_offload=False
+
 
   # ---- vLLM rollout 设置 ----
   actor_rollout_ref.rollout.name=vllm
   actor_rollout_ref.rollout.dtype=bfloat16
-  # 3B 通常无需张量并行；如需 TP 可改为 2/4
+  # 不使用张量并行（每张 GPU 独立运行完整模型）
   actor_rollout_ref.rollout.tensor_model_parallel_size=1
   actor_rollout_ref.rollout.gpu_memory_utilization=0.6
   actor_rollout_ref.rollout.n=8
   actor_rollout_ref.rollout.temperature=1.1
+  actor_rollout_ref.rollout.enable_chunked_prefill=True
 
   # log_prob 评估 micro-batch（可视显存调大/小）
   actor_rollout_ref.rollout.log_prob_micro_batch_size=48
   actor_rollout_ref.ref.log_prob_micro_batch_size=48
   actor_rollout_ref.ref.fsdp_config.param_offload=False
+  actor_rollout_ref.ref.fsdp_config.reshard_after_forward=False
+  actor_rollout_ref.ref.fsdp_config.forward_prefetch=True
 
   # ---- 训练器与日志 ----
   trainer.logger=['wandb','file']
@@ -137,7 +143,7 @@ COMMON_ARGS=(
   # 频率：适当放宽，减少 I/O 压力
   trainer.save_freq=15
   trainer.test_freq=100
-  trainer.total_epochs=30
+  trainer.total_epochs=10
 
   # ---- 自定义 Reward 函数 ----
   custom_reward_function.name=compute_score
@@ -161,4 +167,3 @@ fi
 
 nohup python -m verl.trainer.main_ppo \
   "${COMMON_ARGS[@]}" $@ 2>&1 >> logs/training/$MODEL_ENV/${ALGO}_${TIMESTAMP}.log &
-
