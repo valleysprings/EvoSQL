@@ -42,8 +42,12 @@ from typing import List, Dict, Any, Optional
 from tqdm import tqdm
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
-# Add paths
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'self-evolve'))
+# Add paths - need to find src/self-evolve for loading checkpoints
+_script_dir = os.path.dirname(__file__)
+_src_dir = os.path.dirname(os.path.dirname(_script_dir))  # src/
+_self_evolve_dir = os.path.join(_src_dir, 'self-evolve')
+sys.path.insert(0, _self_evolve_dir)
+sys.path.insert(0, _src_dir)
 
 
 def execute_sql(sql: str, db_path: str, timeout: float = 30.0) -> Optional[List]:
