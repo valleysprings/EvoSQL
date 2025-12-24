@@ -229,7 +229,19 @@ def _try_parse_json_format(response: str) -> Optional[Dict[str, Any]]:
 
 
 def _parse_json_data(data: Dict) -> Optional[Dict[str, Any]]:
-    """Parse JSON data dict into result format."""
+    """
+    Parse JSON data dict into result format.
+
+    Expected JSON format:
+    {
+        "reasoning": "<step-by-step analysis>",
+        "scores": {"syntax": 0-10, "schema": 0-10, "logic": 0-10, "completeness": 0-10},
+        "issues": "<specific issues found>",
+        "target": "<mutation target>" or ["TARGET1", "TARGET2"] (supports multiple)
+    }
+
+    CONFIDENCE = weighted average of scores
+    """
     if not isinstance(data, dict):
         return None
 
@@ -244,177 +256,129 @@ def _parse_json_data(data: Dict) -> Optional[Dict[str, Any]]:
         'completeness': 5,
         'confidence': 5,
         'issues': '',
-        'target': None
+        'reasoning': '',  # Store detector's reasoning chain
+        'target': None,
+        'targets': [],  # Support multiple targets
     }
 
     # Extract scores
     scores = data.get('scores', {})
     if scores and isinstance(scores, dict):
-        result['syntax'] = min(10, max(1, int(scores.get('syntax', 5))))
-        result['schema'] = min(10, max(1, int(scores.get('schema', 5))))
-        result['logic'] = min(10, max(1, int(scores.get('logic', 5))))
-        result['completeness'] = min(10, max(1, int(scores.get('completeness', 5))))
-        # Confidence from scores or compute
-        if 'confidence' in scores:
-            result['confidence'] = min(10, max(1, int(scores['confidence'])))
-        else:
-            min_score = min(result['syntax'], result['schema'], result['logic'], result['completeness'])
-            result['confidence'] = min(min_score, 7) if min_score < 8 else min_score
+        result['syntax'] = min(10, max(0, int(scores.get('syntax', 5))))
+        result['schema'] = min(10, max(0, int(scores.get('schema', 5))))
+        result['logic'] = min(10, max(0, int(scores.get('logic', 5))))
+        result['completeness'] = min(10, max(0, int(scores.get('completeness', 5))))
 
-    # Extract target
-    target = str(data.get('target', '')).upper()
-    if target:
-        # Normalize
-        if target in ("GROUP", "GROUPBY"):
-            target = "GROUP_BY"
-        elif target in ("ORDER", "ORDERBY"):
-            target = "ORDER_BY"
-        if target in MUTATION_TARGETS:
-            result['target'] = target
+        # CONFIDENCE = weighted average (NOT min!)
+        # Import weights from v3_hybrid configuration
+        try:
+            from self_evolve.variants.v3_hybrid import CONFIDENCE_WEIGHTS
+            weights = CONFIDENCE_WEIGHTS
+        except ImportError:
+            # Fallback weights if import fails
+            weights = {'syntax': 0.15, 'schema': 0.15, 'logic': 0.40, 'completeness': 0.30}
 
-    # Extract reasoning as issues
+        result['confidence'] = int(round(
+            weights['syntax'] * result['syntax'] +
+            weights['schema'] * result['schema'] +
+            weights['logic'] * result['logic'] +
+            weights['completeness'] * result['completeness']
+        ))
+
+    # Extract target(s) - support both single string and list
+    raw_target = data.get('target', data.get('targets', ''))
+    targets = []
+
+    if isinstance(raw_target, list):
+        # Multiple targets provided as list
+        for t in raw_target:
+            t = _normalize_target(str(t).upper())
+            if t and t in MUTATION_TARGETS:
+                targets.append(t)
+    elif isinstance(raw_target, str):
+        # Single target or comma-separated
+        for t in raw_target.replace(',', ' ').split():
+            t = _normalize_target(t.upper())
+            if t and t in MUTATION_TARGETS:
+                targets.append(t)
+
+    # Remove duplicates while preserving order
+    seen = set()
+    unique_targets = []
+    for t in targets:
+        if t not in seen:
+            seen.add(t)
+            unique_targets.append(t)
+
+    result['targets'] = unique_targets
+    # For backward compatibility, set 'target' to first target or None
+    result['target'] = unique_targets[0] if unique_targets else None
+
+    # Extract issues (specific problems found)
+    issues = data.get('issues', '')
+    if issues and str(issues).lower() != 'none':
+        result['issues'] = str(issues)[:500]
+
+    # Extract reasoning (detector's analysis chain) - important for aggregation prompt
     reasoning = data.get('reasoning', '')
     if reasoning:
-        result['issues'] = str(reasoning)[:500]  # Truncate long reasoning
+        result['reasoning'] = str(reasoning)[:1000]  # Keep more for aggregation
 
     return result
 
 
+def _normalize_target(target: str) -> str:
+    """Normalize target name to standard format."""
+    if target in ("GROUP", "GROUPBY", "GROUP BY"):
+        return "GROUP_BY"
+    elif target in ("ORDER", "ORDERBY", "ORDER BY"):
+        return "ORDER_BY"
+    return target
+
+
 def parse_score_and_target(response: str) -> Dict[str, Any]:
     """
-    Parse combined score + target response from verifier.
+    Parse JSON format score + target response from detector/critic model.
 
-    Handles various formats:
-    - JSON format: {"scores": {...}, "target": "...", "reasoning": "..."}
-    - Direct format: "SYNTAX: 8\\n..."
-    - Code blocks: "```plaintext\\nSYNTAX: 8\\n...```"
-    - Think tags: "<think>...</think>\\nSYNTAX: 8\\n..."
-    - Numbered list: "1. **SYNTAX**...- **Score**: 10"
-    - Mixed formats
+    Expected JSON format:
+    {
+        "reasoning": "<step-by-step analysis>",
+        "scores": {"syntax": 0-10, "schema": 0-10, "logic": 0-10, "completeness": 0-10},
+        "issues": "<specific issues found>",
+        "target": "<mutation target>"
+    }
 
-    CONFIDENCE is calculated as min(syntax, schema, logic, completeness),
-    capped at 7 if any score < 8.
+    CONFIDENCE = min(syntax, schema, logic, completeness)
 
     Args:
-        response: Raw verifier response text
+        response: Raw detector response text (should contain JSON)
 
     Returns:
         Dict with keys:
-            - syntax, schema, logic, completeness: int (1-10)
-            - confidence: int (computed = min of 4 scores, capped at 7 if any < 8)
+            - syntax, schema, logic, completeness: int (0-10)
+            - confidence: int (computed = min of 4 scores)
             - issues: str
+            - reasoning: str (detector's analysis chain)
             - target: str or None (None means parse failed)
     """
+    # Default result for parse failures
     result = {
-        'syntax': 5,
-        'schema': 5,
-        'logic': 5,
-        'completeness': 5,
-        'confidence': 5,  # Will be computed
-        'issues': '',
-        'target': None  # None means parse failed or LLM didn't select valid target
+        'syntax': 0,
+        'schema': 0,
+        'logic': 0,
+        'completeness': 0,
+        'confidence': 0,
+        'issues': 'Parse failed',
+        'reasoning': '',
+        'target': None
     }
 
-    # FIRST: Try to parse JSON format (from trained critic model)
+    # Try to parse JSON format
     json_result = _try_parse_json_format(response)
     if json_result is not None:
         return json_result
 
-    text = response
-
-    # FIRST: Try to find code block containing scores (check FULL response)
-    # This must be done before any tag extraction to avoid losing content after </answer>
-    code_blocks = re.findall(r'```(?:\w*)?\s*(.*?)\s*```', text, re.DOTALL)
-    score_block_found = False
-    if code_blocks:
-        for block in code_blocks:
-            if re.search(r'SYNTAX|TARGET', block, re.IGNORECASE):
-                text = block
-                score_block_found = True
-                break
-
-    # Only if no score block found, try other extraction methods
-    if not score_block_found:
-        # Extract content from think tags
-        think_match = re.search(r'</think>\s*(.*)', text, re.DOTALL | re.IGNORECASE)
-        if think_match and think_match.group(1).strip():
-            text = think_match.group(1)
-        else:
-            think_content = re.search(r'<think>(.*?)</think>', text, re.DOTALL | re.IGNORECASE)
-            if think_content:
-                text = think_content.group(1)
-            else:
-                unclosed_think = re.search(r'<think>(.*)', text, re.DOTALL | re.IGNORECASE)
-                if unclosed_think:
-                    text = unclosed_think.group(1)
-
-        # NOTE: We do NOT extract <answer> content for verifier responses
-        # because scores/TARGET may be outside the answer tags
-        # The <answer> extraction was originally for SQL generation, not verification
-
-    # Remove markdown bold formatting
-    text = re.sub(r'\*\*([^*]+)\*\*', r'\1', text)
-
-    # Score patterns - note: we no longer parse CONFIDENCE from LLM output
-    patterns = {
-        'syntax': [r'SYNTAX[:\s]*\[?(\d+)\]?', r'1\.\s*SYNTAX.*?Score[:\s]*(\d+)', r'语法[:\s：]*(\d+)'],
-        'schema': [r'SCHEMA[:\s]*\[?(\d+)\]?', r'2\.\s*SCHEMA.*?Score[:\s]*(\d+)', r'模式[:\s：]*(\d+)'],
-        'logic': [r'LOGIC[:\s]*\[?(\d+)\]?', r'3\.\s*LOGIC.*?Score[:\s]*(\d+)', r'逻辑[:\s：]*(\d+)'],
-        'completeness': [r'COMPLETENESS[:\s]*\[?(\d+)\]?', r'4\.\s*COMPLETENESS.*?Score[:\s]*(\d+)', r'完整性[:\s：]*(\d+)'],
-    }
-
-    for key, pattern_list in patterns.items():
-        for pattern in pattern_list:
-            match = re.search(pattern, text, re.IGNORECASE | re.DOTALL)
-            if match:
-                try:
-                    result[key] = min(10, max(1, int(match.group(1))))
-                    break
-                except ValueError:
-                    pass
-
-    # COMPUTE CONFIDENCE: min of 4 scores, capped at 7 if any score < 8
-    scores = [result['syntax'], result['schema'], result['logic'], result['completeness']]
-    min_score = min(scores)
-    # If any score is below 8, cap confidence at 7
-    if min_score < 8:
-        result['confidence'] = min(min_score, 7)
-    else:
-        result['confidence'] = min_score
-
-    # Extract issues
-    issues_match = re.search(r'ISSUES[:\s]*(.+?)(?:\n|$)', text, re.IGNORECASE)
-    if issues_match:
-        result['issues'] = issues_match.group(1).strip()
-
-    # Extract target - try multiple patterns in order of specificity
-    target_patterns = [
-        # Standard format: TARGET: NONE or TARGET: "NONE"
-        r'TARGET[:\s]*["\']?(\w+)["\']?',
-        # JSON format: "TARGET": "NONE"
-        r'"TARGET"[:\s]*"(\w+)"',
-        # Prose format: the target is "NONE" (Qwen2.5-Coder style)
-        r'(?:the\s+)?target\s+(?:is|should\s+be|would\s+be)[:\s]*["\']?(\w+)["\']?',
-        # Mutation format
-        r'MUTATION[:\s]*["\']?(\w+)["\']?',
-        # Chinese format
-        r'目标[:\s：]*["\']?(\w+)["\']?',
-    ]
-
-    for pattern in target_patterns:
-        target_match = re.search(pattern, text, re.IGNORECASE)
-        if target_match:
-            target = target_match.group(1).upper()
-            # Normalize variations
-            if target in ("GROUP", "GROUPBY"):
-                target = "GROUP_BY"
-            elif target in ("ORDER", "ORDERBY"):
-                target = "ORDER_BY"
-            # Validate
-            if target in MUTATION_TARGETS:
-                result['target'] = target
-                break
-
+    # JSON parse failed - return default with confidence=0
     return result
 
 

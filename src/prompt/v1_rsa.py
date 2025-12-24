@@ -2,6 +2,8 @@
 RSA (Random Sample Aggregation) prompts for Self-Evolve.
 
 Used in RSA baseline variant for aggregating candidate solutions.
+
+NOTE: SQL_EXPERT_SYSTEM from inference.py should be used as the system prompt by the caller.
 """
 
 from typing import List
@@ -9,27 +11,19 @@ from typing import List
 
 # ==============================================================================
 # RSA AGGREGATION PROMPT - Aggregate multiple candidates
+# NOTE: SQL_EXPERT_SYSTEM should be used as system prompt by the caller
+# The role prompt below should NOT contain "You are..." content
 # ==============================================================================
 
-RSA_SQL_SYSTEM = (
-    "You are a data science expert. Below, you are provided with a database schema and a natural language question. "
-    "You are also given several candidate SQL queries that attempt to answer the question. "
-    "Some candidates may be incorrect or contain errors. "
-    "Carefully analyze each candidate, identify their strengths and weaknesses, and aggregate the useful ideas "
-    "to produce a single, high-quality SQL query. "
-    "If candidates disagree, reason about which approach is correct based on the database schema and question requirements."
-)
+RSA_SQL_TASK = '''Analyze these candidate SQL queries and generate a correct, improved version.'''
 
 RSA_SQL_INSTRUCTIONS = """
-Instructions:
-- Analyze each candidate carefully
-- Identify common patterns and differences
-- Consider which approach best matches the question requirements
-- Generate an improved SQL query that combines the best ideas
-- Make sure to follow the output format with ```sql ``` tags
+Compare the candidates:
+- Identify which approaches are correct vs incorrect
+- Combine the best ideas from multiple candidates
+- Fix any errors found
 
-Now provide an improved and correct SQL query with your reasoning.
-"""
+Output your improved SQL in ```sql``` tags."""
 
 def build_rsa_aggregate_prompt(
     question: str,
@@ -38,15 +32,19 @@ def build_rsa_aggregate_prompt(
     """
     Build RSA aggregation prompt from question and candidate solutions.
 
+    NOTE: The caller should use SQL_EXPERT_SYSTEM as the system prompt.
+    This function builds the user/role message content only.
+
     Args:
-        question: Original problem statement (with database schema for SQL)
+        question: Original problem statement (with database schema for SQL).
+                  Should NOT include INPUT_PROMPT_TEMPLATE instructions to avoid duplication.
         candidate_answers: List of candidate solutions
 
     Returns:
-        Formatted aggregation prompt string
+        Formatted user message string (no system prompt content)
     """
     parts = []
-    parts.append(RSA_SQL_SYSTEM)
+    parts.append(RSA_SQL_TASK)
     parts.append("\n" + question.strip() + "\n")
     parts.append("\nCandidate SQL queries (may contain mistakes):\n")
     for i, ans in enumerate(candidate_answers, 1):

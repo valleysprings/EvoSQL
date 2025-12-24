@@ -1,94 +1,77 @@
 # Prompt templates for SQL generation
 #
-# File naming convention: v{version}_{variant}.py
-# - v1_rsa.py         : V1 RSA (Random Sample Aggregation) - baseline
-# - v2_execution.py   : V2 Execution-Based (Elicit + Aggregation with exec info)
-# - v3_skeleton.py    : V3 Skeleton (skeleton extraction + mutation + verifier)
-# - inference.py      : Inference/Evaluation prompts (all variants)
+# Structure:
+# - system_prompts.py : System prompts (ELICIT, AGGREGATE, CRITIC)
+# - inference.py      : build_elicit_prompt (used by all variants)
+# - v1_rsa.py         : V1 aggregation prompt
+# - v2_exec.py        : V2 aggregation prompt (with exec info)
+# - v3_hybrid.py      : V3 scoring + mutation prompts
 
 # ==============================================================================
-# V1 RSA prompts (baseline variant)
+# System Prompts
+# ==============================================================================
+from .system_prompts import (
+    SQL_EXPERT_SYSTEM_ELICIT,
+    SQL_EXPERT_SYSTEM_AGGREGATE,
+    SQL_EXPERT_SYSTEM_CRITIC,
+)
+
+# ==============================================================================
+# Elicit Prompt (used by all variants for round 0)
+# ==============================================================================
+from .inference import (
+    INPUT_PROMPT_TEMPLATE,
+    build_elicit_prompt,
+)
+
+# ==============================================================================
+# V1 RSA - Aggregation prompt
 # ==============================================================================
 from .v1_rsa import (
     build_rsa_aggregate_prompt,
     aggregate_prompt,  # Legacy alias
-    RSA_SQL_SYSTEM,
-    RSA_SQL_INSTRUCTIONS,
 )
 
 # ==============================================================================
-# V2 Execution-Based prompts (Elicit + Aggregation)
+# V2 Exec - Aggregation prompt with execution info
 # ==============================================================================
-from .v2_execution import (
-    build_elicit_prompt,
+from .v2_exec import (
     build_aggregation_prompt,
-    build_sql_evolve_prompt,  # Legacy
-    SQL_ELICIT_SYSTEM,
-    SQL_ELICIT_INSTRUCTIONS,
-    SQL_AGGREGATION_SYSTEM,
-    SQL_AGGREGATION_INSTRUCTIONS,
 )
 
 # ==============================================================================
-# V3 Skeleton prompts (refactored: mutation + combined score/target)
+# V3 Hybrid - Scoring + Mutation prompts
 # ==============================================================================
-from .v3_skeleton import (
-    build_mutation_prompt,
+from .v3_hybrid import (
+    build_aggregated_mutation_prompt,
     build_score_and_target_prompt,
-    parse_score_and_target,
-    get_mutation_instruction,
+    format_exec_status,
     MUTATION_TARGETS,
     MUTATION_INSTRUCTIONS,
-    MUTATION_INSTRUCTIONS_MODIFY,
-    MUTATION_INSTRUCTIONS_ADD,
-    SKELETON_KEYWORDS,
-    GENERAL_TARGET,
-    SQL_MUTATION_SYSTEM,
-    SQL_MUTATION_TEMPLATE,
-    SQL_SCORE_AND_TARGET_PROMPT,
 )
 
-# ==============================================================================
-# Inference prompts (for model inference/evaluation - all variants)
-# ==============================================================================
-from .inference import (
-    INPUT_PROMPT_TEMPLATE,
-    build_inference_prompt,
-)
+# Re-export parse_score_and_target from utils.parser.llm
+from utils.parser.llm import parse_score_and_target
 
 
 __all__ = [
-    # ===== V1 RSA prompts =====
+    # System Prompts
+    'SQL_EXPERT_SYSTEM_ELICIT',
+    'SQL_EXPERT_SYSTEM_AGGREGATE',
+    'SQL_EXPERT_SYSTEM_CRITIC',
+    # Elicit (all variants)
+    'INPUT_PROMPT_TEMPLATE',
+    'build_elicit_prompt',
+    # V1 RSA
     'build_rsa_aggregate_prompt',
     'aggregate_prompt',
-    'RSA_SQL_SYSTEM',
-    'RSA_SQL_INSTRUCTIONS',
-
-    # ===== V2 Execution-Based prompts =====
-    'build_elicit_prompt',
+    # V2 Exec
     'build_aggregation_prompt',
-    'build_sql_evolve_prompt',
-    'SQL_ELICIT_SYSTEM',
-    'SQL_ELICIT_INSTRUCTIONS',
-    'SQL_AGGREGATION_SYSTEM',
-    'SQL_AGGREGATION_INSTRUCTIONS',
-
-    # ===== V3 Skeleton prompts (refactored) =====
-    'build_mutation_prompt',
+    # V3 Hybrid
+    'build_aggregated_mutation_prompt',
     'build_score_and_target_prompt',
+    'format_exec_status',
     'parse_score_and_target',
-    'get_mutation_instruction',
     'MUTATION_TARGETS',
     'MUTATION_INSTRUCTIONS',
-    'MUTATION_INSTRUCTIONS_MODIFY',
-    'MUTATION_INSTRUCTIONS_ADD',
-    'SKELETON_KEYWORDS',
-    'GENERAL_TARGET',
-    'SQL_MUTATION_SYSTEM',
-    'SQL_MUTATION_TEMPLATE',
-    'SQL_SCORE_AND_TARGET_PROMPT',
-
-    # ===== Inference prompts =====
-    'INPUT_PROMPT_TEMPLATE',
-    'build_inference_prompt',
 ]

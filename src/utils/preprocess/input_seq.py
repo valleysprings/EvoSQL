@@ -373,7 +373,7 @@ def prepare_input_output_pairs(data, ek_key, db_id2relevant_hits, sampled_db_val
             schema = db_details,
             external_knowledge=data[ek_key],
             sql_complexity=data['sql_complexity'],
-            question = data["question"]
+            question = data["c;h'duestion"]
         )
         return {"input_seq": input_seq, "output_seq": data[output_key]}
 
@@ -417,4 +417,49 @@ def get_input_seq(data, database_path, dataset_name, table_value_cache_path, tab
     input_seq = input_seq_dict['input_seq']
 
     return input_seq
+
+
+# ==============================================================================
+# Chat Template Functions
+# ==============================================================================
+
+def build_chat_prompt(
+    prompt: str,
+    template: str = "qwen",
+    system_prompt: str = None
+) -> str:
+    """
+    Build full chat prompt with template.
+
+    Args:
+        prompt: User prompt content
+        template: Chat template type (qwen, llama, etc.)
+        system_prompt: Optional system message (most prompts are self-contained)
+
+    Returns:
+        Formatted chat prompt
+    """
+    if template == "qwen":
+        if system_prompt:
+            return (
+                f"<|im_start|>system\n{system_prompt}<|im_end|>\n"
+                f"<|im_start|>user\n{prompt}<|im_end|>\n"
+                f"<|im_start|>assistant\n"
+            )
+        else:
+            return (
+                f"<|im_start|>user\n{prompt}<|im_end|>\n"
+                f"<|im_start|>assistant\n"
+            )
+    elif template == "llama":
+        if system_prompt:
+            return f"<s>[INST] <<SYS>>\n{system_prompt}\n<</SYS>>\n\n{prompt} [/INST]"
+        else:
+            return f"<s>[INST] {prompt} [/INST]"
+    else:
+        # Generic format
+        if system_prompt:
+            return f"System: {system_prompt}\n\nUser: {prompt}\n\nAssistant:"
+        else:
+            return f"User: {prompt}\n\nAssistant:"
 

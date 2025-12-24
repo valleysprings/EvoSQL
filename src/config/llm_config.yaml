@@ -24,11 +24,6 @@ sql_execution:
   timeout: 30.0
   num_workers: 8
 
-# Skeleton extraction settings (LLM-based)
-skeleton_extraction:
-  temperature: 0.3
-  max_tokens: 512
-
 # Verifier settings
 # Note: max_tokens must be high enough for Qwen3 models which use <think> tags
 verifier:

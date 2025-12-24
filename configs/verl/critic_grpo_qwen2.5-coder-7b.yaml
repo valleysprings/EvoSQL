@@ -27,7 +27,7 @@ training:
 
 reward:
   type: custom
-  reward_script: src/rewards/critic.py
+  reward_script: src/rewards/multi_turn_critic.py
 
 output:
   dir: models/critic-rl/qwen2.5-coder-7b

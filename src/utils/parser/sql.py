@@ -1,8 +1,36 @@
 """
-SQL Parser for Clause Extraction
+SQL 结构解析模块 - 把 SQL 拆分成各个子句
 
-Parses SQL queries and extracts individual clauses for comparison.
-Uses sqlglot for robust parsing.
+功能：
+    把一条完整的 SQL 拆分成各个组成部分：
+    - SELECT 子句：选择哪些列
+    - FROM 子句：从哪些表
+    - WHERE 子句：过滤条件
+    - JOIN 子句：表连接
+    - GROUP BY / HAVING / ORDER BY / LIMIT
+
+使用场景：
+    1. SQL 结构比较：找出两条 SQL 在哪个子句上不同
+    2. 复杂度分析：统计 JOIN 数量、是否有子查询等
+    3. 错误定位：判断 SQL 错误发生在哪个子句
+
+示例：
+    >>> parser = SQLParser()
+    >>> parsed = parser.parse("SELECT name, age FROM users WHERE age > 18 ORDER BY name")
+    >>> print(parsed.select_columns)
+    ['name', 'age']
+    >>> print(parsed.where_clause)
+    'age > 18'
+    >>> print(parsed.has_aggregation)
+    False
+
+注意：
+    - 这个模块关注的是 SQL 的「结构」（子句级别）
+    - 如果需要提取 SQL 中的「值」（字面值），请使用 value_extraction.py
+
+依赖：
+    - sqlglot（推荐）：更准确的解析
+    - 如果没有 sqlglot，会回退到 regex 解析（准确度较低）
 """
 
 import re

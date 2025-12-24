@@ -313,6 +313,32 @@ VERSION=v3 CRITIC_MODEL=models/critic/qwen3-4b-merged \
 - **Spider**: Cross-domain text-to-SQL benchmark (dev/test splits)
 - **BIRD**: Large-scale benchmark with complex queries
 
+## Roadmap
+
+Baseline comparisons for ACL submission:
+
+### Prompt-based Methods
+- [ ] **DIN-SQL** - Decomposed In-Context Learning
+- [ ] **DAIL-SQL** - Demonstration-Aware In-Context Learning
+
+### Multi-Agent Methods
+- [ ] **MAC-SQL** - Multi-Agent Collaboration for Text2SQL
+
+### Recent SOTA
+- [ ] **CHESS** - Contextual Harnessing for Efficient SQL Synthesis
+- [ ] **PURPLE** - Planning and Understanding with Retrieval for Prompting LLMs
+
+### Self-Correction Baselines
+- [ ] **Self-Refine** - Iterative Refinement with Self-Feedback
+- [ ] **Self-Debug** - Teaching LLMs to Debug Their Own Code
+
+### Ablation Studies
+- [ ] K (rollouts) scaling curve
+- [ ] M (aggregation) scaling curve
+- [ ] T (iterations) scaling curve
+- [ ] V1 vs V2 vs V3 comparison
+- [ ] STaR only vs GRPO only vs STaR+GRPO
+
 ## License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.

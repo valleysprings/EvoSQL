@@ -6,7 +6,7 @@ This directory contains all training and inference scripts for the SQL-R2 projec
 
 ```
 sh/
-├── multi-turn/                 # Multi-turn test-time scaling experiments
+├── multi_turn/                 # Multi-turn test-time scaling experiments
 │   ├── common_config.sh        # Shared configuration (VERSION, LIMIT, methods)
 │   ├── analyze.sh              # Analysis script for all T,M,K combinations
 │   ├── evaluate_grid_search.sh # Common evaluation script
@@ -31,7 +31,7 @@ sh/
 │           ├── spider-test/
 │           └── run_all.sh
 │
-├── one-pass/                   # One-pass (single-turn) inference experiments
+├── single_turn/                   # One-pass (single-turn) inference experiments
 │   ├── common_config.sh        # Shared configuration (LIMIT, GPU_IDS)
 │   ├── standard/               # Standard inference scripts
 │   │   ├── bird/               # BIRD dataset
@@ -56,7 +56,7 @@ sh/
 └── README.md                   # This file
 ```
 
-## Multi-Turn Test-Time Scaling
+## Multi_Turn Test-Time Scaling
 
 Multi-turn experiments use iterative self-evolution with configurable methods.
 
@@ -75,44 +75,44 @@ Configure via `VERSION` environment variable:
 | `v3-force` | v3 with forced mutation |
 | `v3-force-overgen` | v3 with forced mutation + over-generation |
 
-### Running Multi-Turn Experiments
+### Running Multi_Turn Experiments
 
 **Single model (standard):**
 ```bash
 # Run single model with specific version
-VERSION=v3 LIMIT=200 bash sh/multi-turn/standard/bird/origin/qwen3-4b.sh
+VERSION=v3 LIMIT=200 bash sh/multi_turn/standard/bird/origin/qwen3-4b.sh
 
 # Full dataset
-VERSION=v3 LIMIT=0 bash sh/multi-turn/standard/spider-dev/grpo/qwen7b.sh
+VERSION=v3 LIMIT=0 bash sh/multi_turn/standard/spider-dev/grpo/qwen7b.sh
 ```
 
 **Multiple models (composition):**
 ```bash
 # Run all origin models on BIRD with v3-overgen
-LIMIT=200 bash sh/multi-turn/composition/bird/origin/run_overgen.sh
+LIMIT=200 bash sh/multi_turn/composition/bird/origin/run_overgen.sh
 
 # Run all GRPO models on Spider
-LIMIT=100 bash sh/multi-turn/composition/spider/grpo/run.sh
+LIMIT=100 bash sh/multi_turn/composition/spider/grpo/run.sh
 
 # Run all experiments across datasets
-bash sh/multi-turn/composition/group/run_all.sh
+bash sh/multi_turn/composition/group/run_all.sh
 ```
 
 ### Analysis
 
 ```bash
 # Analyze results for BIRD dataset (limit200)
-bash sh/multi-turn/analyze.sh 200 bird
+bash sh/multi_turn/analyze.sh 200 bird
 
 # Analyze full dataset results
-bash sh/multi-turn/analyze.sh 0 spider-dev
+bash sh/multi_turn/analyze.sh 0 spider-dev
 ```
 
 ### Output Directories
 
 - Inference results: `eval_tmp/inference/{limit${N}|full}/{VERSION}/{model}/{method}/{dataset}/`
 - Evaluation results: `eval_res/evolve/{limit${N}|full}/{VERSION}/{dataset}/{method}/`
-- Logs: `logs/multi-turn/{limit${N}|full}/{VERSION}/{dataset}/{method}/`
+- Logs: `logs/multi_turn/{limit${N}|full}/{VERSION}/{dataset}/{method}/`
 
 ## One-Pass Inference
 
@@ -123,25 +123,25 @@ Single-turn inference using data parallel mode.
 **Single model (standard):**
 ```bash
 # Run single model with specific GPUs
-GPU_IDS=0,1 LIMIT=200 bash sh/one-pass/standard/bird/origin/qwen3-4b.sh
+GPU_IDS=0,1 LIMIT=200 bash sh/single_turn/standard/bird/origin/qwen3-4b.sh
 
 # Full dataset with 4 GPUs
-GPU_IDS=0,1,2,3 LIMIT=0 bash sh/one-pass/standard/spider-dev/grpo/qwen7b.sh
+GPU_IDS=0,1,2,3 LIMIT=0 bash sh/single_turn/standard/spider-dev/grpo/qwen7b.sh
 ```
 
 **Batch runners (composition):**
 ```bash
 # Run all 20 models on BIRD (runs 4 models in parallel)
-LIMIT=200 bash sh/one-pass/composition/run_bird.sh
+LIMIT=200 bash sh/single_turn/composition/run_bird.sh
 
 # Run all models on Spider Dev
-LIMIT=0 bash sh/one-pass/composition/run_spider_dev.sh
+LIMIT=0 bash sh/single_turn/composition/run_spider_dev.sh
 ```
 
 ### Output Directories
 
-- Results: `eval_tmp/inference/{limit${N}|full}/one-pass/{model}/{method}/{dataset}/`
-- Logs: `logs/one-pass/{limit${N}|full}/{dataset}/{method}/`
+- Results: `eval_tmp/inference/{limit${N}|full}/single_turn/{model}/{method}/{dataset}/`
+- Logs: `logs/single_turn/{limit${N}|full}/{dataset}/{method}/`
 
 ## Training
 
@@ -204,8 +204,8 @@ bash sh/training/merge_checkpoints.sh
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `VERSION` | Multi-turn method version | `v3` |
-| `LIMIT` | Sample limit (0 = full) | `100` (multi-turn), `0` (one-pass) |
-| `GPU_IDS` | GPU IDs for one-pass | `0,1` |
+| `LIMIT` | Sample limit (0 = full) | `100` (multi_turn), `0` (single_turn) |
+| `GPU_IDS` | GPU IDs for single_turn | `0,1` |
 | `DELAY` | Delay start in seconds | `0` |
 | `VERBOSE` | Print config debug info | unset |
 
@@ -213,20 +213,20 @@ bash sh/training/merge_checkpoints.sh
 
 ```bash
 # Multi-turn: Single experiment
-VERSION=v3 LIMIT=200 bash sh/multi-turn/standard/bird/origin/qwen3-4b.sh
+VERSION=v3 LIMIT=200 bash sh/multi_turn/standard/bird/origin/qwen3-4b.sh
 
 # Multi-turn: Batch with over-generation
-LIMIT=200 bash sh/multi-turn/composition/bird/origin/run_overgen.sh
+LIMIT=200 bash sh/multi_turn/composition/bird/origin/run_overgen.sh
 
 # One-pass: Single experiment
-GPU_IDS=0,1 LIMIT=200 bash sh/one-pass/standard/bird/origin/qwen3-4b.sh
+GPU_IDS=0,1 LIMIT=200 bash sh/single_turn/standard/bird/origin/qwen3-4b.sh
 
 # One-pass: Batch all models
-LIMIT=200 bash sh/one-pass/composition/run_bird.sh
+LIMIT=200 bash sh/single_turn/composition/run_bird.sh
 
 # Training
 bash sh/training/qwen3B/qwen3B_dapo_training.sh
 
 # Analysis
-bash sh/multi-turn/analyze.sh 200 bird
+bash sh/multi_turn/analyze.sh 200 bird
 ```
