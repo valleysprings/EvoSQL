@@ -155,7 +155,7 @@ python src/utils/parser/for_critic.py \
 筛选高分但错误的样本，添加正确标签：
 
 ```bash
-python src/sql_repair/detector/data_gen/filter_critic_data.py \
+python src/multi_turn/trainer/detector/data_gen/filter_critic_data.py \
     --input all_candidates.jsonl \
     --output critic_training.jsonl \
     --only-high-conf-wrong \
@@ -172,7 +172,7 @@ python src/sql_repair/detector/data_gen/filter_critic_data.py \
 使用外部 LLM 标注 correct_target (可选，更准确)：
 
 ```bash
-python src/sql_repair/detector/data_gen/external_annotate.py \
+python src/multi_turn/trainer/detector/data_gen/external_annotate.py \
     --input critic_training.jsonl \
     --output annotated.jsonl \
     --provider openai \
@@ -193,7 +193,7 @@ python src/sql_repair/detector/data_gen/external_annotate.py \
 转换为训练框架格式：
 
 ```bash
-python src/sql_repair/detector/training/format_training_data.py \
+python src/multi_turn/trainer/detector/training/format_training_data.py \
     --input critic_training.jsonl \
     --output data/critic-train/qwen3-30b \
     --format llamafactory
@@ -312,11 +312,11 @@ python src/sql_repair/detector/training/format_training_data.py \
 
 手动重跑单个 shard：
 ```bash
-CUDA_VISIBLE_DEVICES=0,1,2,3 python src/self_evolve/run_sql_self_evolve.py \
+CUDA_VISIBLE_DEVICES=0,1,2,3 python src/run.py \
     --model models/qwen3-30b --dataset synsql --split full \
     --output eval_tmp/inference/full/v3/qwen3-30b/origin/synsql/shard_0 \
     --shard-id 0 --num-shards 2 \
-    --K 16 --final-K 16 --M 4 --T 4 --tp-size 4
+    --K 16 --M 4 --T 4 --tp-size 4
 ```
 
 ### Q: 如何查看数据统计？

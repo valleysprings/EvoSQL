@@ -42,11 +42,11 @@ from typing import List, Dict, Any, Optional
 from tqdm import tqdm
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
-# Add paths - need to find src/self_evolve for loading checkpoints
+# Add paths - need to find src/multi_turn for loading checkpoints
 _script_dir = os.path.dirname(__file__)
 _src_dir = os.path.dirname(os.path.dirname(_script_dir))  # src/
-_self_evolve_dir = os.path.join(_src_dir, 'self_evolve')
-sys.path.insert(0, _self_evolve_dir)
+_multi_turn_dir = os.path.join(_src_dir, 'multi_turn')
+sys.path.insert(0, _multi_turn_dir)
 sys.path.insert(0, _src_dir)
 
 

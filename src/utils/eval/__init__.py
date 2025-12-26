@@ -11,6 +11,10 @@ This module provides unified SQL execution and evaluation:
 - major_voting: Multi-candidate voting
 - pass_at_k_evaluation: Pass@K metric computation
 
+Analysis tools:
+- CrossCompareAnalyzer: Cross-model comparison for false positives
+- analyze_sql_complexity: SQL complexity analysis using sqlglot
+
 Design principle:
 - Eval and Reward use the SAME comparison logic (consistency)
 - Default: fast comparison (frozenset equality)
@@ -33,4 +37,11 @@ from .sql_execution import (
     # Aggregation methods
     major_voting,
     pass_at_k_evaluation,
+)
+
+from .analysis import (
+    # Checkpoint analysis
+    CrossCompareAnalyzer,
+    analyze_sql_complexity,
+    compare_complexity,
 )

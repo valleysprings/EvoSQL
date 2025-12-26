@@ -121,7 +121,7 @@ fi
         actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=8 \
         actor_rollout_ref.ref.fsdp_config.param_offload=True \
         algorithm.use_kl_in_reward=False \
-        custom_reward_function.path="${PROJECT_ROOT}/src/rewards/multi_turn_critic.py" \
+        custom_reward_function.path="${PROJECT_ROOT}/src/multi_turn/rewards/multi_turn_critic.py" \
         custom_reward_function.name=compute_score \
         trainer.critic_warmup=0 \
         trainer.logger='["console"]' \

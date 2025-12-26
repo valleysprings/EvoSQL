@@ -21,6 +21,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 import random
 import asyncio
 import multiprocessing as mp
@@ -518,12 +519,16 @@ def execute_sql_check(db_path: str, sql: str, timeout: float = DEFAULT_TIMEOUT) 
         result['syntax_valid'] = True
         result['has_result'] = len(rows) > 0
         result['num_rows'] = len(rows)
-        # Store sorted result for direct comparison (JSON serializable)
+        # Store result as list (JSON serializable), preserving original ORDER BY
+        original_rows = [list(row) for row in rows] if rows else []
+        result['result'] = original_rows
+        # Hash preserving order (for ORDER BY sensitive comparison)
+        result['result_hash'] = hash(str(original_rows)) if rows else 0
+        # Also compute order-independent hash for set-based comparison
         def sort_key(row):
             return tuple((0, v) if v is not None else (1, '') for v in row)
-        sorted_rows = sorted([list(row) for row in rows], key=sort_key) if rows else []
-        result['result'] = sorted_rows
-        result['result_hash'] = hash(str(sorted_rows)) if rows else 0
+        sorted_rows = sorted(original_rows, key=sort_key) if rows else []
+        result['result_hash_unordered'] = hash(str(sorted_rows)) if rows else 0
     except FunctionTimedOut:
         result['timeout'] = True
         result['error_msg'] = 'Execution timeout'
@@ -540,21 +545,37 @@ def _execute_single_candidate(args):
     return execute_sql_check(db_path, sql, timeout)
 
 
-# Global pool for reuse (avoid repeated creation/destruction)
-_global_pool = None
-_global_pool_size = None
+def _make_timeout_result(sql: str = '') -> Dict[str, Any]:
+    """Create a timeout result dict."""
+    return {
+        'sql': sql,
+        'syntax_valid': False,
+        'has_result': False,
+        'num_rows': 0,
+        'result_hash': None,
+        'result': None,
+        'error_msg': 'Process timeout (hard limit)',
+        'timeout': True,
+    }
 
 
-def _get_pool(num_workers: int):
-    """Get or create a global pool for reuse."""
-    global _global_pool, _global_pool_size
-    if _global_pool is None or _global_pool_size != num_workers:
-        if _global_pool is not None:
-            _global_pool.close()
-            _global_pool.join()
-        _global_pool = mp.Pool(processes=num_workers)
-        _global_pool_size = num_workers
-    return _global_pool
+def _worker_with_queue(args, result_queue, idx):
+    """Worker that puts result in queue."""
+    try:
+        result = _execute_single_candidate(args)
+        result_queue.put((idx, result))
+    except Exception as e:
+        sql = extract_sql_from_response(args[1])
+        result_queue.put((idx, {
+            'sql': sql,
+            'syntax_valid': False,
+            'has_result': False,
+            'num_rows': 0,
+            'result_hash': None,
+            'result': None,
+            'error_msg': f'Worker error: {str(e)}',
+            'timeout': False,
+        }))
 
 
 def execute_candidates_parallel(
@@ -564,28 +585,82 @@ def execute_candidates_parallel(
     num_workers: int = DEFAULT_NUM_WORKERS
 ) -> List[Dict[str, Any]]:
     """
-    Execute multiple SQL candidates in parallel using multiprocessing.Pool.
+    Execute multiple SQL candidates in parallel with HARD timeout per task.
 
-    Used by self-evolve for batch execution during iterations.
+    Uses multiprocessing.Process with terminate() to guarantee no task hangs forever.
+    Each task has independent timeout - one timeout does NOT affect other tasks.
 
     Args:
         candidates: List of SQL candidate strings (raw responses)
         db_path: Path to SQLite database
-        timeout: Per-query timeout in seconds
+        timeout: Per-query timeout in seconds (hard limit, enforced via process kill)
         num_workers: Number of parallel workers (default 32)
 
     Returns:
-        List of execution result dicts
+        List of execution result dicts (same order as input)
     """
     if not candidates:
         return []
 
     # Prepare args for worker function
     args_list = [(db_path, cand, timeout) for cand in candidates]
+    n = len(candidates)
 
-    # Use global pool to avoid repeated creation/destruction
-    pool = _get_pool(num_workers)
-    results = pool.map(_execute_single_candidate, args_list)
+    # Result storage
+    results = [None] * n
+    result_queue = mp.Queue()
+
+    # Process tasks in batches to limit concurrent processes
+    batch_size = min(num_workers, n)
+
+    for batch_start in range(0, n, batch_size):
+        batch_end = min(batch_start + batch_size, n)
+        batch_indices = list(range(batch_start, batch_end))
+
+        # Start processes for this batch
+        processes = {}
+        for idx in batch_indices:
+            p = mp.Process(target=_worker_with_queue, args=(args_list[idx], result_queue, idx))
+            p.start()
+            processes[idx] = p
+
+        # Wait for results with timeout
+        deadline = time.time() + timeout + 5  # +5s buffer
+
+        while processes and time.time() < deadline:
+            # Check for completed results
+            try:
+                while not result_queue.empty():
+                    idx, result = result_queue.get_nowait()
+                    results[idx] = result
+                    if idx in processes:
+                        processes[idx].join(timeout=0.1)
+                        del processes[idx]
+            except:
+                pass
+
+            # Brief sleep to avoid busy waiting
+            if processes:
+                time.sleep(0.05)
+
+        # Kill any remaining processes (they timed out)
+        for idx, p in processes.items():
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=1)
+                if p.is_alive():
+                    p.kill()  # Force kill if terminate didn't work
+                    p.join(timeout=1)
+            # Mark as timeout
+            if results[idx] is None:
+                sql = extract_sql_from_response(candidates[idx])
+                results[idx] = _make_timeout_result(sql)
+
+    # Final check - fill any None results
+    for i in range(n):
+        if results[i] is None:
+            sql = extract_sql_from_response(candidates[i])
+            results[i] = _make_timeout_result(sql)
 
     return results
 
@@ -598,12 +673,11 @@ def execute_candidates_batch(
     """
     Execute candidates for multiple problems in a single batch.
 
-    This is much faster than calling execute_candidates_parallel for each problem
-    because it only creates the Pool once.
+    Uses multiprocessing.Process with terminate() to guarantee no task hangs forever.
 
     Args:
         problems_candidates: List of (db_path, candidates_list) tuples
-        timeout: Per-query timeout in seconds
+        timeout: Per-query timeout in seconds (hard limit)
         num_workers: Number of parallel workers (default 32)
 
     Returns:
@@ -612,20 +686,73 @@ def execute_candidates_batch(
     if not problems_candidates:
         return []
 
-    # Flatten all candidates with their problem index
+    # Flatten all candidates with their db_path
     flat_args = []
+    flat_candidates = []
     problem_sizes = []
     for db_path, candidates in problems_candidates:
         problem_sizes.append(len(candidates))
         for cand in candidates:
             flat_args.append((db_path, cand, timeout))
+            flat_candidates.append(cand)
 
     if not flat_args:
         return [[] for _ in problems_candidates]
 
-    # Execute all at once
-    pool = _get_pool(num_workers)
-    flat_results = pool.map(_execute_single_candidate, flat_args)
+    n = len(flat_args)
+
+    # Result storage
+    flat_results = [None] * n
+    result_queue = mp.Queue()
+
+    # Process tasks in batches to limit concurrent processes
+    batch_size = min(num_workers, n)
+
+    for batch_start in range(0, n, batch_size):
+        batch_end = min(batch_start + batch_size, n)
+        batch_indices = list(range(batch_start, batch_end))
+
+        # Start processes for this batch
+        processes = {}
+        for idx in batch_indices:
+            p = mp.Process(target=_worker_with_queue, args=(flat_args[idx], result_queue, idx))
+            p.start()
+            processes[idx] = p
+
+        # Wait for results with timeout
+        deadline = time.time() + timeout + 5
+
+        while processes and time.time() < deadline:
+            try:
+                while not result_queue.empty():
+                    idx, result = result_queue.get_nowait()
+                    flat_results[idx] = result
+                    if idx in processes:
+                        processes[idx].join(timeout=0.1)
+                        del processes[idx]
+            except:
+                pass
+
+            if processes:
+                time.sleep(0.05)
+
+        # Kill any remaining processes
+        for idx, p in processes.items():
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=1)
+                if p.is_alive():
+                    p.kill()
+                    p.join(timeout=1)
+            if flat_results[idx] is None:
+                sql = extract_sql_from_response(flat_candidates[idx])
+                flat_results[idx] = _make_timeout_result(sql)
+
+    # Fill any None results
+    for i in range(n):
+        if flat_results[i] is None:
+            sql = extract_sql_from_response(flat_candidates[i])
+            flat_results[i] = _make_timeout_result(sql)
 
     # Unflatten results by problem
     results = []

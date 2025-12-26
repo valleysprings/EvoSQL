@@ -1,10 +1,10 @@
 #!/bin/bash
 # Spider GRPO: 运行 spider-test 和 spider-dev 各 4 个 grpo 模型 on GPU 0-7
-# Usage: bash run.sh [v1|v2|v3]
+# Usage: bash run.sh [iteration|lineage]
 
 set -e
 
-VERSION=${1:-${VERSION:-v3}}
+VERSION=${1:-${VERSION:-lineage}}
 DELAY=${DELAY:-0}
 LIMIT=${LIMIT:-200}
 RESUME=${RESUME:-0}

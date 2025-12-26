@@ -9,99 +9,160 @@ TTS² is a test-time scaling framework for Text2SQL generation. It iteratively i
 ## Key Directories
 
 ```
-src/self_evolve/          # Core framework - main entry: run_sql_self_evolve.py
-src/self_evolve/variants/ # V1 (RSA), V2 (Exec), V3 (Hybrid) implementations
-src/self_evolve/debug/    # Debug utilities (analysis.py)
-src/sql_repair/           # Detector + Repairer for SQL error correction
-src/prompt/               # Prompt templates (v1_rsa.py, v2_exec.py, v3_hybrid.py)
-src/rewards/              # Reward functions (single_turn.py, multi_turn_critic.py)
-src/single_turn/             # One-turn inference and evaluation
-src/utils/                # Utilities (parser/, eval/, preprocess/)
-sh/multi_turn/            # Shell scripts for test-time scaling experiments
+src/                          # Main source directory
+├── run.py                    # Main entry point for self-evolve
+├── multi_turn/               # Core multi-turn evolution framework
+│   ├── base/                 # Base classes
+│   │   ├── base_evolve.py    # BaseSelfEvolve class, checkpoint utils
+│   │   └── candidate_pool.py # CandidatePool for managing SQL candidates
+│   ├── variants/             # Evolution method implementations
+│   │   ├── iteration_evolve.py  # Iteration (Markovian) method
+│   │   └── lineage_evolve.py    # Lineage (Critic-guided) method
+│   ├── prompt/               # Prompt templates
+│   │   ├── iteration_prompts.py # Prompts for iteration method
+│   │   ├── lineage_prompts.py   # Prompts for lineage method
+│   │   └── system_prompts.py    # System prompts
+│   ├── rewards/              # Reward functions
+│   │   ├── single_turn.py    # SQL execution reward (compute_score)
+│   │   └── multi_turn_critic.py # Critic reward for RL
+│   ├── trainer/              # Training modules
+│   │   ├── detector/         # SQL error detection training
+│   │   └── repairer/         # SQL repair training
+│   └── config/               # vLLM and model configuration
+├── single_turn/              # One-turn inference
+│   ├── run.py                # One-pass SQL generation
+│   └── inference_dp.py       # Data-parallel inference
+└── utils/                    # Shared utilities
+    ├── eval/                 # Evaluation
+    │   ├── sql_execution.py  # SQL execution engine
+    │   ├── evaluation_bird.py   # BIRD evaluation
+    │   ├── evaluation_spider.py # Spider evaluation
+    │   └── analysis.py       # Result analysis
+    ├── parser/               # Parsing utilities
+    │   ├── sql.py            # SQL parsing
+    │   ├── llm.py            # LLM output parsing
+    │   ├── for_critic.py     # Critic output parsing
+    │   └── for_eval.py       # Evaluation output parsing
+    ├── preprocess/           # Data preprocessing
+    │   ├── dataloader.py     # Dataset loaders (load_spider, load_bird, load_synsql)
+    │   └── input_seq.py      # Input sequence formatting
+    └── logger/               # Logging utilities
+
+sh/                           # Shell scripts
+├── multi_turn/               # Test-time scaling scripts
+│   ├── common_config.sh      # Shared configuration
+│   ├── standard/             # Standard experiments
+│   │   ├── bird/             # BIRD dataset
+│   │   │   ├── origin/       # Base models
+│   │   │   ├── dapo/         # DAPO trained
+│   │   │   ├── drgrpo/       # DRGRPO trained
+│   │   │   └── grpo/         # GRPO trained
+│   │   ├── spider-dev/       # Spider dev set
+│   │   └── spider-test/      # Spider test set
+│   ├── composition/          # Multi-model composition
+│   ├── critic-data/          # Critic training data generation
+│   ├── critic-train/         # Critic training scripts
+│   │   ├── star/             # STaR training
+│   │   └── rl/               # RL training (GRPO)
+│   └── evaluate_grid_search.sh # Grid search evaluation
+└── single_turn/              # One-turn scripts
+    ├── composition/          # Batch inference
+    └── train/                # RL training (veRL)
 ```
 
 ## Running Experiments
 
 ### Environment Setup
 ```bash
-export PYTHONPATH="$PWD/src:$PWD/src/self_evolve:$PYTHONPATH"
+export PYTHONPATH="$PWD/src:$PWD/src/multi_turn:$PYTHONPATH"
 ```
 
 ### Test-Time Scaling (Main)
 ```bash
-# V3 method (recommended)
-python src/self_evolve/run_sql_self_evolve.py \
+# Lineage method (recommended)
+python src/run.py \
     --model models/qwen3-4b \
     --dataset bird \
     --output results/test \
-    --method v3 \
+    --method lineage \
+    --K 16 --M 4 --T 4
+
+# Iteration method
+python src/run.py \
+    --model models/qwen3-4b \
+    --dataset bird \
+    --output results/test \
+    --method iteration \
     --K 16 --M 4 --T 4
 
 # Quick test with limit
-python src/self_evolve/run_sql_self_evolve.py \
+python src/run.py \
     --model models/qwen3-4b \
     --dataset bird \
     --output results/test \
-    --method v3 \
+    --method lineage \
     --K 8 --M 2 --T 2 \
     --limit 10
 ```
 
 ### Using Shell Scripts
 ```bash
-# Standard experiment
-VERSION=v3 bash sh/multi_turn/standard/bird/origin/qwen3-4b.sh
+# Standard experiment (lineage)
+VERSION=lineage bash sh/multi_turn/standard/bird/origin/qwen3-4b.sh
+
+# Iteration method
+VERSION=iteration bash sh/multi_turn/standard/bird/origin/qwen3-4b.sh
 
 # With sample limit
-VERSION=v3 LIMIT=100 bash sh/multi_turn/standard/bird/origin/qwen3-4b.sh
+VERSION=lineage LIMIT=100 bash sh/multi_turn/standard/bird/origin/qwen3-4b.sh
 ```
 
 ## Key Files Reference
 
 | File | Purpose |
 |------|---------|
-| `src/self_evolve/run_sql_self_evolve.py` | Main entry point for self-evolve |
-| `src/self_evolve/variants/v3_hybrid.py` | V3 Hybrid (recommended) implementation |
-| `src/prompt/v3_hybrid.py` | V3 prompt templates |
-| `src/rewards/single_turn.py` | One-turn SQL reward for veRL training |
-| `src/utils/eval/sql_execution.py` | SQL execution and evaluation |
+| `src/run.py` | Main entry point for self-evolve |
+| `src/multi_turn/variants/lineage_evolve.py` | Lineage (recommended) implementation |
+| `src/multi_turn/variants/iteration_evolve.py` | Iteration implementation |
+| `src/multi_turn/prompt/lineage_prompts.py` | Lineage prompt templates |
+| `src/multi_turn/prompt/iteration_prompts.py` | Iteration prompt templates |
+| `src/multi_turn/base/base_evolve.py` | BaseSelfEvolve class and checkpoint utilities |
+| `src/multi_turn/base/candidate_pool.py` | CandidatePool for SQL candidate management |
+| `src/multi_turn/rewards/single_turn.py` | SQL execution reward (compute_score) |
+| `src/utils/eval/sql_execution.py` | SQL execution engine |
+| `src/utils/preprocess/dataloader.py` | Dataset loaders |
 | `sh/multi_turn/common_config.sh` | Shared shell script configuration |
 
 ## Self-Evolution Methods
 
-### V1 (RSA - Random Sample Aggregation)
-- Baseline method
-- Random sampling for aggregation
-- File: `src/self_evolve/variants/v1_rsa.py`
+### Iteration (Markovian Aggregation)
+- Per-round aggregation based on M best candidates
+- Selection based on SQL execution results or random
+- Two prompt styles: `exec` (with execution info) or `rsa` (without)
+- File: `src/multi_turn/variants/iteration_evolve.py`
 
-### V2 (Execution-based)
-- Selection based on SQL execution results
-- Prioritizes candidates with valid execution
-- File: `src/self_evolve/variants/v2_exec.py`
-
-### V3 (Hybrid + LLM Verifier) - Recommended
-- Two unified operators: Execute + ScoreAndTarget
-- Aggregated mutation with target grouping
-- LLM verifier for confidence scoring
-- File: `src/self_evolve/variants/v3_hybrid.py`
+### Lineage (Critic-guided Evolution) - Recommended
+- LLM Verifier for 4-dimensional scoring (syntax, schema, logic, completeness)
+- Targeted mutation with specific clause fixing
+- Consistency routing to skip easy problems
+- File: `src/multi_turn/variants/lineage_evolve.py`
 
 ## Common Tasks
 
 ### Adding a New Evolution Method
-1. Create new file in `src/self_evolve/variants/`
-2. Inherit from `BaseSelfEvolve` in `src/self_evolve/base/base_evolve.py`
+1. Create new file in `src/multi_turn/variants/`
+2. Inherit from `BaseSelfEvolve` in `src/multi_turn/base/base_evolve.py`
 3. Implement `run_iteration()` method
-4. Register in `src/self_evolve/run_sql_self_evolve.py`
+4. Register in `src/run.py`
 
 ### Modifying Prompts
-- V1 prompts: `src/prompt/v1_rsa.py`
-- V2 prompts: `src/prompt/v2_exec.py`
-- V3 prompts: `src/prompt/v3_hybrid.py`
+- Iteration prompts: `src/multi_turn/prompt/iteration_prompts.py`
+- Lineage prompts: `src/multi_turn/prompt/lineage_prompts.py`
 
 ### Adding Evaluation Metrics
-- SQL execution: `src/utils/eval/exec_eval.py`
-- One-turn reward: `src/rewards/single_turn.py`
-- Multi-turn critic reward: `src/rewards/multi_turn_critic.py`
+- SQL execution: `src/utils/eval/sql_execution.py`
+- One-turn reward: `src/multi_turn/rewards/single_turn.py`
+- Multi-turn critic reward: `src/multi_turn/rewards/multi_turn_critic.py`
 
 ## Datasets
 
@@ -129,16 +190,16 @@ eval_tmp/inference/{version}/{model}/{method}/{dataset}/
 ```python
 import pickle
 data = pickle.load(open('results/checkpoints/iter_0.pkl', 'rb'))
-print(data[0].keys())  # ['prompt', 'candidates', 'skeleton', ...]
+print(data[0].keys())
 ```
 
 ### Run with debug logging
 ```bash
-python src/self_evolve/run_sql_self_evolve.py \
+python src/run.py \
     --model models/qwen3-4b \
     --dataset bird \
     --output results/debug \
-    --method v3 \
+    --method lineage \
     --debug \
     --limit 10
 ```

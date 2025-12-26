@@ -6,8 +6,8 @@
 #
 # Example:
 #   bash sh/multi_turn/evaluate_grid_search.sh \
-#       "eval_tmp/inference/full/v3/qwen3-4b/origin/spider-dev" \
-#       "eval_res/evolve/full/v3/spider-dev/origin" \
+#       "eval_tmp/inference/full/lineage/qwen3-4b/origin/spider-dev" \
+#       "eval_res/evolve/full/lineage/spider-dev/origin" \
 #       "qwen3-4b" \
 #       "spider-dev"
 
@@ -30,7 +30,7 @@ fi
 DATASET_FROM_PATH=$(basename "$PARSE_DIR")                                # spider-dev/bird/spider-test
 METHOD_TAG=$(basename "$(dirname "$PARSE_DIR")")                          # origin/dapo/grpo/drgrpo
 MODEL_TAG_RAW=$(basename "$(dirname "$(dirname "$PARSE_DIR")")")          # qwen3-4b
-VERSION=$(basename "$(dirname "$(dirname "$(dirname "$PARSE_DIR")")")")   # v1/v2/v3
+VERSION=$(basename "$(dirname "$(dirname "$(dirname "$PARSE_DIR")")")")   # iteration/lineage
 
 # 如果用户提供了DATASET参数，使用它；否则使用从路径解析的
 DATASET="${4:-$DATASET_FROM_PATH}"
@@ -148,13 +148,13 @@ for M in 1 2 4; do
             EVAL_LOG_FILE="${SAVE_DIR}/${DATASET}_T${T}_K${K}_eval.log"
 
             # Use dataset-specific evaluation script
-            # All versions (v1/v2/v3) now record exec_info, so use fast eval by default
+            # All versions (iteration/lineage) record exec_info, so use fast eval by default
             if [ -z "$FAST_EVAL" ]; then
                 FAST_EVAL=1
             fi
 
             if [ "$DATASET" = "bird" ]; then
-                python src/single_turn/evaluation_bird.py \
+                python src/utils/eval/evaluation_bird.py \
                     --pred "$PRED_FILE" \
                     --gold data/BIRD/dev.json \
                     --db_path data/BIRD/database/ \
@@ -163,7 +163,7 @@ for M in 1 2 4; do
                     --save_dir "$SAVE_DIR" \
                     > "$EVAL_LOG_FILE" 2>&1
             elif [ "$DATASET" = "spider-test" ]; then
-                python src/single_turn/evaluation_spider.py \
+                python src/utils/eval/evaluation_spider.py \
                     --pred "$PRED_FILE" \
                     --gold data/Spider/test_gold.sql \
                     --db_path data/Spider/test_database/ \
@@ -174,7 +174,7 @@ for M in 1 2 4; do
                     > "$EVAL_LOG_FILE" 2>&1
             else
                 # spider-dev (default)
-                python src/single_turn/evaluation_spider.py \
+                python src/utils/eval/evaluation_spider.py \
                     --pred "$PRED_FILE" \
                     --gold data/Spider/dev_gold.sql \
                     --db_path data/Spider/database/ \

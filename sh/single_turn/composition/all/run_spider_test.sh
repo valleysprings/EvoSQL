@@ -6,7 +6,7 @@
 # ============================================================================
 set -e
 
-LIMIT=${LIMIT:-10}
+LIMIT=${LIMIT:-200}
 export LIMIT
 if [ "$LIMIT" -gt 0 ] 2>/dev/null; then LIMIT_PREFIX="limit${LIMIT}/"; else LIMIT_PREFIX="full/"; fi
 export LIMIT_PREFIX
@@ -66,21 +66,28 @@ get_log_path() {
     echo "${LOG_BASE}/${script%.sh}.log"
 }
 
-run_quad() {
-    local s1=$1 s2=$2 s3=$3 s4=$4
-    echo "[$(date '+%H:%M:%S')] Running 4 models in parallel..."
-    [ -n "$s1" ] && run_on_gpu "0,1" "${SCRIPT_BASE}/$s1" "$(get_log_path $s1)"
-    [ -n "$s2" ] && run_on_gpu "2,3" "${SCRIPT_BASE}/$s2" "$(get_log_path $s2)"
-    [ -n "$s3" ] && run_on_gpu "4,5" "${SCRIPT_BASE}/$s3" "$(get_log_path $s3)"
-    [ -n "$s4" ] && run_on_gpu "6,7" "${SCRIPT_BASE}/$s4" "$(get_log_path $s4)"
+run_batch_8() {
+    local start_idx=$1
+    local batch_num=$2
+    local count=0
+    echo "[$(date '+%H:%M:%S')] Running batch $batch_num (up to 8 models, 1 GPU each)..."
+    for ((j=0; j<8; j++)); do
+        local idx=$((start_idx + j))
+        if [ $idx -lt ${#SCRIPTS[@]} ]; then
+            run_on_gpu "$j" "${SCRIPT_BASE}/${SCRIPTS[$idx]}" "$(get_log_path ${SCRIPTS[$idx]})"
+            ((count++))
+        fi
+    done
     echo ""
     echo "Monitor: tail -f ${LOG_BASE}/*/*.log"
     wait
-    echo "[$(date '+%H:%M:%S')] Batch completed"
+    echo "[$(date '+%H:%M:%S')] Batch $batch_num completed ($count models)"
 }
 
-for ((i=0; i<${#SCRIPTS[@]}; i+=4)); do
-    run_quad "${SCRIPTS[$i]}" "${SCRIPTS[$((i+1))]:-}" "${SCRIPTS[$((i+2))]:-}" "${SCRIPTS[$((i+3))]:-}"
+batch_num=1
+for ((i=0; i<${#SCRIPTS[@]}; i+=8)); do
+    run_batch_8 $i $batch_num
+    ((batch_num++))
 done
 
 echo "========================================================================"

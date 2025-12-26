@@ -10,6 +10,8 @@ Structure:
 - preprocess/: Data preprocessing
   - input_seq: Prepare input sequences
   - sql_exec: SQL execution and validation
+- logger/: Logging utilities
+  - vllm_debug: vLLM debug logger
 """
 
 # Re-export commonly used functions for backward compatibility
@@ -23,9 +25,14 @@ from .preprocess import (
     execute_candidates_parallel,
 )
 
+from .logger import VLLMDebugLogger, CriticLogger, ExecLogger
+
 __all__ = [
     'extract_sql_from_response',
     'get_exec_status_string',
     'execute_sql_check',
     'execute_candidates_parallel',
+    'VLLMDebugLogger',
+    'CriticLogger',
+    'ExecLogger',
 ]

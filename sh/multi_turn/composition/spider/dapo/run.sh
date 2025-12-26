@@ -1,10 +1,10 @@
 #!/bin/bash
 # Spider DAPO: 运行 spider-test 和 spider-dev 各 4 个 dapo 模型 on GPU 0-7
-# Usage: bash run.sh [v1|v2|v3]
+# Usage: bash run.sh [iteration|lineage]
 
 set -e
 
-VERSION=${1:-${VERSION:-v3}}
+VERSION=${1:-${VERSION:-lineage}}
 DELAY=${DELAY:-0}
 LIMIT=${LIMIT:-0}
 RESUME=${RESUME:-0}

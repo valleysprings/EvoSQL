@@ -7,7 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="${SCRIPT_DIR}/../../.."
 
 # Configuration
-VERSION="${VERSION:-v3}"
+VERSION="${VERSION:-lineage}"
 DATASET="${DATASET:-bird}"
 SPLIT="${SPLIT:-dev}"  # dev or test
 MODELS="${MODELS:-qwen3-4b qwen3-30b}"

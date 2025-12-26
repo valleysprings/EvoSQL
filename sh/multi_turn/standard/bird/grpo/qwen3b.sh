@@ -23,6 +23,7 @@ EVAL_DIR="eval_res/evolve/${LIMIT_PREFIX}${VERSION}/${DATASET}/${METHOD_TAG}"
 # Get limit argument
 LIMIT_ARG=$(get_limit_arg)
 RESUME_ARG=$(get_resume_arg)
+DEBUG_ARG=$(get_debug_arg)
 
 # Print configuration
 print_config "$MODEL_TAG" "$METHOD_TAG" "$DATASET"
@@ -35,10 +36,10 @@ mkdir -p "$BASE_DIR" "$EVAL_DIR"
 # Run experiments (all M values in single model load)
 # ============================================================
 echo "PHASE 1: Running experiments (model loaded ONCE for all M values)..."
-python src/self_evolve/run_sql_self_evolve.py \
+python src/run.py \
     --model "$MODEL_PATH" --dataset "$DATASET" --split dev \
-    --output "${BASE_DIR}" $LIMIT_ARG $RESUME_ARG \
-    --K 16 --final-K 16 --M-list "1,2,4" --T 4 --context-window 1 \
+    --output "${BASE_DIR}" $LIMIT_ARG $RESUME_ARG $DEBUG_ARG \
+    --K 16 --M-list "1,2,4" --T 4 \
     --temperature 0.8 --max-tokens 2048 --tp-size 1 --dtype bfloat16 --seed 42 \
     $METHOD_ARGS \
     || { echo "Error in experiments"; exit 1; }

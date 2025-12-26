@@ -114,14 +114,14 @@ models/critic/
 
 ```bash
 # 使用合并后的 critic 模型 (推荐)
-python src/self_evolve/run_sql_self_evolve.py \
+python src/run.py \
     --model models/qwen3-4b \
     --critic-model models/critic/qwen3-4b-merged \
     --dataset bird --split dev \
     --method v3 ...
 
 # 或使用 LoRA adapter
-python src/self_evolve/run_sql_self_evolve.py \
+python src/run.py \
     --model models/qwen3-4b \
     --critic-model models/critic/qwen3-4b-star \
     ...

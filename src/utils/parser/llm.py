@@ -5,14 +5,12 @@ Centralized parsing functions for extracting structured data from LLM responses.
 This module handles:
 1. SQL extraction from model responses
 2. Verifier score/target parsing
-3. Think/answer tag extraction
-4. Skeleton extraction
 
 Note: This does NOT handle SQL syntax parsing (see rewards/parse.py for that).
 """
 
 import re
-from typing import Dict, Any, Optional, Tuple, List
+from typing import Dict, Any, Optional, List
 
 
 # =============================================================================
@@ -33,11 +31,8 @@ def extract_sql_from_response(response: str) -> str:
     """
     Extract SQL query from model response.
 
-    Tries multiple patterns in order:
-    1. SQL code block (```sql ... ```)
-    2. Generic code block with SELECT (``` SELECT ... ```)
-    3. Answer tags (<answer> ... </answer>)
-    4. Raw SELECT statement with FROM clause
+    Primary: SQL code block (```sql ... ```)
+    Returns empty string if no code block found - caller should handle fallback.
 
     Args:
         response: Model response text
@@ -48,40 +43,54 @@ def extract_sql_from_response(response: str) -> str:
     if not response:
         return ""
 
-    # Try to find SQL in sql code block
+    # Primary: SQL code block
     pattern = r"```sql\s*(.*?)\s*```"
     matches = re.findall(pattern, response, re.DOTALL | re.IGNORECASE)
     if matches:
         return matches[-1].strip()
 
-    # Try to find SQL in generic code block
+    # Also try generic code block with SELECT
     pattern = r"```\s*(SELECT\s+.*?)\s*```"
     matches = re.findall(pattern, response, re.DOTALL | re.IGNORECASE)
     if matches:
         return matches[-1].strip()
 
-    # Try to find SQL in answer tags
+    # Return empty - caller should handle fallback at batch level
+    return ""
+
+
+def extract_sql_from_response_fallback(response: str) -> str:
+    """
+    Fallback SQL extraction - only used when primary extraction fails for ALL candidates.
+
+    Args:
+        response: Model response text
+
+    Returns:
+        Extracted SQL query string, or empty string if not found
+    """
+    if not response:
+        return ""
+
+    # Try answer tags
     pattern = r"<answer>\s*(.*?)\s*</answer>"
     matches = re.findall(pattern, response, re.DOTALL | re.IGNORECASE)
     if matches:
         sql = matches[-1].strip()
-        # Remove ```sql``` if present inside answer tags
         sql = re.sub(r"```sql\s*", "", sql, flags=re.IGNORECASE)
         sql = re.sub(r"\s*```", "", sql)
-        # Check if this looks like valid SQL
         if re.search(r'\bSELECT\b.*\bFROM\b', sql, re.IGNORECASE | re.DOTALL):
             return sql.strip()
 
-    # Fallback: try to find SELECT statement with FROM clause
+    # Raw SELECT statement
     pattern = r"(SELECT\s+(?:DISTINCT\s+)?(?:\*|[\w\s,`'\[\]().*]+)\s+FROM\s+.+?)(?:;|$)"
     matches = re.findall(pattern, response, re.DOTALL | re.IGNORECASE)
     if matches:
         sql = matches[-1].strip()
-        # Reject natural language patterns
         if not re.search(r'^\d+\.\s', sql, re.MULTILINE) and not re.search(r'^-\s', sql, re.MULTILINE):
             return sql
 
-    # Last resort: any SELECT ... FROM pattern
+    # Last resort
     pattern = r"(SELECT\s+.+?\s+FROM\s+.+?)(?:;|$)"
     matches = re.findall(pattern, response, re.DOTALL | re.IGNORECASE)
     if matches:
@@ -90,85 +99,6 @@ def extract_sql_from_response(response: str) -> str:
             return sql
 
     return ""
-
-
-def extract_solution(solution_str: str) -> Tuple[Optional[str], Optional[str], str]:
-    """
-    Extract answer and thinking from model response.
-
-    Supports two formats:
-    1. XML format (Qwen-style): <think>...</think><answer>...</answer>
-    2. Plain format (OmniSQL-style): plain text with SQL in ```sql``` code blocks
-
-    Args:
-        solution_str: Raw response string from the language model
-
-    Returns:
-        Tuple of (answer_text, think_text, processed_string)
-    """
-    # Handle legacy assistant markers
-    if "Assistant:" in solution_str:
-        processed_str = solution_str.split("Assistant:", 1)[1]
-    elif "<|im_start|>assistant" in solution_str:
-        processed_str = solution_str.split("<|im_start|>assistant", 1)[1]
-    else:
-        processed_str = solution_str
-
-    # Check for XML tags
-    has_think_tags = '<think>' in processed_str and '</think>' in processed_str
-    has_answer_tags = '<answer>' in processed_str and '</answer>' in processed_str
-
-    if has_think_tags or has_answer_tags:
-        # XML format
-        answer_pattern = r'<answer>(.*?)</answer>'
-        matches = list(re.finditer(answer_pattern, processed_str, re.DOTALL))
-        think_pattern = r'<think>(.*?)</think>'
-        think_matches = list(re.finditer(think_pattern, processed_str, re.DOTALL))
-
-        final_think = think_matches[-1].group(1).strip() if think_matches else None
-
-        if not matches:
-            return None, final_think, processed_str
-
-        final_answer = matches[-1].group(1).strip()
-        return final_answer, final_think, processed_str
-    else:
-        # Plain format: Extract SQL from code blocks
-        sql_pattern = r'```(?:sql)?\s*(.*?)\s*```'
-        sql_matches = list(re.finditer(sql_pattern, processed_str, re.DOTALL))
-
-        if not sql_matches:
-            return None, None, processed_str
-
-        sql_code = sql_matches[-1].group(1).strip()
-        final_answer = f"```sql\n{sql_code}\n```"
-
-        first_sql_pos = sql_matches[0].start()
-        final_think = processed_str[:first_sql_pos].strip() if first_sql_pos > 0 else processed_str
-
-        return final_answer, final_think, processed_str
-
-
-def parse_sql_from_answer(answer_text: str) -> Optional[str]:
-    """
-    Parse SQL from extracted answer text.
-
-    Args:
-        answer_text: Text extracted from model's <answer> tags
-
-    Returns:
-        SQL string, or None if not found
-    """
-    if not answer_text:
-        return None
-
-    sql_pattern = r'```sql(.*?)```'
-    matches = list(re.finditer(sql_pattern, answer_text, re.DOTALL))
-
-    if not matches:
-        return None
-
-    return matches[-1].group(1).strip()
 
 
 # =============================================================================
@@ -270,9 +200,9 @@ def _parse_json_data(data: Dict) -> Optional[Dict[str, Any]]:
         result['completeness'] = min(10, max(0, int(scores.get('completeness', 5))))
 
         # CONFIDENCE = weighted average (NOT min!)
-        # Import weights from v3_hybrid configuration
+        # Import weights from lineage_evolve configuration
         try:
-            from self_evolve.variants.v3_hybrid import CONFIDENCE_WEIGHTS
+            from multi_turn.variants.lineage_evolve import CONFIDENCE_WEIGHTS
             weights = CONFIDENCE_WEIGHTS
         except ImportError:
             # Fallback weights if import fails
@@ -383,57 +313,6 @@ def parse_score_and_target(response: str) -> Dict[str, Any]:
 
 
 # =============================================================================
-# SKELETON EXTRACTION
-# =============================================================================
-
-def extract_skeleton(sql: str) -> str:
-    """
-    Extract SQL skeleton by replacing literals with placeholders.
-
-    Preserves SQL structure (SELECT, FROM, WHERE, etc.) while
-    abstracting away specific values.
-
-    Args:
-        sql: SQL query string
-
-    Returns:
-        Skeleton string like "SELECT [COLUMNS] FROM [TABLE] WHERE [CONDITIONS]"
-    """
-    if not sql:
-        return ""
-
-    # Normalize whitespace
-    sql = ' '.join(sql.split())
-
-    # Replace string literals
-    sql = re.sub(r"'[^']*'", "[VALUE]", sql)
-    sql = re.sub(r'"[^"]*"', "[VALUE]", sql)
-
-    # Replace numbers
-    sql = re.sub(r'\b\d+\.?\d*\b', "[NUM]", sql)
-
-    # Simplify column lists
-    sql = re.sub(r'SELECT\s+.+?\s+FROM', 'SELECT [COLUMNS] FROM', sql, flags=re.IGNORECASE)
-
-    # Simplify table references (but keep JOIN structure)
-    sql = re.sub(r'FROM\s+\w+', 'FROM [TABLE]', sql, flags=re.IGNORECASE)
-
-    # Simplify WHERE conditions
-    sql = re.sub(r'WHERE\s+.+?(?=GROUP|ORDER|LIMIT|HAVING|$)', 'WHERE [CONDITIONS] ', sql, flags=re.IGNORECASE)
-
-    # Simplify GROUP BY
-    sql = re.sub(r'GROUP\s+BY\s+.+?(?=ORDER|LIMIT|HAVING|$)', 'GROUP BY [COLUMNS] ', sql, flags=re.IGNORECASE)
-
-    # Simplify ORDER BY
-    sql = re.sub(r'ORDER\s+BY\s+.+?(?=LIMIT|$)', 'ORDER BY [COLUMNS] ', sql, flags=re.IGNORECASE)
-
-    # Simplify HAVING
-    sql = re.sub(r'HAVING\s+.+?(?=ORDER|LIMIT|$)', 'HAVING [CONDITIONS] ', sql, flags=re.IGNORECASE)
-
-    return sql.strip()
-
-
-# =============================================================================
 # UTILITY FUNCTIONS
 # =============================================================================
 
@@ -458,22 +337,3 @@ def get_exec_status_string(exec_info: Dict[str, Any]) -> str:
             return f"Success: {exec_info.get('num_rows', 0)} rows"
         return "Valid but no result"
     return "Invalid SQL"
-
-
-def validate_response_structure(response: str) -> Dict[str, bool]:
-    """
-    Check what structure elements are present in a response.
-
-    Args:
-        response: Model response text
-
-    Returns:
-        Dict with flags for each structure type found
-    """
-    return {
-        'has_think_tags': '<think>' in response and '</think>' in response,
-        'has_answer_tags': '<answer>' in response and '</answer>' in response,
-        'has_sql_block': bool(re.search(r'```sql', response, re.IGNORECASE)),
-        'has_code_block': '```' in response,
-        'has_select': bool(re.search(r'\bSELECT\b', response, re.IGNORECASE)),
-    }

@@ -14,16 +14,7 @@ tqdm>=4.65.0
 # Configuration
 pyyaml>=6.0
 
-# Optional: DSPy prompt optimization
-# dspy-ai>=2.4.0
-
-# Optional: RL training (veRL)
-# verl>=0.1.0
-
 # Development
 pytest>=7.0.0
 coverage>=7.0.0
 
-# Visualization (optional)
-# matplotlib>=3.7.0
-# seaborn>=0.12.0

@@ -147,7 +147,7 @@ COMMON_ARGS=(
 
   # ---- 自定义 Reward 函数 ----
   custom_reward_function.name=compute_score
-  custom_reward_function.path=src/rewards/single_turn.py
+  custom_reward_function.path=src/multi_turn/rewards/single_turn.py
 
   # ---- Reward Manager 并行配置 ----
   # 使用 prime 模式启用多进程并行计算 reward（默认 naive 是顺序执行）

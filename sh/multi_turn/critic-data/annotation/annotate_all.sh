@@ -16,7 +16,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="${SCRIPT_DIR}/../../../.."
 
 # Configuration
-VERSION="${VERSION:-v3}"
+VERSION="${VERSION:-lineage}"
 DATASET="${DATASET:-synsql}"
 METHOD="${METHOD:-origin}"
 PREFIX="${PREFIX:-full}"
@@ -70,7 +70,7 @@ for model in "${MODELS[@]}"; do
     echo "Input: ${INPUT_FILE}"
     echo "Output: ${OUTPUT_FILE}"
 
-    python src/sql_repair/detector/data_gen/external_annotate.py \
+    python src/multi_turn/trainer/detector/data_gen/external_annotate.py \
         --input "$INPUT_FILE" \
         --output "$OUTPUT_FILE" \
         --provider openai \

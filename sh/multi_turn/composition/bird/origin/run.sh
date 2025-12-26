@@ -1,12 +1,12 @@
 #!/bin/bash
 # Bird Origin: 运行 8 个 origin 模型 on GPU 0-7
-# Usage: bash run.sh [v1|v2|v3]
+# Usage: bash run.sh [iteration|lineage]
 
 set -e
 
-VERSION=${1:-${VERSION:-v2}}
+VERSION=${1:-${VERSION:-lineage}}
 DELAY=${DELAY:-0}
-LIMIT=${LIMIT:-200}
+LIMIT=${LIMIT:-10}
 RESUME=${RESUME:-0}
 DEBUG=${DEBUG:-1}
 export VERSION LIMIT RESUME DEBUG

@@ -84,11 +84,11 @@ if [ "${SKIP_PHASE1:-0}" != "1" ]; then
 
         echo "Launching shard ${SHARD_ID} on GPU ${GPU_ID}..."
 
-        CUDA_VISIBLE_DEVICES=${GPU_ID} python src/self_evolve/run_sql_self_evolve.py \
+        CUDA_VISIBLE_DEVICES=${GPU_ID} python src/run.py \
             --model "$MODEL_PATH" --dataset "$DATASET" --split full \
             --output "${OUTPUT_DIR}" \
             --shard-id ${SHARD_ID} --num-shards ${NUM_SHARDS} \
-            --K 16 --final-K 16 --M 4 --T 4 --context-window 1 \
+            --K 16 --M 4 --T 4 --context-window 1 \
             --temperature 0.8 --max-tokens 2048 --tp-size ${TP_SIZE} --dtype bfloat16 --seed 42 \
             \
             $METHOD_ARGS \
@@ -162,7 +162,7 @@ if [ "${MACHINE_ID}" -eq 0 ] && [ "${SKIP_PHASE2:-0}" != "1" ]; then
     # Step 2.2: Build critic training data
     echo ""
     echo "Step 2.2: Building critic training data..."
-    python src/sql_repair/detector/data_gen/filter_critic_data.py \
+    python src/multi_turn/trainer/detector/data_gen/filter_critic_data.py \
         --input "$ALL_CANDIDATES" \
         --output "$CRITIC_TRAINING" \
         --only-high-conf-wrong \

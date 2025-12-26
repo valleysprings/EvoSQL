@@ -1,10 +1,10 @@
 """
 Parser 模块 - 从各种来源解析/提取 SQL
 
-本模块包含 5 个子模块，分为两大类：
+本模块包含 4 个子模块：
 
 ================================================================================
-一、SQL 解析工具（从 SQL 字符串中提取信息）
+一、SQL 解析工具
 ================================================================================
 
 1. sql.py - SQL 结构解析（子句级别）
@@ -25,24 +25,6 @@ Parser 模块 - 从各种来源解析/提取 SQL
      )
 
 
-2. value_extraction.py - SQL 值提取（字面值级别）
-   --------------------------------------------
-   用途：提取 SQL 中的字面值（字符串、数字），并用占位符替换
-   使用场景：
-     - 评估时忽略值的差异，只比较 SQL 结构
-     - Value plugging：把 gold SQL 的值插入 pred SQL 再执行比较
-
-   示例：
-     输入: "SELECT * FROM users WHERE name = 'Alice' AND age = 25"
-     输出:
-       - query_tokens: ["SELECT", "*", "FROM", "users", "WHERE", "name", "=", "VALUE", "AND", "age", "=", "VALUE"]
-       - values: {"'Alice'", "25"}
-
-   与 sql.py 的区别：
-     - sql.py 关注「结构」：这条 SQL 有哪些子句
-     - value_extraction.py 关注「值」：这条 SQL 里有哪些字面值
-
-
 ================================================================================
 二、Checkpoint 提取工具（从 .pkl 文件中提取候选 SQL）
 ================================================================================
@@ -50,7 +32,7 @@ Parser 模块 - 从各种来源解析/提取 SQL
 self-evolve 运行时会保存 checkpoint（.pkl 文件），包含每个问题的所有候选 SQL。
 这两个工具从 checkpoint 中提取候选，用于不同目的：
 
-3. for_eval.py - 提取候选用于【评估】
+2. for_eval.py - 提取候选用于【评估】
    ----------------------------------
    输入：单个 checkpoint.pkl + 原始数据集 JSON
    输出：JSON 文件，包含每个问题的 top-k 候选 SQL
@@ -63,7 +45,7 @@ self-evolve 运行时会保存 checkpoint（.pkl 文件），包含每个问题�
      - 输出格式适合评估脚本
 
 
-4. for_critic.py - 提取候选用于【Critic 训练】
+3. for_critic.py - 提取候选用于【Critic 训练】
    -------------------------------------------
    输入：多 shard checkpoint 目录（shard_0/, shard_1/, ...）
    输出：JSONL 文件，包含所有候选 SQL 及其标签
@@ -89,7 +71,7 @@ self-evolve 运行时会保存 checkpoint（.pkl 文件），包含每个问题�
 三、LLM 输出解析
 ================================================================================
 
-5. llm.py - LLM 响应解析
+4. llm.py - LLM 响应解析
    ---------------------
    用途：从 LLM 的文本响应中提取 SQL 和其他结构化信息
 
@@ -112,18 +94,11 @@ from .llm import (
 
 from .for_eval import (
     extract_checkpoint,
-    extract_sql,
 )
 
 from .for_critic import (
     extract_from_checkpoint,
     extract_shard,
-)
-
-from .value_extraction import (
-    extract_query_values,
-    get_all_preds_for_execution,
-    remove_distinct,
 )
 
 __all__ = [
@@ -133,12 +108,7 @@ __all__ = [
     'parse_score_and_target',
     # Checkpoint 提取 - 评估用
     'extract_checkpoint',
-    'extract_sql',
     # Checkpoint 提取 - Critic 训练用
     'extract_from_checkpoint',
     'extract_shard',
-    # SQL 值提取
-    'extract_query_values',
-    'get_all_preds_for_execution',
-    'remove_distinct',
 ]

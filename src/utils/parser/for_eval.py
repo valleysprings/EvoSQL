@@ -22,53 +22,9 @@ Usage:
 
 import pickle
 import json
-import re
 import sys
 
-
-def extract_sql(text):
-    """Extract SQL query from model response text."""
-    if not text:
-        return ""
-
-    # Try SQL code block (```sql ... ```)
-    pattern = r'```sql\s*(.*?)\s*```'
-    matches = list(re.finditer(pattern, text, re.DOTALL | re.IGNORECASE))
-    if matches:
-        return matches[-1].group(1).strip()
-
-    # Try generic code block with SELECT (``` SELECT ... ```)
-    pattern = r'```\s*(SELECT\s+.*?)\s*```'
-    matches = list(re.finditer(pattern, text, re.DOTALL | re.IGNORECASE))
-    if matches:
-        return matches[-1].group(1).strip()
-
-    # Try answer tags
-    answer_pattern = r'<answer>(.*?)</answer>'
-    answer_matches = list(re.finditer(answer_pattern, text, re.DOTALL | re.IGNORECASE))
-    if answer_matches:
-        answer_text = answer_matches[-1].group(1).strip()
-        # Check for SQL inside answer
-        sql_pattern = r'```sql\s*(.*?)\s*```'
-        sql_matches = list(re.finditer(sql_pattern, answer_text, re.DOTALL | re.IGNORECASE))
-        if sql_matches:
-            return sql_matches[-1].group(1).strip()
-        # Check if answer contains SELECT...FROM
-        if re.search(r'\bSELECT\b.*\bFROM\b', answer_text, re.IGNORECASE | re.DOTALL):
-            return answer_text
-
-    # Fallback: try to find SELECT statement with FROM clause
-    # Requires SELECT ... FROM to avoid matching natural language
-    pattern = r'(SELECT\s+.+?\s+FROM\s+.+?)(?:;|$)'
-    matches = list(re.finditer(pattern, text, re.DOTALL | re.IGNORECASE))
-    if matches:
-        sql = matches[-1].group(1).strip()
-        # Reject if it looks like natural language (numbered steps, bullets)
-        if not re.search(r'^\d+\.\s', sql, re.MULTILINE) and not re.search(r'^-\s', sql, re.MULTILINE):
-            return sql
-
-    # Return empty string if no valid SQL found
-    return ""
+from utils.parser.llm import extract_sql_from_response
 
 
 def extract_checkpoint(checkpoint_file, output_file, original_file):
@@ -156,7 +112,7 @@ def extract_checkpoint(checkpoint_file, output_file, original_file):
                     'has_result': False,
                     'syntax_valid': False,
                 })
-            extracted.append(extract_sql(text))
+            extracted.append(extract_sql_from_response(text))
 
         results.append({
             'db_id': orig['db_id'],

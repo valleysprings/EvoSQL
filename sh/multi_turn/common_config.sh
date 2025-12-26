@@ -13,20 +13,20 @@
 # ============================================================
 # VERSION SELECTOR - 在这里统一选择版本
 # ============================================================
-# VERSION: v1 / v2 / v3
+# VERSION: iteration / iteration-noexec / lineage (recommended: lineage)
 #
-#   v1       - Random Sample Aggregation (baseline)
-#              第一轮和后续轮用相同 prompt，随机采样
+#   iteration       - Iteration-based Evolution with execution info (former v2)
+#                     基于执行结果选择候选，prompt 包含执行信息
 #
-#   v2       - Execution-based Selection
-#              区分 elicit/aggregation prompt，基于 SQL 执行结果选择
+#   iteration-noexec - Iteration-based Evolution without execution info (former v1)
+#                      随机采样，prompt 不包含执行信息
 #
-#   v3       - Hybrid with LLM Verifier (RECOMMENDED)
-#              分解式 elicit + 一致性路由 + 控制式 evolution + LLM verifier
-#              推荐用于生产环境
+#   lineage         - Lineage-based Evolution with LLM Critic (RECOMMENDED)
+#                     分解式 elicit + 一致性路由 + 控制式 evolution + LLM verifier
+#                     推荐用于生产环境
 #
 # ============================================================
-VERSION=${VERSION:-v3}
+VERSION=${VERSION:-lineage}
 
 # ============================================================
 # COMMON PARAMETERS
@@ -51,35 +51,33 @@ export VERSION LIMIT DELAY RESUME DEBUG
 # ============================================================
 get_method_args() {
     case $VERSION in
-        v1)
-            echo "--method v1"
+        iteration)
+            # Iteration with execution info (former v2)
+            echo "--method iteration --prompt-style exec"
             ;;
-        v2)
-            echo "--method v2"
+        iteration-noexec)
+            # Iteration without execution info (former v1)
+            echo "--method iteration --prompt-style rsa"
             ;;
-        v3)
-            echo "--method v3 --first-round-temperature 0.6"
+        lineage)
+            # Lineage-based evolution with LLM critic (recommended)
+            echo "--method lineage --first-round-temperature 0.6"
             ;;
-        v3-fast)
-            echo "--method v3 --no-verifier"
+        lineage-overgen)
+            # Lineage with over-generation
+            echo "--method lineage --first-round-temperature 0.6 --rollout-multiplier 4"
             ;;
-        v3-full)
-            echo "--method v3 --no-skip-consistent"
-            ;;
-        v3-overgen)
-            echo "--method v3 --first-round-temperature 0.6 --rollout-multiplier 4"
-            ;;
-        v3-force)
+        lineage-force)
             # 强制evolve：不跳过一致问题 + 即使LLM选NONE也evolve
-            echo "--method v3 --first-round-temperature 0.6 --no-skip-consistent --force-evolve"
+            echo "--method lineage --first-round-temperature 0.6 --no-skip-consistent --force-evolve"
             ;;
-        v3-force-overgen)
+        lineage-force-overgen)
             # 强制evolve + over-generation
-            echo "--method v3 --first-round-temperature 0.6 --rollout-multiplier 4 --no-skip-consistent --force-evolve"
+            echo "--method lineage --first-round-temperature 0.6 --rollout-multiplier 4 --no-skip-consistent --force-evolve"
             ;;
         *)
             echo "Unknown VERSION: $VERSION" >&2
-            echo "Valid options: v1, v2, v3, v3-fast, v3-full, v3-overgen, v3-force, v3-force-overgen" >&2
+            echo "Valid options: iteration, iteration-noexec, lineage, lineage-overgen, lineage-force, lineage-force-overgen" >&2
             exit 1
             ;;
     esac

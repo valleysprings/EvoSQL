@@ -50,22 +50,18 @@ get_log_path() {
     echo "${LOG_BASE}/${script%.sh}.log"
 }
 
-run_quad() {
-    local s1=$1 s2=$2 s3=$3 s4=$4
-    echo "[$(date '+%H:%M:%S')] Running up to 4 models in parallel..."
-    [ -n "$s1" ] && run_on_gpu "0,1" "${SCRIPT_BASE}/$s1" "$(get_log_path $s1)"
-    [ -n "$s2" ] && run_on_gpu "2,3" "${SCRIPT_BASE}/$s2" "$(get_log_path $s2)"
-    [ -n "$s3" ] && run_on_gpu "4,5" "${SCRIPT_BASE}/$s3" "$(get_log_path $s3)"
-    [ -n "$s4" ] && run_on_gpu "6,7" "${SCRIPT_BASE}/$s4" "$(get_log_path $s4)"
+run_all_8() {
+    echo "[$(date '+%H:%M:%S')] Running all 8 models in parallel (1 GPU each)..."
+    for i in "${!SCRIPTS[@]}"; do
+        run_on_gpu "$i" "${SCRIPT_BASE}/${SCRIPTS[$i]}" "$(get_log_path ${SCRIPTS[$i]})"
+    done
     echo ""
     echo "Monitor: tail -f ${LOG_BASE}/origin/*.log"
     wait
-    echo "[$(date '+%H:%M:%S')] Batch completed"
+    echo "[$(date '+%H:%M:%S')] All models completed"
 }
 
-for ((i=0; i<${#SCRIPTS[@]}; i+=4)); do
-    run_quad "${SCRIPTS[$i]}" "${SCRIPTS[$((i+1))]:-}" "${SCRIPTS[$((i+2))]:-}" "${SCRIPTS[$((i+3))]:-}"
-done
+run_all_8
 
 echo "========================================================================"
 echo "[$(date '+%H:%M:%S')] ALL spider-test (origin) completed!"

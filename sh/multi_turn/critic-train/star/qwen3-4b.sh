@@ -24,7 +24,7 @@ echo "========================================================================"
 {
     # 4B model: TP=2 for generation, 8 GPUs for training
     CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
-    python src/sql_repair/detector/training/train_star.py \
+    python src/multi_turn/trainer/detector/training/train_star.py \
         --model "$MODEL" \
         --data "$DATA" \
         --output "$OUTPUT" \

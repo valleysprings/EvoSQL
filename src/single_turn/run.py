@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 # Module-level class for multiprocessing pickle compatibility
 class InferenceArgs:
     """Arguments for inference worker (must be at module level for pickling)."""
-    def __init__(self, model, dataset, db_path, table_value_cache, table_info_cache, temperature, n, think_mode):
+    def __init__(self, model, dataset, db_path, table_value_cache, table_info_cache, temperature, n, think_mode, debug=False, debug_log_dir=None):
         self.nl2sql_ckpt_path = model
         self.dataset_name = dataset
         self.database_path = db_path
@@ -32,6 +32,8 @@ class InferenceArgs:
         self.temperature = temperature
         self.n = n
         self.think_mode = think_mode
+        self.debug = debug
+        self.debug_log_dir = debug_log_dir
 
 
 def run_inference(args, pred_file):
@@ -65,7 +67,9 @@ def run_inference(args, pred_file):
         table_info_cache=to_abs(args.table_info_cache),
         temperature=args.temperature,
         n=args.n,
-        think_mode=args.think_mode
+        think_mode=args.think_mode,
+        debug=getattr(args, 'debug', False),
+        debug_log_dir=to_abs(args.output) if getattr(args, 'debug', False) else None
     )
 
     # Split data into chunks
@@ -114,7 +118,7 @@ def run_evaluation(args, pred_file):
     print(f"\n[Evaluation] Starting for {args.dataset}")
 
     if args.dataset == 'bird':
-        from evaluation_bird import main as eval_bird_main
+        from utils.eval.evaluation_bird import main as eval_bird_main
         sys.argv = [
             'evaluation_bird.py',
             '--pred', pred_file,
@@ -127,7 +131,7 @@ def run_evaluation(args, pred_file):
         eval_bird_main()
 
     elif args.dataset in ['spider-dev', 'spider-test']:
-        from evaluation_spider import run_spider_eval
+        from utils.eval.evaluation_spider import run_spider_eval
         run_spider_eval(
             gold_file=args.gold_file,
             pred_file=pred_file,
@@ -205,6 +209,9 @@ def main():
     parser.add_argument('--skip_inference', action='store_true', help='Skip inference if pred exists')
     parser.add_argument('--inference_only', action='store_true', help='Only run inference')
     parser.add_argument('--eval_only', action='store_true', help='Only run evaluation')
+
+    # Debug
+    parser.add_argument('--debug', action='store_true', help='Save full LLM prompts for debugging')
 
     args = parser.parse_args()
 

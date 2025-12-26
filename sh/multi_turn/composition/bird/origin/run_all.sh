@@ -1,15 +1,14 @@
 #!/bin/bash
-# BIRD ORIGIN: 6 versions sequential (8 GPU each)
+# Bird Origin: Run both iteration and lineage
 # Usage: LIMIT=200 bash run_all.sh
 
 set -e
 LIMIT=${LIMIT:-200}
 RESUME=${RESUME:-0}
-export LIMIT
-[ "$LIMIT" -gt 0 ] 2>/dev/null && LIMIT_PREFIX="limit${LIMIT}/" || LIMIT_PREFIX="full/"
-export LIMIT_PREFIX
+export LIMIT RESUME
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+[ "$LIMIT" -gt 0 ] 2>/dev/null && LIMIT_PREFIX="limit${LIMIT}/" || LIMIT_PREFIX="full/"
 LOG_DIR="logs/multi_turn/${LIMIT_PREFIX}composition/bird/origin"
 mkdir -p "$LOG_DIR"
 LOG_FILE="$LOG_DIR/run_all_$(date '+%Y%m%d_%H%M%S').log"
@@ -18,23 +17,25 @@ trap '' HUP
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "$LOG_FILE"; }
 
 log "========================================================================"
-log "BIRD ORIGIN: 6 versions sequential (8 GPU each)"
+log "BIRD ORIGIN: iteration + lineage"
 log "LIMIT: ${LIMIT}"
-log "Versions: v1, v2, v3, v3-overgen, v3-force, v3-force-overgen"
 log "========================================================================"
 
 TOTAL_START=$(date +%s)
-# for ver in v1 v2 v3 v3-overgen v3-force v3-force-overgen; do
-for ver in v1 v2; do
-  log "========== Starting: $ver =========="
-  START=$(date +%s)
-  VERSION=$ver bash "${SCRIPT_DIR}/run.sh"
-  END=$(date +%s)
-  log "$ver completed in $((END-START))s"
-done
-TOTAL_END=$(date +%s)
 
+log "========== Starting: iteration =========="
+START=$(date +%s)
+bash "${SCRIPT_DIR}/run_iteration.sh"
+END=$(date +%s)
+log "iteration completed in $((END-START))s"
+
+log "========== Starting: lineage =========="
+START=$(date +%s)
+bash "${SCRIPT_DIR}/run_lineage.sh"
+END=$(date +%s)
+log "lineage completed in $((END-START))s"
+
+TOTAL_END=$(date +%s)
 log "========================================================================"
 log "BIRD ORIGIN All completed! Total: $((TOTAL_END-TOTAL_START))s"
-log "Log: $LOG_FILE"
 log "========================================================================"

@@ -12,19 +12,70 @@ from vllm import LLM, SamplingParams
 from transformers import AutoTokenizer
 
 from utils.preprocess.input_seq import get_input_seq
+from utils.logger import VLLMDebugLogger
+from multi_turn.prompt import build_elicit_prompt
 
 
 def parse_response(response):
-    pattern = r"```sql\s*(.*?)\s*```"
+    """
+    Extract SQL query from model response.
 
-    sql_blocks = re.findall(pattern, response, re.DOTALL)
-
-    if sql_blocks:
-        # Extract the last SQL query in the response text and remove extra whitespace characters
-        last_sql = sql_blocks[-1].strip()
-        return last_sql
-    else:
+    Primary: SQL code block (```sql ... ```)
+    Only use fallback when primary extraction fails completely.
+    """
+    if not response:
         return ""
+
+    # Primary: SQL code block
+    pattern = r"```sql\s*(.*?)\s*```"
+    matches = re.findall(pattern, response, re.DOTALL | re.IGNORECASE)
+    if matches:
+        return matches[-1].strip()
+
+    # Also try generic code block with SELECT
+    pattern = r"```\s*(SELECT\s+.*?)\s*```"
+    matches = re.findall(pattern, response, re.DOTALL | re.IGNORECASE)
+    if matches:
+        return matches[-1].strip()
+
+    # Return empty - fallback will be applied at batch level if ALL are empty
+    return ""
+
+
+def parse_response_fallback(response):
+    """
+    Fallback SQL extraction - only used when primary extraction fails for ALL candidates.
+    """
+    if not response:
+        return ""
+
+    # Try answer tags
+    pattern = r"<answer>\s*(.*?)\s*</answer>"
+    matches = re.findall(pattern, response, re.DOTALL | re.IGNORECASE)
+    if matches:
+        sql = matches[-1].strip()
+        sql = re.sub(r"```sql\s*", "", sql, flags=re.IGNORECASE)
+        sql = re.sub(r"\s*```", "", sql)
+        if re.search(r'\bSELECT\b.*\bFROM\b', sql, re.IGNORECASE | re.DOTALL):
+            return sql.strip()
+
+    # Raw SELECT statement
+    pattern = r"(SELECT\s+(?:DISTINCT\s+)?(?:\*|[\w\s,`'\"\[\]().*]+)\s+FROM\s+.+?)(?:;|$)"
+    matches = re.findall(pattern, response, re.DOTALL | re.IGNORECASE)
+    if matches:
+        sql = matches[-1].strip()
+        if not re.search(r'^\d+\.\s', sql, re.MULTILINE) and not re.search(r'^-\s', sql, re.MULTILINE):
+            return sql
+
+    # Last resort
+    pattern = r"(SELECT\s+.+?\s+FROM\s+.+?)(?:;|$)"
+    matches = re.findall(pattern, response, re.DOTALL | re.IGNORECASE)
+    if matches:
+        sql = matches[-1].strip()
+        if not re.search(r'^\d+\.\s', sql, re.MULTILINE) and not re.search(r'^-\s', sql, re.MULTILINE):
+            return sql
+
+    return ""
 
 
 def worker_process(gpu_id: int, data_chunk: List[Dict], opt, return_dict: Dict, worker_id: int):
@@ -97,19 +148,20 @@ def worker_process(gpu_id: int, data_chunk: List[Dict], opt, return_dict: Dict, 
         trust_remote_code = True
     )
 
-    # Prepare prompts
+    # Prepare prompts - use build_elicit_prompt to wrap get_input_seq output
+    # This ensures single-turn uses the same prompt format as multi-turn
     if "Qwen3-" in opt.nl2sql_ckpt_path:
         chat_prompts = [tokenizer.apply_chat_template(
-            [{"role": "user", "content": get_input_seq(
+            [{"role": "user", "content": build_elicit_prompt(get_input_seq(
                 data, opt.database_path, opt.dataset_name, opt.table_value_cache_path, opt.table_info_cache_path
-                )}],
+                ))}],
             add_generation_prompt = True, tokenize = False
         ) for data in data_chunk]
     else:
         chat_prompts = [tokenizer.apply_chat_template(
-            [{"role": "user", "content": get_input_seq(
+            [{"role": "user", "content": build_elicit_prompt(get_input_seq(
                 data, opt.database_path, opt.dataset_name, opt.table_value_cache_path, opt.table_info_cache_path
-                )}],
+                ))}],
             add_generation_prompt = True, tokenize = False, enable_thinking=opt.think_mode
         ) for data in data_chunk]
 
@@ -117,14 +169,37 @@ def worker_process(gpu_id: int, data_chunk: List[Dict], opt, return_dict: Dict, 
     print(f"[Worker {worker_id}] Generating responses...")
     outputs = llm.generate(chat_prompts, sampling_params)
 
+    # Debug logging (if enabled)
+    debug_enabled = getattr(opt, 'debug', False)
+    debug_log_dir = getattr(opt, 'debug_log_dir', None)
+    if debug_enabled and debug_log_dir:
+        vllm_logger = VLLMDebugLogger(debug_log_dir, enabled=True)
+        all_responses = [[o.text for o in output.outputs] for output in outputs]
+        vllm_logger.log_call(
+            phase="inference",
+            prompts=chat_prompts,
+            responses=all_responses,
+            sampling_params={'temperature': opt.temperature, 'n': opt.n},
+            iteration=0
+        )
+        vllm_logger.log_summary()
+
     # Process results
     results = []
-    for data, output in zip(data_chunk, outputs):
+    for data, output, prompt in zip(data_chunk, outputs, chat_prompts):
         responses = [o.text for o in output.outputs]
+
+        # Primary extraction: ```sql``` blocks
         sqls = [parse_response(response) for response in responses]
+
+        # Fallback: only if ALL primary extractions failed
+        if all(not sql for sql in sqls):
+            sqls = [parse_response_fallback(response) for response in responses]
 
         data["responses"] = responses
         data["pred_sqls"] = sqls
+        if debug_enabled:
+            data["full_prompt"] = prompt  # Save full prompt for debugging
         results.append(data)
 
     print(f"[Worker {worker_id}] Finished processing {len(results)} samples")
