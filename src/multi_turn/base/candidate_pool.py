@@ -357,11 +357,12 @@ class ProblemState:
             valid_scores = [(conf, ts) for conf, ts in score_history if ts <= t]
 
             if valid_scores:
-                # Compute decayed confidence at timestamp t
+                # Aggregate scores with gamma decay, then average
+                # conf_at_t = mean(conf_i * gamma^(t - ts_i)) for all scores at ts_i <= t
                 conf_at_t = self._compute_decayed_confidence(valid_scores, t, gamma)
             else:
-                # Fallback to stored confidence if no score_history
-                conf_at_t = cand.get('confidence', 0)
+                # No scores at timestamp <= t means not yet scored at this time
+                conf_at_t = 0.0
 
             candidates_with_conf.append((cand, conf_at_t))
 
