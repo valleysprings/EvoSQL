@@ -1,11 +1,11 @@
 """
-Unit tests for SQL-R2 framework.
+Unit tests for TTS2 framework.
 
 Test File:
 - test_unit.py: Comprehensive tests for prompt, multi_turn, single_turn
 
 Run tests:
-    cd SQL-R2
+    cd TTS2
     PYTHONPATH="$PWD/src:$PWD/src/multi_turn:$PYTHONPATH" python src/utils/tests/test_unit.py
 
 Run with verbose:

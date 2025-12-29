@@ -741,7 +741,7 @@ def run_tests(verbosity=2):
 if __name__ == '__main__':
     import argparse
 
-    parser = argparse.ArgumentParser(description='Run SQL-R2 unit tests')
+    parser = argparse.ArgumentParser(description='Run TTS2 unit tests')
     parser.add_argument('-v', '--verbose', type=int, default=2,
                        help='Verbosity level (0-2)')
 

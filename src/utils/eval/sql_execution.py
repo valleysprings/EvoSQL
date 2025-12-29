@@ -15,6 +15,10 @@ Design principle:
 - Eval and Reward use the SAME comparison logic (consistency)
 - Default: fast comparison (frozenset equality)
 - Optional: precise comparison (column permutation) via permute_columns=True
+
+Logger support:
+- ExecLogger: Optional logging for SQL execution results
+- Use set_exec_logger() to enable logging
 """
 
 import os
@@ -25,13 +29,17 @@ import time
 import random
 import asyncio
 import multiprocessing as mp
-from typing import Tuple, Any, List, Set, Optional, Dict
+from typing import Tuple, Any, List, Set, Optional, Dict, TYPE_CHECKING
 from itertools import product
 from collections import defaultdict
 from func_timeout import func_timeout, FunctionTimedOut
 
 # Import from centralized parsing module
 from utils.parser.llm import extract_sql_from_response
+
+# Type hint for ExecLogger (avoid circular import)
+if TYPE_CHECKING:
+    from utils.logger import ExecLogger
 
 random.seed(42)
 
@@ -43,6 +51,57 @@ DEFAULT_TIMEOUT = 30          # Default timeout per SQL query (seconds)
 
 # Global for multiprocessing callback
 _execution_results = None
+
+# Global ExecLogger instance (optional)
+_exec_logger: Optional["ExecLogger"] = None
+
+
+def set_exec_logger(logger: "ExecLogger"):
+    """Set global ExecLogger for SQL execution logging."""
+    global _exec_logger
+    _exec_logger = logger
+
+
+def get_exec_logger() -> Optional["ExecLogger"]:
+    """Get global ExecLogger instance."""
+    return _exec_logger
+
+
+def _log_execution(
+    problem_idx: int,
+    sql: str,
+    result: Dict[str, Any],
+    db_path: str = "",
+    db_id: str = "",
+    iteration: int = 0,
+    source: str = "unknown",
+    execution_time: float = 0.0,
+):
+    """Log SQL execution result if logger is set."""
+    logger = get_exec_logger()
+    if logger is None:
+        return
+
+    # Convert result dict to exec_info format expected by ExecLogger
+    exec_info = {
+        'syntax_valid': result.get('syntax_valid', False),
+        'has_result': result.get('has_result', False),
+        'timeout': result.get('timeout', False),
+        'row_count': result.get('num_rows', 0),
+        'execution_time': execution_time,
+        'error_message': result.get('error_msg'),
+        'result_hash': str(result.get('result_hash', '')),
+    }
+
+    logger.log_execution(
+        problem_idx=problem_idx,
+        sql=sql,
+        exec_info=exec_info,
+        db_path=db_path,
+        db_id=db_id,
+        iteration=iteration,
+        source=source,
+    )
 
 
 # ==============================================================================
@@ -467,7 +526,15 @@ def pass_at_k_evaluation(db_files, pred_sqls_list, gold_sqls, k,
 # Self-Evolve Execution Functions (for intermediate iterations)
 # ==============================================================================
 
-def execute_sql_check(db_path: str, sql: str, timeout: float = DEFAULT_TIMEOUT) -> Dict[str, Any]:
+def execute_sql_check(
+    db_path: str,
+    sql: str,
+    timeout: float = DEFAULT_TIMEOUT,
+    problem_idx: int = -1,
+    db_id: str = "",
+    iteration: int = 0,
+    source: str = "unknown",
+) -> Dict[str, Any]:
     """
     Execute SQL and check syntax + result (without comparing to gold).
 
@@ -477,6 +544,10 @@ def execute_sql_check(db_path: str, sql: str, timeout: float = DEFAULT_TIMEOUT) 
         db_path: Path to SQLite database file
         sql: SQL query to execute
         timeout: Execution timeout in seconds
+        problem_idx: Index of the problem (for logging)
+        db_id: Database ID (for logging)
+        iteration: Current iteration (for logging)
+        source: Source of the SQL (for logging)
 
     Returns:
         Dict with keys:
@@ -489,6 +560,8 @@ def execute_sql_check(db_path: str, sql: str, timeout: float = DEFAULT_TIMEOUT) 
             - error_msg: str (if syntax error)
             - timeout: bool
     """
+    start_time = time.time()
+
     result = {
         'sql': sql,
         'syntax_valid': False,
@@ -502,6 +575,7 @@ def execute_sql_check(db_path: str, sql: str, timeout: float = DEFAULT_TIMEOUT) 
 
     if not sql or not sql.strip():
         result['error_msg'] = 'Empty SQL'
+        _log_execution(problem_idx, sql, result, db_path, db_id, iteration, source, time.time() - start_time)
         return result
 
     def _execute():
@@ -535,14 +609,22 @@ def execute_sql_check(db_path: str, sql: str, timeout: float = DEFAULT_TIMEOUT) 
     except Exception as e:
         result['error_msg'] = str(e)
 
+    # Log execution if logger is set
+    _log_execution(problem_idx, sql, result, db_path, db_id, iteration, source, time.time() - start_time)
+
     return result
 
 
-def _execute_single_candidate(args):
-    """Worker function for parallel execution (must be top-level for pickle)."""
-    db_path, candidate, timeout = args
+def _execute_single_for_pebble(db_path: str, candidate: str, timeout: float = 30) -> Dict[str, Any]:
+    """
+    Worker function for pebble ProcessPool.
+
+    Note: Hard timeout is handled by pebble externally (kills process).
+    Internal timeout via func_timeout may not work in child process (signal issues),
+    but serves as soft backup for normal execution.
+    """
     sql = extract_sql_from_response(candidate)
-    return execute_sql_check(db_path, sql, timeout)
+    return execute_sql_check(db_path, sql, timeout=timeout)
 
 
 def _make_timeout_result(sql: str = '') -> Dict[str, Any]:
@@ -559,25 +641,6 @@ def _make_timeout_result(sql: str = '') -> Dict[str, Any]:
     }
 
 
-def _worker_with_queue(args, result_queue, idx):
-    """Worker that puts result in queue."""
-    try:
-        result = _execute_single_candidate(args)
-        result_queue.put((idx, result))
-    except Exception as e:
-        sql = extract_sql_from_response(args[1])
-        result_queue.put((idx, {
-            'sql': sql,
-            'syntax_valid': False,
-            'has_result': False,
-            'num_rows': 0,
-            'result_hash': None,
-            'result': None,
-            'error_msg': f'Worker error: {str(e)}',
-            'timeout': False,
-        }))
-
-
 def execute_candidates_parallel(
     candidates: List[str],
     db_path: str,
@@ -587,8 +650,10 @@ def execute_candidates_parallel(
     """
     Execute multiple SQL candidates in parallel with HARD timeout per task.
 
-    Uses multiprocessing.Process with terminate() to guarantee no task hangs forever.
-    Each task has independent timeout - one timeout does NOT affect other tasks.
+    Uses pebble ProcessPool for work-queue based execution:
+    - Maintains constant load (new task starts as soon as one finishes)
+    - Per-task hard timeout with automatic process kill
+    - No batch waiting - maximum throughput
 
     Args:
         candidates: List of SQL candidate strings (raw responses)
@@ -602,65 +667,45 @@ def execute_candidates_parallel(
     if not candidates:
         return []
 
-    # Prepare args for worker function
-    args_list = [(db_path, cand, timeout) for cand in candidates]
+    from pebble import ProcessPool
+    from concurrent.futures import TimeoutError as FuturesTimeoutError
+
     n = len(candidates)
-
-    # Result storage
     results = [None] * n
-    result_queue = mp.Queue()
 
-    # Process tasks in batches to limit concurrent processes
-    batch_size = min(num_workers, n)
+    with ProcessPool(max_workers=num_workers) as pool:
+        # Schedule all tasks - pebble maintains work queue internally
+        futures = {}
+        for idx, candidate in enumerate(candidates):
+            future = pool.schedule(
+                _execute_single_for_pebble,
+                args=(db_path, candidate, timeout),  # Pass timeout to worker
+                timeout=timeout  # Pebble's hard timeout (kills process)
+            )
+            futures[future] = idx
 
-    for batch_start in range(0, n, batch_size):
-        batch_end = min(batch_start + batch_size, n)
-        batch_indices = list(range(batch_start, batch_end))
-
-        # Start processes for this batch
-        processes = {}
-        for idx in batch_indices:
-            p = mp.Process(target=_worker_with_queue, args=(args_list[idx], result_queue, idx))
-            p.start()
-            processes[idx] = p
-
-        # Wait for results with timeout
-        deadline = time.time() + timeout + 5  # +5s buffer
-
-        while processes and time.time() < deadline:
-            # Check for completed results
+        # Collect results as they complete
+        for future in futures:
+            idx = futures[future]
             try:
-                while not result_queue.empty():
-                    idx, result = result_queue.get_nowait()
-                    results[idx] = result
-                    if idx in processes:
-                        processes[idx].join(timeout=0.1)
-                        del processes[idx]
-            except:
-                pass
-
-            # Brief sleep to avoid busy waiting
-            if processes:
-                time.sleep(0.05)
-
-        # Kill any remaining processes (they timed out)
-        for idx, p in processes.items():
-            if p.is_alive():
-                p.terminate()
-                p.join(timeout=1)
-                if p.is_alive():
-                    p.kill()  # Force kill if terminate didn't work
-                    p.join(timeout=1)
-            # Mark as timeout
-            if results[idx] is None:
+                results[idx] = future.result()
+            except FuturesTimeoutError:
+                # Task timed out - pebble already killed the process
                 sql = extract_sql_from_response(candidates[idx])
                 results[idx] = _make_timeout_result(sql)
-
-    # Final check - fill any None results
-    for i in range(n):
-        if results[i] is None:
-            sql = extract_sql_from_response(candidates[i])
-            results[i] = _make_timeout_result(sql)
+            except Exception as e:
+                # Other error
+                sql = extract_sql_from_response(candidates[idx])
+                results[idx] = {
+                    'sql': sql,
+                    'syntax_valid': False,
+                    'has_result': False,
+                    'num_rows': 0,
+                    'result_hash': None,
+                    'result': None,
+                    'error_msg': f'Worker error: {str(e)}',
+                    'timeout': False,
+                }
 
     return results
 
@@ -673,7 +718,10 @@ def execute_candidates_batch(
     """
     Execute candidates for multiple problems in a single batch.
 
-    Uses multiprocessing.Process with terminate() to guarantee no task hangs forever.
+    Uses pebble ProcessPool for work-queue based execution:
+    - Maintains constant load (new task starts as soon as one finishes)
+    - Per-task hard timeout with automatic process kill
+    - No batch waiting - maximum throughput
 
     Args:
         problems_candidates: List of (db_path, candidates_list) tuples
@@ -686,73 +734,56 @@ def execute_candidates_batch(
     if not problems_candidates:
         return []
 
+    from pebble import ProcessPool
+    from concurrent.futures import TimeoutError as FuturesTimeoutError
+
     # Flatten all candidates with their db_path
-    flat_args = []
+    flat_tasks = []  # (db_path, candidate)
     flat_candidates = []
     problem_sizes = []
     for db_path, candidates in problems_candidates:
         problem_sizes.append(len(candidates))
         for cand in candidates:
-            flat_args.append((db_path, cand, timeout))
+            flat_tasks.append((db_path, cand))
             flat_candidates.append(cand)
 
-    if not flat_args:
+    if not flat_tasks:
         return [[] for _ in problems_candidates]
 
-    n = len(flat_args)
-
-    # Result storage
+    n = len(flat_tasks)
     flat_results = [None] * n
-    result_queue = mp.Queue()
 
-    # Process tasks in batches to limit concurrent processes
-    batch_size = min(num_workers, n)
+    with ProcessPool(max_workers=num_workers) as pool:
+        # Schedule all tasks - pebble maintains work queue internally
+        futures = {}
+        for idx, (db_path, candidate) in enumerate(flat_tasks):
+            future = pool.schedule(
+                _execute_single_for_pebble,
+                args=(db_path, candidate, timeout),  # Pass timeout to worker
+                timeout=timeout  # Pebble's hard timeout (kills process)
+            )
+            futures[future] = idx
 
-    for batch_start in range(0, n, batch_size):
-        batch_end = min(batch_start + batch_size, n)
-        batch_indices = list(range(batch_start, batch_end))
-
-        # Start processes for this batch
-        processes = {}
-        for idx in batch_indices:
-            p = mp.Process(target=_worker_with_queue, args=(flat_args[idx], result_queue, idx))
-            p.start()
-            processes[idx] = p
-
-        # Wait for results with timeout
-        deadline = time.time() + timeout + 5
-
-        while processes and time.time() < deadline:
+        # Collect results as they complete
+        for future in futures:
+            idx = futures[future]
             try:
-                while not result_queue.empty():
-                    idx, result = result_queue.get_nowait()
-                    flat_results[idx] = result
-                    if idx in processes:
-                        processes[idx].join(timeout=0.1)
-                        del processes[idx]
-            except:
-                pass
-
-            if processes:
-                time.sleep(0.05)
-
-        # Kill any remaining processes
-        for idx, p in processes.items():
-            if p.is_alive():
-                p.terminate()
-                p.join(timeout=1)
-                if p.is_alive():
-                    p.kill()
-                    p.join(timeout=1)
-            if flat_results[idx] is None:
+                flat_results[idx] = future.result()
+            except FuturesTimeoutError:
                 sql = extract_sql_from_response(flat_candidates[idx])
                 flat_results[idx] = _make_timeout_result(sql)
-
-    # Fill any None results
-    for i in range(n):
-        if flat_results[i] is None:
-            sql = extract_sql_from_response(flat_candidates[i])
-            flat_results[i] = _make_timeout_result(sql)
+            except Exception as e:
+                sql = extract_sql_from_response(flat_candidates[idx])
+                flat_results[idx] = {
+                    'sql': sql,
+                    'syntax_valid': False,
+                    'has_result': False,
+                    'num_rows': 0,
+                    'result_hash': None,
+                    'result': None,
+                    'error_msg': f'Worker error: {str(e)}',
+                    'timeout': False,
+                }
 
     # Unflatten results by problem
     results = []
@@ -762,3 +793,254 @@ def execute_candidates_batch(
         idx += size
 
     return results
+
+
+# ==============================================================================
+# Unified All-Metrics Evaluation (for both BIRD and Spider)
+# ==============================================================================
+
+def run_all_metrics(
+    db_files: List[str],
+    pred_sqls_list: List[List[str]],
+    gold_sqls: List[str],
+    sampling_num: int = None,
+    num_cpus: int = DEFAULT_NUM_WORKERS,
+    timeout: int = DEFAULT_TIMEOUT,
+    permute_columns: bool = False,
+    cached_exec_results: List[List[Dict]] = None,
+    cached_gold_results: List[Dict] = None,
+) -> Dict[str, Any]:
+    """
+    Unified all-metrics evaluation for Text2SQL.
+
+    This is the SINGLE source of truth for all evaluation metrics:
+    - greedy (first candidate)
+    - major_voting@k for k in [4, 8, 16]
+    - pass@k for k in [1, 4, 8, 16]
+
+    Args:
+        db_files: List of database file paths (one per question)
+        pred_sqls_list: List of lists, each containing candidate SQLs per question
+        gold_sqls: List of gold SQL queries
+        sampling_num: Max candidates to consider per question (None = use all)
+        num_cpus: Number of parallel workers
+        timeout: Execution timeout per SQL
+        permute_columns: If True, use precise column permutation comparison
+        cached_exec_results: Optional pre-computed execution results from checkpoints.
+            If provided, skip SQL re-execution for predictions (saves significant time).
+            Format: List[List[Dict]] where each inner list has exec_info dicts with
+            'result', 'has_result', 'syntax_valid' keys.
+        cached_gold_results: Optional pre-computed gold SQL execution results.
+            If provided, skip gold SQL re-execution (useful for grid search where
+            the same gold SQLs are evaluated multiple times).
+            Format: List[Dict] from execute_sqls_parallel.
+
+    Returns:
+        Dict with:
+            - 'greedy': float accuracy
+            - 'major_voting_4/8/16': float accuracy
+            - 'pass_at_1/4/8/16': float accuracy
+            - 'per_question_exec_results': List of per-question execution results
+            - 'gold_exec_results': Gold SQL execution results
+            - 'per_question_correctness': List of per-question correctness lists
+    """
+    num_questions = len(db_files)
+
+    # Cap candidates per question
+    per_question_pred_sqls = []
+    per_question_counts = []
+    for sqls in pred_sqls_list:
+        if sampling_num is not None:
+            sqls = sqls[:sampling_num]
+        per_question_pred_sqls.append(sqls)
+        per_question_counts.append(len(sqls))
+
+    min_count = min(per_question_counts) if per_question_counts else 0
+    max_count = max(per_question_counts) if per_question_counts else 0
+
+    # Check if we can use cached execution results
+    use_cache = False
+    if cached_exec_results is not None:
+        # Validate cache: check if all questions have exec_infos with 'result' key
+        use_cache = True
+        for q_idx, exec_infos in enumerate(cached_exec_results):
+            if exec_infos is None:
+                use_cache = False
+                break
+            # Check that we have enough cached results for sampling_num
+            n_cached = len(exec_infos)
+            n_needed = per_question_counts[q_idx]
+            if n_cached < n_needed:
+                use_cache = False
+                break
+            # Check that results are actually present (not None placeholders)
+            has_valid_cache = any(
+                info.get('result') is not None or info.get('has_result', False)
+                for info in exec_infos[:n_needed]
+            )
+            if not has_valid_cache and n_needed > 0:
+                # All results are None - might be legacy format without exec results
+                use_cache = False
+                break
+
+    if use_cache:
+        print(f"[Eval] Using cached execution results (skipping {sum(per_question_counts)} SQL re-executions)")
+        # Convert cached results to the format expected by the rest of the function
+        per_question_exec_results = []
+        for q_idx in range(num_questions):
+            n = per_question_counts[q_idx]
+            exec_infos = cached_exec_results[q_idx][:n]
+            q_results = []
+            for info in exec_infos:
+                # Convert from checkpoint format to execute_sqls_parallel format
+                result = info.get('result')
+                # Convert list result to frozenset for comparison (if it's a list of lists)
+                if result is not None and isinstance(result, list):
+                    try:
+                        result = frozenset(tuple(row) if isinstance(row, list) else row for row in result)
+                    except (TypeError, ValueError):
+                        # Some results may not be hashable, keep as-is
+                        pass
+                q_results.append({
+                    'query_result': result,
+                    'valid': 1 if info.get('has_result', False) or result is not None else 0,
+                })
+            per_question_exec_results.append(q_results)
+    else:
+        # No cache or invalid cache - execute all pred SQLs
+        if cached_exec_results is not None:
+            print(f"[Eval] Cached results invalid or incomplete, re-executing SQLs...")
+
+        # Flatten all predictions with variable lengths
+        flat_db_files = []
+        flat_sqls = []
+        question_boundaries = [0]
+        for q_idx, (db_file, sqls) in enumerate(zip(db_files, per_question_pred_sqls)):
+            flat_db_files.extend([db_file] * len(sqls))
+            flat_sqls.extend(sqls)
+            question_boundaries.append(question_boundaries[-1] + len(sqls))
+
+        # Execute all pred SQLs in parallel
+        pred_exec_results = execute_sqls_parallel(flat_db_files, flat_sqls, num_cpus, timeout)
+
+        # Organize by question
+        per_question_exec_results = []
+        for q_idx in range(num_questions):
+            start = question_boundaries[q_idx]
+            end = question_boundaries[q_idx + 1]
+            per_question_exec_results.append(pred_exec_results[start:end])
+
+    # Execute gold SQLs (or use cache)
+    if cached_gold_results is not None and len(cached_gold_results) == num_questions:
+        print(f"[Eval] Using cached gold SQL results (skipping {num_questions} gold SQL executions)")
+        gold_exec_results = cached_gold_results
+    else:
+        if cached_gold_results is not None:
+            print(f"[Eval] Gold cache size mismatch, re-executing gold SQLs...")
+        gold_exec_results = execute_sqls_parallel(db_files, gold_sqls, num_cpus, timeout)
+
+    # Build per-question correctness
+    per_question_correctness = []
+    for q_idx in range(num_questions):
+        gold_result = gold_exec_results[q_idx].get("query_result") if gold_exec_results[q_idx].get("valid") else None
+        pred_results_q = per_question_exec_results[q_idx]
+        correctness_list = []
+        for pred_res in pred_results_q:
+            if pred_res.get("valid") and gold_result is not None:
+                is_correct = compare_results(
+                    pred_res.get("query_result"),
+                    gold_result,
+                    permute_columns=permute_columns
+                )
+            else:
+                is_correct = False
+            correctness_list.append(is_correct)
+        per_question_correctness.append(correctness_list)
+
+    results = {
+        'num_questions': num_questions,
+        'min_candidates': min_count,
+        'max_candidates': max_count,
+        'per_question_exec_results': per_question_exec_results,
+        'gold_exec_results': gold_exec_results,
+        'per_question_correctness': per_question_correctness,
+        'per_question_pred_sqls': per_question_pred_sqls,
+        'per_question_counts': per_question_counts,
+    }
+
+    # 1. Greedy (first candidate)
+    greedy_correct = sum(
+        1 for q_idx in range(num_questions)
+        if per_question_correctness[q_idx] and per_question_correctness[q_idx][0]
+    )
+    results['greedy'] = greedy_correct / num_questions if num_questions > 0 else 0.0
+
+    # 2. Major Voting @ k
+    for k_val in [4, 8, 16]:
+        correct_count = 0
+        for q_idx in range(num_questions):
+            actual_k = min(k_val, per_question_counts[q_idx])
+            exec_results = per_question_exec_results[q_idx][:actual_k]
+            valid_results = [res for res in exec_results if res.get("valid", False)]
+
+            if not valid_results:
+                mj_result = None
+            else:
+                # Voting
+                voting = {}
+                for res in valid_results:
+                    result_key = str(res.get("query_result"))
+                    if result_key not in voting:
+                        voting[result_key] = {"votes": 0, "result": res.get("query_result")}
+                    voting[result_key]["votes"] += 1
+                best = max(voting.values(), key=lambda x: x["votes"])
+                mj_result = best["result"]
+
+            # Compare with gold
+            gold_result = gold_exec_results[q_idx].get("query_result") if gold_exec_results[q_idx].get("valid") else None
+            if mj_result is not None and gold_result is not None:
+                if compare_results(mj_result, gold_result, permute_columns=permute_columns):
+                    correct_count += 1
+
+        results[f'major_voting_{k_val}'] = correct_count / num_questions if num_questions > 0 else 0.0
+
+    # 3. Pass @ k
+    for k_val in [1, 4, 8, 16]:
+        passed_count = 0
+        for q_idx in range(num_questions):
+            actual_k = min(k_val, per_question_counts[q_idx])
+            k_correctness = per_question_correctness[q_idx][:actual_k]
+            if any(k_correctness):
+                passed_count += 1
+
+        results[f'pass_at_{k_val}'] = passed_count / num_questions if num_questions > 0 else 0.0
+
+    return results
+
+
+def print_all_metrics(results: Dict[str, Any], dataset_name: str = ""):
+    """Print all metrics in a formatted table."""
+    print(f"\n{'='*80}")
+    print(f"ALL METRICS EVALUATION RESULTS {f'({dataset_name})' if dataset_name else ''}")
+    print(f"{'='*80}")
+    print(f"Total questions: {results['num_questions']}")
+    print(f"Candidates per question: min={results['min_candidates']}, max={results['max_candidates']}")
+    print(f"{'='*80}")
+
+    print(f"\nGreedy Search:        {results['greedy']:.4f} ({results['greedy']*100:.2f}%)")
+
+    print(f"\n{'─'*80}")
+    print("Major Voting:")
+    for k in [4, 8, 16]:
+        key = f'major_voting_{k}'
+        if key in results:
+            print(f"  k={k:2d}:  {results[key]:.4f} ({results[key]*100:.2f}%)")
+
+    print(f"\n{'─'*80}")
+    print("Pass@k:")
+    for k in [1, 4, 8, 16]:
+        key = f'pass_at_{k}'
+        if key in results:
+            print(f"  k={k:2d}:  {results[key]:.4f} ({results[key]*100:.2f}%)")
+
+    print(f"{'='*80}\n")

@@ -1,482 +1,513 @@
 #!/usr/bin/env python3
 """
-Checkpoint Analysis Tools for SQL Self-Evolve.
+Analysis Tools for TTS² (Test-Time Scaling Text2SQL).
 
-This module provides tools for analyzing checkpoint data:
-1. CrossCompareAnalyzer: Compare false positives across models/methods
-2. SQLComplexityAnalyzer: Analyze SQL complexity using sqlglot
+This module provides tools for analyzing experimental results:
+1. MethodComparisonAnalyzer: Compare iteration vs lineage methods across datasets
+2. ConfidenceAnalyzer: Analyze confidence scoring and softmax selection issues
+3. CrossCompareAnalyzer: Compare false positives across models/methods
 
 Usage:
-    # Cross-model comparison
-    python -m debug.analysis compare \
-        --base-dir eval_tmp/inference/full/v3 \
-        --dataset bird \
-        --methods origin dapo drgrpo grpo
+    # Compare iteration vs lineage methods
+    python -m src.utils.eval.analysis compare-methods \
+        --base-dir eval_tmp/inference/limit200 \
+        --output table
 
-    # SQL complexity analysis
-    python -m debug.analysis complexity \
-        --checkpoint eval_tmp/inference/full/v3/qwen3-4b/origin/bird/M1/checkpoints/iter_0.pkl
+    # Analyze confidence distribution
+    python -m src.utils.eval.analysis confidence \
+        --checkpoint eval_tmp/inference/limit200/lineage/qwen3-4b/origin/bird/M1/checkpoints/iter_0.pkl
 """
 
 import pickle
 import json
 import os
-import sys
-import hashlib
+import csv
+import glob
 from collections import defaultdict, Counter
 from typing import Dict, List, Any, Optional, Tuple
 from datetime import datetime
 from pathlib import Path
 
-try:
-    import sqlglot
-    from sqlglot import exp
-    SQLGLOT_AVAILABLE = True
-except ImportError:
-    SQLGLOT_AVAILABLE = False
 
-# Global eval cache
-_eval_cache = {}
+# ==============================================================================
+# Method Comparison Analyzer (Iteration vs Lineage)
+# ==============================================================================
 
+class MethodComparisonAnalyzer:
+    """Compare iteration and lineage methods across datasets and models."""
 
-def _eval_sql_cached(pred_sql: str, gold_sql: str, db_path: str, timeout: int = 30) -> str:
-    """Evaluate SQL with caching."""
-    cache_key = hashlib.md5(f"{pred_sql}|{gold_sql}|{db_path}".encode()).hexdigest()
+    def __init__(self, base_dir: str = 'eval_tmp/inference/limit200'):
+        self.base_dir = Path(base_dir)
+        self.datasets = ['bird', 'spider-dev', 'spider-test']
+        self.methods = ['iteration', 'lineage']
 
-    if cache_key in _eval_cache:
-        return _eval_cache[cache_key]
+    def collect_greedy_results(self) -> Dict[str, Dict[str, Dict[str, float]]]:
+        """Collect greedy accuracy from all CSV files.
 
-    try:
-        from func_timeout import func_timeout, FunctionTimedOut
-        from utils.eval.sql_execution import eval_exec_match
+        Returns:
+            {method: {model: {dataset: greedy_accuracy}}}
+        """
+        results = defaultdict(lambda: defaultdict(dict))
 
-        result = func_timeout(
-            timeout=timeout,
-            func=eval_exec_match,
-            args=(db_path, pred_sql, gold_sql),
-            kwargs={'plug_value': False, 'keep_distinct': False, 'progress_bar_for_each_datapoint': False}
-        )
-        _eval_cache[cache_key] = result
-        return result
-    except Exception as e:
-        result = f'Error: {str(e)[:30]}'
-        _eval_cache[cache_key] = result
-        return result
+        for method in self.methods:
+            pattern = str(self.base_dir / method / '*/origin/*/grid_search_results.csv')
+            for csv_file in glob.glob(pattern):
+                path = Path(csv_file)
+                parts = path.parts
+                model = parts[-4]  # e.g., 'qwen3-4b'
+                dataset = parts[-2]  # e.g., 'bird'
+
+                try:
+                    with open(csv_file) as f:
+                        reader = list(csv.DictReader(f))
+                        if reader:
+                            greedy = float(reader[0].get('greedy', 0))
+                            results[method][model][dataset] = greedy
+                except Exception as e:
+                    print(f"Error reading {csv_file}: {e}")
+
+        return results
+
+    def generate_comparison_table(self, results: Dict = None) -> str:
+        """Generate a markdown table comparing methods."""
+        if results is None:
+            results = self.collect_greedy_results()
+
+        # Get all models
+        all_models = set()
+        for method in self.methods:
+            all_models.update(results[method].keys())
+        models = sorted(all_models)
+
+        # Build table
+        lines = []
+        lines.append("=" * 100)
+        lines.append("GREEDY ACCURACY COMPARISON: Iteration vs Lineage (limit=200)")
+        lines.append("=" * 100)
+        lines.append("")
+
+        # Table 1: Iteration results
+        lines.append("## Iteration Method")
+        lines.append("-" * 80)
+        header = f"{'Model':<15} | {'BIRD':<10} | {'Spider-Dev':<12} | {'Spider-Test':<12} | {'Avg':<8}"
+        lines.append(header)
+        lines.append("-" * 80)
+
+        iter_avgs = []
+        for model in models:
+            bird = results['iteration'].get(model, {}).get('bird', 0)
+            sdev = results['iteration'].get(model, {}).get('spider-dev', 0)
+            stest = results['iteration'].get(model, {}).get('spider-test', 0)
+            avg = (bird + sdev + stest) / 3 if all([bird, sdev, stest]) else 0
+            iter_avgs.append(avg)
+            lines.append(f"{model:<15} | {bird:<10.4f} | {sdev:<12.4f} | {stest:<12.4f} | {avg:<8.4f}")
+        lines.append("-" * 80)
+        lines.append("")
+
+        # Table 2: Lineage results
+        lines.append("## Lineage Method (Critic-guided)")
+        lines.append("-" * 80)
+        lines.append(header)
+        lines.append("-" * 80)
+
+        lineage_avgs = []
+        for model in models:
+            bird = results['lineage'].get(model, {}).get('bird', 0)
+            sdev = results['lineage'].get(model, {}).get('spider-dev', 0)
+            stest = results['lineage'].get(model, {}).get('spider-test', 0)
+            avg = (bird + sdev + stest) / 3 if all([bird, sdev, stest]) else 0
+            lineage_avgs.append(avg)
+            lines.append(f"{model:<15} | {bird:<10.4f} | {sdev:<12.4f} | {stest:<12.4f} | {avg:<8.4f}")
+        lines.append("-" * 80)
+        lines.append("")
+
+        # Table 3: Difference (Lineage - Iteration)
+        lines.append("## Difference (Lineage - Iteration)")
+        lines.append("-" * 80)
+        lines.append(header)
+        lines.append("-" * 80)
+
+        for i, model in enumerate(models):
+            bird_i = results['iteration'].get(model, {}).get('bird', 0)
+            sdev_i = results['iteration'].get(model, {}).get('spider-dev', 0)
+            stest_i = results['iteration'].get(model, {}).get('spider-test', 0)
+
+            bird_l = results['lineage'].get(model, {}).get('bird', 0)
+            sdev_l = results['lineage'].get(model, {}).get('spider-dev', 0)
+            stest_l = results['lineage'].get(model, {}).get('spider-test', 0)
+
+            d_bird = bird_l - bird_i
+            d_sdev = sdev_l - sdev_i
+            d_stest = stest_l - stest_i
+            d_avg = lineage_avgs[i] - iter_avgs[i]
+
+            # Color coding with + or -
+            def fmt(v):
+                if v > 0:
+                    return f"+{v:.4f}"
+                else:
+                    return f"{v:.4f}"
+
+            lines.append(f"{model:<15} | {fmt(d_bird):<10} | {fmt(d_sdev):<12} | {fmt(d_stest):<12} | {fmt(d_avg):<8}")
+
+        lines.append("-" * 80)
+        lines.append("")
+
+        # Summary statistics
+        lines.append("## Summary")
+        lines.append("-" * 80)
+
+        # Average across all models
+        for dataset in self.datasets:
+            iter_vals = [results['iteration'].get(m, {}).get(dataset, 0) for m in models if results['iteration'].get(m, {}).get(dataset)]
+            lin_vals = [results['lineage'].get(m, {}).get(dataset, 0) for m in models if results['lineage'].get(m, {}).get(dataset)]
+
+            iter_avg = sum(iter_vals) / len(iter_vals) if iter_vals else 0
+            lin_avg = sum(lin_vals) / len(lin_vals) if lin_vals else 0
+            diff = lin_avg - iter_avg
+
+            lines.append(f"{dataset:<15}: Iteration={iter_avg:.4f}, Lineage={lin_avg:.4f}, Δ={diff:+.4f}")
+
+        lines.append("")
+        lines.append("=" * 100)
+
+        return "\n".join(lines)
+
+    def print_table(self):
+        """Print the comparison table."""
+        print(self.generate_comparison_table())
 
 
 # ==============================================================================
-# SQL Complexity Analyzer
+# Confidence Analyzer (for debugging softmax selection issues)
 # ==============================================================================
 
-def analyze_sql_complexity(sql: str) -> Dict[str, Any]:
-    """Analyze SQL complexity using sqlglot."""
-    if not SQLGLOT_AVAILABLE:
-        return {'error': 'sqlglot not installed'}
+class ConfidenceAnalyzer:
+    """Analyze confidence scoring and selection issues in lineage method."""
 
-    if not sql or not sql.strip():
-        return {'error': 'empty_sql'}
+    def __init__(self, checkpoint_path: str):
+        self.checkpoint_path = checkpoint_path
+        self.problems = self._load_checkpoint()
 
-    sql_clean = sql.strip()
-    if sql_clean.startswith('--'):
-        lines = sql_clean.split('\n')
-        sql_clean = '\n'.join(l for l in lines if not l.strip().startswith('--'))
-    if sql_clean.startswith('/*'):
-        end = sql_clean.find('*/')
-        if end > 0:
-            sql_clean = sql_clean[end+2:].strip()
+    def _load_checkpoint(self) -> List[Dict]:
+        """Load checkpoint data."""
+        with open(self.checkpoint_path, 'rb') as f:
+            return pickle.load(f)
 
-    try:
-        parsed = sqlglot.parse_one(sql_clean, error_level=sqlglot.ErrorLevel.IGNORE)
-    except Exception as e:
-        return {'error': f'parse_error: {str(e)[:50]}'}
+    def analyze_confidence_distribution(self) -> Dict[str, Any]:
+        """Analyze the distribution of confidence scores."""
+        all_confidences = []
+        high_conf_count = 0
+        low_conf_count = 0
+        none_target_count = 0
+        mutation_target_count = 0
 
-    if parsed is None:
-        return {'error': 'parse_failed'}
+        target_distribution = Counter()
 
-    metrics = {
-        'tables': [], 'num_tables': 0,
-        'joins': [], 'num_joins': 0, 'join_types': [],
-        'aggregations': [], 'num_aggregations': 0,
-        'where_conditions': 0, 'having_conditions': 0,
-        'group_by_cols': 0, 'order_by_cols': 0,
-        'subqueries': 0, 'distinct': False, 'limit': False, 'union': False,
-    }
-
-    for table in parsed.find_all(exp.Table):
-        if table.name:
-            metrics['tables'].append(table.name)
-    metrics['num_tables'] = len(set(metrics['tables']))
-
-    for join in parsed.find_all(exp.Join):
-        join_type = 'INNER'
-        if join.args.get('kind'):
-            join_type = join.args['kind'].upper()
-        elif join.args.get('side'):
-            join_type = f"{join.args['side'].upper()} JOIN"
-        metrics['joins'].append(join_type)
-        metrics['join_types'].append(join_type)
-    metrics['num_joins'] = len(metrics['joins'])
-
-    agg_types = (exp.Count, exp.Sum, exp.Avg, exp.Max, exp.Min)
-    for agg in parsed.find_all(agg_types):
-        metrics['aggregations'].append(type(agg).__name__.upper())
-    metrics['num_aggregations'] = len(metrics['aggregations'])
-
-    for where in parsed.find_all(exp.Where):
-        metrics['where_conditions'] = 1 + len(list(where.find_all(exp.And))) + len(list(where.find_all(exp.Or)))
-
-    for having in parsed.find_all(exp.Having):
-        metrics['having_conditions'] = 1 + len(list(having.find_all(exp.And))) + len(list(having.find_all(exp.Or)))
-
-    for group in parsed.find_all(exp.Group):
-        metrics['group_by_cols'] = len(list(group.find_all(exp.Column)))
-
-    for order in parsed.find_all(exp.Order):
-        metrics['order_by_cols'] = len(list(order.find_all(exp.Ordered)))
-
-    metrics['subqueries'] = len(list(parsed.find_all(exp.Subquery)))
-    metrics['distinct'] = len(list(parsed.find_all(exp.Distinct))) > 0
-    metrics['limit'] = parsed.find(exp.Limit) is not None
-    metrics['union'] = len(list(parsed.find_all(exp.Union))) > 0
-
-    return metrics
-
-
-def compare_complexity(gold_metrics: Dict, pred_metrics: Dict) -> Dict[str, Any]:
-    """Compare gold and pred SQL complexity."""
-    if 'error' in gold_metrics or 'error' in pred_metrics:
-        return {'gold_error': gold_metrics.get('error'), 'pred_error': pred_metrics.get('error')}
-
-    return {
-        'table_diff': pred_metrics['num_tables'] - gold_metrics['num_tables'],
-        'join_diff': pred_metrics['num_joins'] - gold_metrics['num_joins'],
-        'agg_diff': pred_metrics['num_aggregations'] - gold_metrics['num_aggregations'],
-        'missing_join': gold_metrics['num_joins'] > 0 and pred_metrics['num_joins'] == 0,
-        'extra_join': gold_metrics['num_joins'] == 0 and pred_metrics['num_joins'] > 0,
-        'agg_type_mismatch': set(gold_metrics['aggregations']) != set(pred_metrics['aggregations']),
-        'missing_where': gold_metrics['where_conditions'] > 0 and pred_metrics['where_conditions'] == 0,
-        'missing_group_by': gold_metrics['group_by_cols'] > 0 and pred_metrics['group_by_cols'] == 0,
-    }
-
-
-# ==============================================================================
-# Cross Compare Analyzer
-# ==============================================================================
-
-class CrossCompareAnalyzer:
-    """Compare verifier false positives across models, methods, and algorithms."""
-
-    def __init__(self, base_dir: str = 'eval_tmp/inference', eval_timeout: int = 30):
-        self.base_dir = base_dir
-        self.eval_timeout = eval_timeout
-        self._checkpoint_cache = {}
-
-    def discover_checkpoints(
-        self,
-        dataset: str = 'bird',
-        models: List[str] = None,
-        methods: List[str] = None,
-        iteration: int = 0,
-        M: int = 1,
-    ) -> Dict[str, str]:
-        """Discover all available checkpoints for a dataset."""
-        checkpoints = {}
-        base = Path(self.base_dir)
-
-        if not base.exists():
-            return checkpoints
-
-        for model_dir in base.iterdir():
-            if not model_dir.is_dir():
-                continue
-            model = model_dir.name
-            if models and model not in models:
-                continue
-
-            for method_dir in model_dir.iterdir():
-                if not method_dir.is_dir():
-                    continue
-                method = method_dir.name
-                if methods and method not in methods:
-                    continue
-
-                dataset_dir = method_dir / dataset
-                if not dataset_dir.exists():
-                    continue
-
-                m_dir = dataset_dir / f'M{M}'
-                if not m_dir.exists():
-                    # Try without M directory (sharded structure)
-                    ckpt_path = dataset_dir / 'checkpoints' / f'iter_{iteration}.pkl'
-                    if ckpt_path.exists():
-                        config_name = f"{model}/{method}"
-                        checkpoints[config_name] = str(ckpt_path)
-                    continue
-
-                ckpt_path = m_dir / 'checkpoints' / f'iter_{iteration}.pkl'
-                if ckpt_path.exists():
-                    config_name = f"{model}/{method}"
-                    checkpoints[config_name] = str(ckpt_path)
-
-        return checkpoints
-
-    def load_checkpoint(self, path: str) -> List[Dict]:
-        """Load checkpoint with caching."""
-        if path in self._checkpoint_cache:
-            return self._checkpoint_cache[path]
-
-        with open(path, 'rb') as f:
-            data = pickle.load(f)
-
-        self._checkpoint_cache[path] = data
-        return data
-
-    def analyze_single_checkpoint(
-        self,
-        checkpoint_path: str,
-        confidence_threshold: float = 8.0,
-        evaluate_correctness: bool = True,
-        top_k: int = 1,
-    ) -> Dict:
-        """Analyze a single checkpoint for false positives."""
-        problems = self.load_checkpoint(checkpoint_path)
-
-        result = {
-            'path': checkpoint_path,
-            'num_problems': len(problems),
-            'false_positive_indices': set(),
-            'high_conf_correct_indices': set(),
-            'per_problem': {},
-        }
-
-        for prob_idx, problem in enumerate(problems):
+        for problem in self.problems:
             pool = problem.get('pool')
             if not pool:
                 continue
 
             candidates = pool.candidates if hasattr(pool, 'candidates') else []
-            gold_sql = problem.get('gold_sql', '')
-            db_path = problem.get('db_path', '')
 
-            sorted_cands = sorted(candidates, key=lambda x: x.get('confidence', 0), reverse=True)
-            top_cands = sorted_cands[:top_k]
+            for cand in candidates:
+                conf = cand.get('confidence', 0)
+                next_target = cand.get('next_target', 'UNKNOWN')
 
-            for cand in top_cands:
-                confidence = cand.get('confidence', 0)
-                next_target = cand.get('next_target')
-                pred_sql = cand.get('sql', '')
+                all_confidences.append(conf)
+                target_distribution[next_target] += 1
 
-                if next_target == 'NONE' and confidence >= confidence_threshold:
-                    is_correct = None
-                    if evaluate_correctness and pred_sql and gold_sql and db_path:
-                        exec_result = _eval_sql_cached(pred_sql, gold_sql, db_path, self.eval_timeout)
-                        is_correct = exec_result == 'Match'
+                if conf >= 8.0:
+                    high_conf_count += 1
+                elif conf < 5.0:
+                    low_conf_count += 1
 
-                    if is_correct is False:
-                        result['false_positive_indices'].add(prob_idx)
-                    elif is_correct is True:
-                        result['high_conf_correct_indices'].add(prob_idx)
+                if next_target == 'NONE':
+                    none_target_count += 1
+                elif next_target and next_target not in ['UNKNOWN', None]:
+                    mutation_target_count += 1
 
-            result['per_problem'][prob_idx] = {
-                'question': problem.get('question', problem.get('orig_prompt', ''))[:200],
-                'gold_sql': gold_sql[:200],
-            }
+        # Compute statistics
+        if all_confidences:
+            avg_conf = sum(all_confidences) / len(all_confidences)
+            sorted_conf = sorted(all_confidences)
+            median_conf = sorted_conf[len(sorted_conf) // 2]
+            min_conf = min(all_confidences)
+            max_conf = max(all_confidences)
+        else:
+            avg_conf = median_conf = min_conf = max_conf = 0
 
-        return result
-
-    def cross_compare(
-        self,
-        checkpoints: Dict[str, str],
-        confidence_threshold: float = 8.0,
-        evaluate_correctness: bool = True,
-        top_k: int = 1,
-    ) -> Dict:
-        """Compare false positives across multiple checkpoints."""
-        print(f"Analyzing {len(checkpoints)} checkpoints (top-{top_k} per problem)...")
-
-        analyses = {}
-        for i, (config_name, ckpt_path) in enumerate(checkpoints.items()):
-            print(f"  [{i+1}/{len(checkpoints)}] Analyzing {config_name}...")
-            analyses[config_name] = self.analyze_single_checkpoint(
-                ckpt_path, confidence_threshold, evaluate_correctness, top_k
-            )
-
-        report = {
-            'timestamp': datetime.now().isoformat(),
-            'num_checkpoints': len(checkpoints),
-            'configs': list(checkpoints.keys()),
-            'confidence_threshold': confidence_threshold,
-            'per_config_stats': {},
-            'always_fp': [],
-            'sometimes_fp': {},
+        return {
+            'total_candidates': len(all_confidences),
+            'avg_confidence': avg_conf,
+            'median_confidence': median_conf,
+            'min_confidence': min_conf,
+            'max_confidence': max_conf,
+            'high_confidence_count': high_conf_count,
+            'low_confidence_count': low_conf_count,
+            'none_target_count': none_target_count,
+            'mutation_target_count': mutation_target_count,
+            'target_distribution': dict(target_distribution),
         }
 
-        for config_name, analysis in analyses.items():
-            fp_count = len(analysis['false_positive_indices'])
-            correct_count = len(analysis['high_conf_correct_indices'])
-            total_high_conf = fp_count + correct_count
+    def analyze_selection_issues(self) -> Dict[str, Any]:
+        """Analyze issues with confidence-based selection."""
+        issues = {
+            'problems_with_zero_conf': 0,
+            'problems_all_none_target': 0,
+            'high_conf_wrong': 0,  # Would need gold SQL to verify
+            'confidence_ties': 0,
+        }
 
-            report['per_config_stats'][config_name] = {
-                'num_problems': analysis['num_problems'],
-                'false_positives': fp_count,
-                'high_conf_correct': correct_count,
-                'fp_rate': fp_count / total_high_conf if total_high_conf > 0 else 0,
-            }
+        for prob_idx, problem in enumerate(self.problems):
+            pool = problem.get('pool')
+            if not pool:
+                continue
 
-        num_problems = analyses[list(checkpoints.keys())[0]]['num_problems']
-        for prob_idx in range(num_problems):
-            fp_configs = [c for c, a in analyses.items() if prob_idx in a['false_positive_indices']]
-            if len(fp_configs) == len(checkpoints):
-                report['always_fp'].append(prob_idx)
-            elif fp_configs:
-                report['sometimes_fp'][prob_idx] = fp_configs
+            candidates = pool.candidates if hasattr(pool, 'candidates') else []
+            if not candidates:
+                continue
 
-        return report
+            confidences = [c.get('confidence', 0) for c in candidates]
+            targets = [c.get('next_target') for c in candidates]
 
-    def print_report(self, report: Dict):
-        """Print comparison report."""
-        print("\n" + "=" * 80)
-        print("CROSS-MODEL/METHOD FALSE POSITIVE COMPARISON")
+            # Check for all-zero confidence
+            if all(c == 0 for c in confidences):
+                issues['problems_with_zero_conf'] += 1
+
+            # Check for all NONE targets
+            if all(t == 'NONE' or t is None for t in targets):
+                issues['problems_all_none_target'] += 1
+
+            # Check for confidence ties
+            max_conf = max(confidences)
+            if confidences.count(max_conf) > 1:
+                issues['confidence_ties'] += 1
+
+        issues['total_problems'] = len(self.problems)
+        return issues
+
+    def print_report(self):
+        """Print a comprehensive confidence analysis report."""
         print("=" * 80)
-
-        print(f"\n[Per-Config Statistics]")
-        print(f"  {'Config':<30} | {'FP':>4} | {'Correct':>7} | {'FP Rate':>8}")
-        print(f"  {'-'*30}-+-{'-'*4}-+-{'-'*7}-+-{'-'*8}")
-
-        for config, stats in sorted(report['per_config_stats'].items()):
-            fp = stats['false_positives']
-            correct = stats['high_conf_correct']
-            rate = stats['fp_rate'] * 100
-            print(f"  {config:<30} | {fp:>4} | {correct:>7} | {rate:>7.1f}%")
-
-        print(f"\n[Problem Categories]")
-        print(f"  Always FP (hard problems): {len(report['always_fp'])}")
-        print(f"  Sometimes FP: {len(report['sometimes_fp'])}")
+        print("CONFIDENCE ANALYSIS REPORT")
         print("=" * 80)
+        print(f"Checkpoint: {self.checkpoint_path}")
+        print()
 
-    def save_report(self, report: Dict, output_path: str = None):
-        """Save report to JSON."""
-        if output_path is None:
-            os.makedirs('logs/analysis', exist_ok=True)
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            output_path = f'logs/analysis/cross_compare_{timestamp}.json'
+        dist = self.analyze_confidence_distribution()
+        print("[Confidence Distribution]")
+        print(f"  Total candidates: {dist['total_candidates']}")
+        print(f"  Average confidence: {dist['avg_confidence']:.2f}")
+        print(f"  Median confidence: {dist['median_confidence']:.2f}")
+        print(f"  Range: [{dist['min_confidence']:.2f}, {dist['max_confidence']:.2f}]")
+        print(f"  High confidence (>=8): {dist['high_confidence_count']}")
+        print(f"  Low confidence (<5): {dist['low_confidence_count']}")
+        print()
 
-        report_json = json.loads(json.dumps(report, default=lambda x: list(x) if isinstance(x, set) else str(x)))
+        print("[Target Distribution]")
+        for target, count in sorted(dist['target_distribution'].items(), key=lambda x: -x[1]):
+            print(f"  {target}: {count}")
+        print()
 
-        with open(output_path, 'w', encoding='utf-8') as f:
-            json.dump(report_json, f, indent=2, ensure_ascii=False)
+        issues = self.analyze_selection_issues()
+        print("[Selection Issues]")
+        print(f"  Total problems: {issues['total_problems']}")
+        print(f"  Problems with all-zero confidence: {issues['problems_with_zero_conf']}")
+        print(f"  Problems with all NONE targets: {issues['problems_all_none_target']}")
+        print(f"  Problems with confidence ties: {issues['confidence_ties']}")
+        print()
 
-        print(f"\nReport saved to: {output_path}")
-        return output_path
+        # Key insight: normalization issues
+        if dist['avg_confidence'] < 5:
+            print("[WARNING] Low average confidence - may indicate normalization issues")
+        if issues['problems_with_zero_conf'] > issues['total_problems'] * 0.3:
+            print("[WARNING] Many problems have all-zero confidence - softmax selection will fail")
+
+        print("=" * 80)
 
 
 # ==============================================================================
 # CLI
 # ==============================================================================
 
-def cmd_compare(args):
-    """Cross-compare checkpoints."""
-    analyzer = CrossCompareAnalyzer(base_dir=args.base_dir)
-
-    checkpoints = analyzer.discover_checkpoints(
-        dataset=args.dataset,
-        models=args.models,
-        methods=args.methods,
-        iteration=args.iteration,
-        M=args.M,
-    )
-
-    if not checkpoints:
-        print(f"No checkpoints found in {args.base_dir} for dataset={args.dataset}")
-        return
-
-    print(f"Found {len(checkpoints)} checkpoints:")
-    for name in sorted(checkpoints.keys()):
-        print(f"  - {name}")
-
-    report = analyzer.cross_compare(
-        checkpoints,
-        confidence_threshold=args.confidence,
-        evaluate_correctness=not args.no_eval,
-        top_k=args.top_k,
-    )
-
-    analyzer.print_report(report)
+def cmd_compare_methods(args):
+    """Compare iteration vs lineage methods."""
+    analyzer = MethodComparisonAnalyzer(base_dir=args.base_dir)
+    analyzer.print_table()
 
     if args.output:
-        analyzer.save_report(report, args.output)
-    else:
-        analyzer.save_report(report)
+        table = analyzer.generate_comparison_table()
+        with open(args.output, 'w') as f:
+            f.write(table)
+        print(f"\nTable saved to: {args.output}")
 
 
-def cmd_complexity(args):
-    """Analyze SQL complexity from checkpoint."""
-    if not SQLGLOT_AVAILABLE:
-        print("Error: sqlglot not installed. Run: pip install sqlglot")
-        return
+def cmd_generate_tables(args):
+    """Generate tables for each M and T combination."""
+    base_dir = Path(args.base_dir)
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
 
-    with open(args.checkpoint, 'rb') as f:
-        problems = pickle.load(f)
+    methods = ['iteration', 'lineage']
+    datasets = ['bird', 'spider-dev', 'spider-test']
+    M_values = [1, 2, 4]
+    T_values = [1, 2, 3, 4]
 
-    print(f"Loaded {len(problems)} problems from {args.checkpoint}")
+    def fmt_delta(v):
+        if v > 0:
+            return f"+{v:.2f}"
+        elif v < 0:
+            return f"{v:.2f}"
+        else:
+            return "0.00"
 
-    stats = {'total': 0, 'patterns': Counter()}
+    def collect_mt_results(M: int, T: int) -> Dict[str, Dict[str, Dict[str, float]]]:
+        """Collect results for specific M and T values.
+        Returns: {method: {model: {dataset: value}}}
+        """
+        results = defaultdict(lambda: defaultdict(dict))
 
-    for prob_idx, problem in enumerate(problems[:args.limit] if args.limit else problems):
-        gold_sql = problem.get('gold_sql', '')
-        gold_metrics = analyze_sql_complexity(gold_sql)
+        for method in methods:
+            pattern = str(base_dir / method / '*/origin/*/grid_search_results.csv')
+            for csv_file in glob.glob(pattern):
+                path = Path(csv_file)
+                parts = path.parts
+                model = parts[-4]
+                dataset = parts[-2]
 
-        pool = problem.get('pool')
-        if not pool:
-            continue
+                try:
+                    with open(csv_file) as f:
+                        reader = list(csv.DictReader(f))
+                        for row in reader:
+                            if int(row['M']) == M and int(row['T']) == T:
+                                # Use maj@16 as the metric (or greedy if T=1, M=1)
+                                val = row.get('maj@16', 'N/A')
+                                if val == 'N/A':
+                                    val = row.get('maj@8', 'N/A')
+                                if val == 'N/A':
+                                    val = row.get('maj@4', 'N/A')
+                                if val == 'N/A':
+                                    val = row.get('greedy', '0')
+                                results[method][model][dataset] = float(val)
+                                break
+                except Exception as e:
+                    print(f"Error reading {csv_file}: {e}")
 
-        candidates = pool.candidates if hasattr(pool, 'candidates') else []
-        for cand in candidates[:1]:  # Top candidate
-            pred_sql = cand.get('sql', '')
-            pred_metrics = analyze_sql_complexity(pred_sql)
-            diff = compare_complexity(gold_metrics, pred_metrics)
+        return results
 
-            for key in ['missing_join', 'extra_join', 'agg_type_mismatch', 'missing_where', 'missing_group_by']:
-                if diff.get(key):
-                    stats['patterns'][key] += 1
+    def generate_table(M: int, T: int, results: Dict) -> str:
+        """Generate table for specific M and T."""
+        all_models = set()
+        for method in methods:
+            all_models.update(results[method].keys())
+        models = sorted(all_models)
 
-            stats['total'] += 1
+        lines = []
+        lines.append("=" * 120)
+        lines.append(f"ITERATION vs LINEAGE (M={M}, T={T}, limit=200)")
+        lines.append("=" * 120)
+        lines.append("")
+        lines.append(f"{'Model':<15} | {'BIRD':<28} | {'Spider-Dev':<28} | {'Spider-Test':<28}")
+        lines.append(f"{'':<15} | {'Iter':<8} {'Lin':<8} {'Δ':<10} | {'Iter':<8} {'Lin':<8} {'Δ':<10} | {'Iter':<8} {'Lin':<8} {'Δ':<10}")
+        lines.append("-" * 120)
 
-    print(f"\n[Complexity Patterns] (from {stats['total']} samples)")
-    for pattern, count in stats['patterns'].most_common():
-        print(f"  {pattern}: {count}")
+        for model in models:
+            bird_i = results['iteration'].get(model, {}).get('bird', 0) * 100
+            bird_l = results['lineage'].get(model, {}).get('bird', 0) * 100
+            sdev_i = results['iteration'].get(model, {}).get('spider-dev', 0) * 100
+            sdev_l = results['lineage'].get(model, {}).get('spider-dev', 0) * 100
+            stest_i = results['iteration'].get(model, {}).get('spider-test', 0) * 100
+            stest_l = results['lineage'].get(model, {}).get('spider-test', 0) * 100
+
+            lines.append(f"{model:<15} | {bird_i:<8.2f} {bird_l:<8.2f} {fmt_delta(bird_l - bird_i):<10} | "
+                         f"{sdev_i:<8.2f} {sdev_l:<8.2f} {fmt_delta(sdev_l - sdev_i):<10} | "
+                         f"{stest_i:<8.2f} {stest_l:<8.2f} {fmt_delta(stest_l - stest_i):<10}")
+
+        lines.append("-" * 120)
+
+        # AVG row
+        def calc_avg(method, dataset):
+            vals = [results[method].get(m, {}).get(dataset, 0) for m in models if results[method].get(m, ).get(dataset)]
+            return sum(vals) / len(vals) * 100 if vals else 0
+
+        bird_i_avg, bird_l_avg = calc_avg('iteration', 'bird'), calc_avg('lineage', 'bird')
+        sdev_i_avg, sdev_l_avg = calc_avg('iteration', 'spider-dev'), calc_avg('lineage', 'spider-dev')
+        stest_i_avg, stest_l_avg = calc_avg('iteration', 'spider-test'), calc_avg('lineage', 'spider-test')
+
+        lines.append(f"{'AVG':<15} | {bird_i_avg:<8.2f} {bird_l_avg:<8.2f} {fmt_delta(bird_l_avg - bird_i_avg):<10} | "
+                     f"{sdev_i_avg:<8.2f} {sdev_l_avg:<8.2f} {fmt_delta(sdev_l_avg - sdev_i_avg):<10} | "
+                     f"{stest_i_avg:<8.2f} {stest_l_avg:<8.2f} {fmt_delta(stest_l_avg - stest_i_avg):<10}")
+        lines.append("=" * 120)
+
+        return "\n".join(lines)
+
+    # Generate 3 files (one per M value), each containing T=1,2,3,4 tables
+    for M in M_values:
+        all_tables = []
+        for T in T_values:
+            results = collect_mt_results(M, T)
+            table = generate_table(M, T, results)
+            all_tables.append(table)
+
+        output_file = output_dir / f"M{M}.txt"
+        content = "\n\n".join(all_tables)
+        with open(output_file, 'w') as f:
+            f.write(content)
+        print(f"Saved: {output_file}")
+
+    # Generate 4 files (one per T value), each containing M=1,2,4 tables
+    for T in T_values:
+        all_tables = []
+        for M in M_values:
+            results = collect_mt_results(M, T)
+            table = generate_table(M, T, results)
+            all_tables.append(table)
+
+        output_file = output_dir / f"T{T}.txt"
+        content = "\n\n".join(all_tables)
+        with open(output_file, 'w') as f:
+            f.write(content)
+        print(f"Saved: {output_file}")
+
+
+def cmd_confidence(args):
+    """Analyze confidence scoring."""
+    analyzer = ConfidenceAnalyzer(checkpoint_path=args.checkpoint)
+    analyzer.print_report()
 
 
 def main():
     import argparse
-    parser = argparse.ArgumentParser(description='Checkpoint Analysis Tools')
+    parser = argparse.ArgumentParser(description='TTS² Analysis Tools')
     subparsers = parser.add_subparsers(dest='command', help='Command to run')
 
-    # Compare command
-    compare_parser = subparsers.add_parser('compare', help='Cross-compare checkpoints')
-    compare_parser.add_argument('--base-dir', type=str, default='eval_tmp/inference/full/v3',
-                               help='Base directory for checkpoints')
-    compare_parser.add_argument('--dataset', type=str, default='bird', help='Dataset (bird/spider)')
-    compare_parser.add_argument('--models', nargs='+', default=None, help='Filter by models')
-    compare_parser.add_argument('--methods', nargs='+', default=None, help='Filter by methods (origin/dapo/drgrpo/grpo)')
-    compare_parser.add_argument('--iteration', type=int, default=0, help='Iteration to analyze')
-    compare_parser.add_argument('--M', type=int, default=1, help='M value')
-    compare_parser.add_argument('--confidence', type=float, default=8.0, help='Confidence threshold')
-    compare_parser.add_argument('--top-k', type=int, default=1, help='Top-k candidates to check')
-    compare_parser.add_argument('--no-eval', action='store_true', help='Skip SQL evaluation')
-    compare_parser.add_argument('--output', type=str, help='Output JSON file')
+    # compare-methods command
+    cmp_parser = subparsers.add_parser('compare-methods', help='Compare iteration vs lineage methods')
+    cmp_parser.add_argument('--base-dir', type=str, default='eval_tmp/inference/limit200',
+                           help='Base directory for results')
+    cmp_parser.add_argument('--output', type=str, help='Output file for table')
 
-    # Complexity command
-    complexity_parser = subparsers.add_parser('complexity', help='Analyze SQL complexity')
-    complexity_parser.add_argument('--checkpoint', type=str, required=True, help='Checkpoint file')
-    complexity_parser.add_argument('--limit', type=int, default=None, help='Limit problems to analyze')
+    # generate-tables command
+    gen_parser = subparsers.add_parser('generate-tables', help='Generate separate tables for each method')
+    gen_parser.add_argument('--base-dir', type=str, default='eval_tmp/inference/limit200',
+                           help='Base directory for results')
+    gen_parser.add_argument('--output-dir', type=str, required=True,
+                           help='Output directory for tables')
+
+    # confidence command
+    conf_parser = subparsers.add_parser('confidence', help='Analyze confidence scoring')
+    conf_parser.add_argument('--checkpoint', type=str, required=True, help='Checkpoint file')
 
     args = parser.parse_args()
 
-    if args.command == 'compare':
-        cmd_compare(args)
-    elif args.command == 'complexity':
-        cmd_complexity(args)
+    if args.command == 'compare-methods':
+        cmd_compare_methods(args)
+    elif args.command == 'generate-tables':
+        cmd_generate_tables(args)
+    elif args.command == 'confidence':
+        cmd_confidence(args)
     else:
         parser.print_help()
 

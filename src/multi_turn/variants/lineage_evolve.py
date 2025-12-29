@@ -8,11 +8,11 @@ the full lineage of candidates with critic feedback.
 Key Architecture:
 - Two unified operators:
   1. Execute: Generate → SQL extraction → Execute → Add to pool
-  2. ScoreAndTarget: LLM scoring + mutation target selection (one vLLM call)
+  2. Critic: LLM scoring + mutation target selection (one vLLM call)
 
 Flow:
-- Round 0: Elicit → Execute → ScoreAndTarget
-- Round 1+: Mutate (using targets from previous round) → Execute → ScoreAndTarget
+- Round 0: Elicit → Execute → Critic
+- Round 1+: Mutate (using targets from previous round) → Execute → Critic
 
 Key Differences from Iteration-Evolve:
 - Uses LLM critic for confidence scoring (0-10 scale)
@@ -30,7 +30,7 @@ import os
 import sys
 import yaml
 import random
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Optional
 
 # Add parent directories to path for imports
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
@@ -52,15 +52,17 @@ CONFIDENCE_WEIGHTS = {
 assert abs(sum(CONFIDENCE_WEIGHTS.values()) - 1.0) < 1e-6, \
     f"Confidence weights must sum to 1.0, got {sum(CONFIDENCE_WEIGHTS.values())}"
 
-from multi_turn.prompt import build_elicit_prompt
+from multi_turn.prompt import build_elicit_prompt  # Elicit prompt: initial SQL generation (Round 0)
 from multi_turn.prompt.lineage_prompts import (
-    aggregated_mutation,
-    score_and_target,
-    MUTATION_TARGETS,
+    aggregated_mutation,  # Aggregate prompt: mutation with multiple candidates (Round 1+)
+    score_and_target,     # Critic prompt: LLM scoring + target selection
 )
-from utils.parser.llm import parse_score_and_target
 from multi_turn.base.base_evolve import BaseSelfEvolve
 from multi_turn.base.candidate_pool import ProblemState
+from multi_turn.base.early_stop import EarlyStopPolicy
+from multi_turn.base.batched_evolve_pipeline import PipelineMixin
+from multi_turn.base.candidate_executor import execute_to_pool
+from multi_turn.op import critic, run_overgen
 
 
 def _load_config():
@@ -74,9 +76,13 @@ def _load_config():
 _CONFIG = _load_config()
 
 
-class LineageEvolve(BaseSelfEvolve):
+class LineageEvolve(BaseSelfEvolve, PipelineMixin):
     """
     Lineage-based Self-Evolve with LLM critic scoring.
+
+    Inherits from:
+    - BaseSelfEvolve: Core evolution logic
+    - PipelineMixin: Mini-batch pipeline for CPU-GPU overlap
     """
 
     def __init__(
@@ -89,29 +95,33 @@ class LineageEvolve(BaseSelfEvolve):
         use_verifier: bool = True,
         verifier_temperature: float = None,
         verifier_max_tokens: int = None,
-        # Temperature control
-        first_round_temperature: float = None,
         # Consistency check
         consistency_threshold: float = None,
         valid_ratio_threshold: float = None,
         skip_evolve_if_consistent: bool = True,
-        # Execution
-        exec_timeout: float = None,
         # Evolution strategy
         force_evolve: bool = False,
         none_supplement_ratio: float = 0.5,  # Supplement with NONE candidates when target group is small
         max_candidates_per_target: int = 4,  # Max candidates per target group in aggregated prompt
         # Over-sampling strategy
         rollout_multiplier: int = 1,
-        # Score decay
+        # Score computation
         gamma: float = 0.9,
+        consistency_weight: float = 0.6,  # Bonus for result consistency (increased from 0.5)
+        # Mini-batch pipeline
+        batch_size: int = -1,  # -1 = all at once (original), >0 = mini-batch pipeline
+        min_active_ratio: float = 0.1,  # Skip mutation if active problems ratio < threshold
+        # Verification SQL (auxiliary SQL for multi-hop reasoning)
+        use_verification: bool = False,  # Generate auxiliary verification SQLs
+        verification_top_k: int = 4,  # Number of top candidates to verify
+        verification_temperature: float = 0.3,  # Temperature for verification generation
         # Debug mode
         debug: bool = False,
         debug_log_dir: str = 'logs/debug',
         **kwargs
     ):
         """
-        Initialize hybrid self-evolve (V3).
+        Initialize lineage self-evolve.
 
         Args:
             model_name: Model path for generator (elicit/mutation)
@@ -120,16 +130,20 @@ class LineageEvolve(BaseSelfEvolve):
             use_verifier: Use LLM verifier for confidence scoring
             verifier_temperature: Temperature for verifier generation (default from config)
             verifier_max_tokens: Max tokens for verifier response (default from config)
-            first_round_temperature: Temperature for round 0 (None = use default)
             consistency_threshold: Min result consistency to skip evolution (default from config)
             valid_ratio_threshold: Min ratio of syntax-valid candidates (default from config)
             skip_evolve_if_consistent: Skip evolution for consistent problems
-            exec_timeout: SQL execution timeout (default from config)
             force_evolve: Force evolution even when LLM selects NONE (use GENERAL target)
             none_supplement_ratio: Ratio of NONE candidates to supplement small target groups
             max_candidates_per_target: Max candidates per target group in aggregated prompt
             rollout_multiplier: Generate N*K candidates when valid <= K//2 (default 1 = no over-sampling)
             gamma: Decay factor for temporal score discount (0 < gamma <= 1, default 0.9)
+            consistency_weight: Bonus weight for result consistency (default 0.5)
+            batch_size: Mini-batch size for pipeline (-1 = all at once, >0 = mini-batch)
+            min_active_ratio: Skip mutation if active problems ratio < threshold (default 0.1)
+            use_verification: Generate auxiliary verification SQLs for multi-hop reasoning
+            verification_top_k: Number of top candidates to verify per problem (default 4)
+            verification_temperature: Temperature for verification SQL generation (default 0.3)
             debug: Enable on-the-fly debug detection of high-confidence wrong predictions
             debug_log_dir: Directory for debug logs
             **kwargs: Additional args
@@ -142,31 +156,50 @@ class LineageEvolve(BaseSelfEvolve):
         self.use_dual_model = critic_model_name is not None and critic_model_name != model_name
         self.critic_llm = None  # Will be initialized in setup()
 
+        # Verification SQL settings
+        self.use_verification = use_verification
+        self.verification_top_k = verification_top_k
+        self.verification_temperature = verification_temperature
+        # Cache for verification results (shared across rounds)
+        self._verification_cache = {}  # sql_hash -> verification results
+
         # Load defaults from config
         verifier_cfg = _CONFIG.get('verifier', {})
         consistency_cfg = _CONFIG.get('consistency', {})
-        sql_exec_cfg = _CONFIG.get('sql_execution', {})
 
         self.use_verifier = use_verifier
         self.verifier_temperature = verifier_temperature or verifier_cfg.get('temperature', 0.1)
         self.verifier_max_tokens = verifier_max_tokens or verifier_cfg.get('max_tokens', 1024)
-        self.first_round_temperature = first_round_temperature
         self.consistency_threshold = consistency_threshold or consistency_cfg.get('consistency_threshold', 0.9)
         self.valid_ratio_threshold = valid_ratio_threshold or consistency_cfg.get('valid_ratio_threshold', 0.9)
         self.skip_evolve_if_consistent = skip_evolve_if_consistent
-        self.exec_timeout = exec_timeout or sql_exec_cfg.get('timeout', 30.0)
         self.force_evolve = force_evolve
         self.none_supplement_ratio = none_supplement_ratio
         self.max_candidates_per_target = max_candidates_per_target
         self.rollout_multiplier = rollout_multiplier
         self.gamma = gamma
+        self.consistency_weight = consistency_weight
+        self.batch_size = batch_size
+        self.min_active_ratio = min_active_ratio
 
         # Debug mode
         self.debug = debug
         self.debug_log_dir = debug_log_dir
-        self.debug_config = {}  # Will be set in evolve_loop
-        self.debugger = None
-        # Debugger initialization is deferred to evolve_loop when we have dataset info
+        self.debug_config = {}
+
+        # Early stop policy (unified 3-level stopping)
+        self.early_stop_policy = EarlyStopPolicy(
+            # Level 1: Candidate
+            candidate_conf_threshold=10.0,
+            candidate_stop_on_none=True,
+            # Level 2: Problem (relaxed from original 3K/4 threshold)
+            problem_enabled=True,
+            problem_conf_threshold=10.0,  # Original used conf=10
+            problem_consistency_ratio=0.75,  # Original used 3K/4
+            problem_min_valid_ratio=1.0,  # Original required valid >= K
+            # Level 3: Global
+            global_active_ratio=min_active_ratio,
+        )
 
     def setup(self):
         """Initialize model(s) and tokenizer(s)."""
@@ -181,29 +214,68 @@ class LineageEvolve(BaseSelfEvolve):
         )
 
         # Load generator model
-        print(f"Loading generator model: {self.model_name}")
-        self.llm = create_llm(
-            model_name=self.model_name,
-            tp_size=self.tp_size,
-            dtype=self.dtype,
-            seed=self.seed
-        )
+        self.logger.info(f"Loading generator model: {self.model_name}")
+        import torch
+        n_gpus = torch.cuda.device_count()
+        self.logger.info(f"Detected {n_gpus} GPUs for model loading")
 
-        # Load critic model if different
-        if self.use_dual_model:
-            print(f"Loading critic model: {self.critic_model_name} (tp_size={self.critic_tp_size})")
-            self.critic_llm = create_llm(
-                model_name=self.critic_model_name,
-                tp_size=self.critic_tp_size,
+        if self.use_dual_model and n_gpus >= 2:
+            # Dual model with 2+ GPUs: each model uses separate GPU
+            torch.cuda.set_device(0)
+            self.llm = create_llm(
+                model_name=self.model_name,
+                tp_size=self.tp_size,
                 dtype=self.dtype,
                 seed=self.seed
             )
-            print(f"✓ Dual model mode enabled: generator + critic")
+            self.logger.info(f"Dual model: generator on GPU 0-{self.tp_size-1}, critic on GPU {self.tp_size}-{self.tp_size+self.critic_tp_size-1}")
+        elif self.use_dual_model:
+            # Dual model with 1 GPU: share memory
+            self.llm = create_llm(
+                model_name=self.model_name,
+                tp_size=self.tp_size,
+                dtype=self.dtype,
+                seed=self.seed,
+                gpu_memory_utilization=0.45,
+            )
+            self.logger.info(f"Dual model: sharing single GPU")
+        else:
+            # Single model
+            self.llm = create_llm(
+                model_name=self.model_name,
+                tp_size=self.tp_size,
+                dtype=self.dtype,
+                seed=self.seed
+            )
+            self.logger.info(f"Single model for both generation and scoring")
+
+        # Load critic model if different
+        if self.use_dual_model:
+            self.logger.info(f"Loading critic model: {self.critic_model_name} (tp_size={self.critic_tp_size})")
+            if n_gpus >= 2:
+                critic_gpu = self.tp_size  # Critic starts after generator's GPUs
+                torch.cuda.set_device(critic_gpu)
+                self.critic_llm = create_llm(
+                    model_name=self.critic_model_name,
+                    tp_size=self.critic_tp_size,
+                    dtype=self.dtype,
+                    seed=self.seed
+                )
+                self.logger.info(f"Dual model: generator on GPU 0-{self.tp_size-1}, critic on GPU {critic_gpu}-{critic_gpu+self.critic_tp_size-1}")
+            else:
+                self.critic_llm = create_llm(
+                    model_name=self.critic_model_name,
+                    tp_size=self.critic_tp_size,
+                    dtype=self.dtype,
+                    seed=self.seed,
+                    gpu_memory_utilization=0.45,
+                )
+                self.logger.info(f"Dual model: sharing single GPU")
         else:
             # Use same model for both
             self.critic_llm = self.llm
             if self.critic_model_name:
-                print(f"Using single model for both generation and scoring")
+                self.logger.info(f"Using single model for both generation and scoring")
 
     def get_extra_problem_fields(self, row: Dict) -> Dict:
         """Add problem-specific fields."""
@@ -211,6 +283,36 @@ class LineageEvolve(BaseSelfEvolve):
             'is_consistent': False,
             'selected_candidates': [],
         }
+
+    def select_candidates(
+        self,
+        candidates: List[Dict],
+        M: int,
+        **kwargs
+    ) -> List[Dict]:
+        """
+        Select top M candidates based on confidence score.
+
+        Args:
+            candidates: All candidates with execution info
+            M: Number to select
+
+        Returns:
+            Selected candidates sorted by confidence (descending)
+        """
+        # Filter valid candidates (executed successfully)
+        valid = [c for c in candidates if c.get('exec_success', False)]
+        if not valid:
+            valid = candidates  # Fallback to all if none valid
+
+        # Sort by confidence score (descending)
+        scored = [c for c in valid if 'confidence' in c]
+        if scored:
+            scored.sort(key=lambda x: x.get('confidence', 0), reverse=True)
+            return scored[:M]
+
+        # Fallback: random selection if no scores
+        return valid[:M]
 
     def build_prompt(
         self,
@@ -249,157 +351,6 @@ class LineageEvolve(BaseSelfEvolve):
             phase = "aggregate"
 
         return self.render_prompt(prompt, phase=phase)
-
-    def select_candidates(
-        self,
-        candidates: List[Dict],
-        M: int,
-        **kwargs
-    ) -> List[Dict]:
-        """
-        Select top M candidates by confidence score.
-
-        Args:
-            candidates: Candidates with confidence scores
-            M: Number to select
-
-        Returns:
-            Selected candidates (top M by confidence)
-        """
-        if len(candidates) <= M:
-            return candidates
-
-        # Sort by confidence, select top M
-        sorted_cands = sorted(candidates, key=lambda x: x.get('confidence', 0), reverse=True)
-        return sorted_cands[:M]
-
-    def _group_candidates_by_target(
-        self,
-        candidates: List[Dict],
-        num_groups: int,
-        M: int = 4,  # Target number of candidates per aggregation prompt
-        temperature: float = 1.0,  # Softmax temperature for sampling
-    ) -> List[List[Dict]]:
-        """
-        Sample candidates from pool into groups using softmax sampling.
-
-        Sampling from the ENTIRE pool (all history), not just current round.
-        Pool already ensures uniqueness - each candidate object is distinct.
-
-        Strategy:
-        1. Filter: exclude NONE with confidence=10 (model says correct)
-        2. Softmax: convert confidence scores to probabilities
-        3. Sample: draw M candidates per group (without replacement)
-
-        Args:
-            candidates: All scored candidates from pool (entire history)
-            num_groups: Number of mutation groups (K // M)
-            M: Candidates per group
-            temperature: Softmax temperature (1.0=balanced, <1=prefer high conf)
-
-        Returns:
-            List of groups, each group is list of M candidates
-        """
-        import numpy as np
-
-        # Filter: exclude NONE with confidence=10 (already correct)
-        eligible = []
-        for cand in candidates:
-            targets = cand.get('targets', [])
-            if not targets:
-                single = cand.get('next_target')
-                if single and single != 'NONE':
-                    targets = [single]
-                elif single == 'NONE' and cand.get('confidence', 0) < 10:
-                    targets = ['GENERAL']  # Low-conf NONE still needs mutation
-
-            if targets:
-                cand['_targets'] = targets
-                eligible.append(cand)
-
-        if not eligible:
-            return []
-
-        # Softmax sampling from pool
-        groups = []
-        remaining = eligible.copy()
-
-        for _ in range(num_groups):
-            if len(remaining) < M:
-                break  # Not enough candidates left
-
-            # Softmax probabilities with scaling and bias
-            # Scale confidence from 0-10 to 0-1, add 0.1 bias for minimum sampling probability
-            scores = np.array([c.get('confidence', 0) for c in remaining], dtype=np.float64)
-            scores = scores / 10.0 + 0.1  # Scale to 0.1-1.1 range (conf=0 → 0.1, conf=10 → 1.1)
-            scores = (scores - scores.max()) / max(temperature, 0.1)  # Subtract max for numerical stability
-            probs = np.exp(scores)
-            probs = probs / probs.sum()
-
-            # Sample M candidates
-            indices = np.random.choice(len(remaining), size=M, replace=False, p=probs)
-
-            # Collect group and remove from pool
-            group = [remaining[i] for i in sorted(indices, reverse=True)]
-            groups.append(group)
-
-            # Remove sampled (pool ensures no duplicates)
-            for i in sorted(indices, reverse=True):
-                remaining.pop(i)
-
-        return groups
-
-    def _check_early_stop(self, pool, K: int) -> tuple:
-        """
-        Check if problem can skip mutation (early stop).
-
-        Stricter conditions for early stopping:
-        1. valid candidates (has_result=True) >= K
-        2. high confidence (conf=10) candidates > 3K/4
-        3. among high confidence candidates, consistent results > 3K/4
-
-        Args:
-            pool: ProblemState
-            K: Total candidates per iteration
-
-        Returns:
-            (should_skip, reason_str)
-        """
-        from collections import Counter
-
-        threshold = (3 * K) // 4
-
-        # Condition 1: valid candidates (has_result=True) >= K
-        valid_cands = pool.get_valid()
-        if len(valid_cands) < K:
-            return False, f"valid={len(valid_cands)} < K={K}"
-
-        # Condition 2: high confidence (conf=10, has_result=True) > 3K/4
-        high_conf_cands = [
-            c for c in valid_cands
-            if c.get('confidence', 0) == 10
-            and c.get('exec_info', {}).get('has_result', False)
-        ]
-        if len(high_conf_cands) <= threshold:
-            return False, f"high_conf={len(high_conf_cands)} <= 3K/4={threshold}"
-
-        # Condition 3: consistent results among high_conf_cands > 3K/4
-        result_hashes = [
-            c.get('exec_info', {}).get('result_hash')
-            for c in high_conf_cands
-            if c.get('exec_info', {}).get('result_hash') is not None
-        ]
-
-        if not result_hashes:
-            return False, "no result_hash available"
-
-        counter = Counter(result_hashes)
-        most_common_hash, consistent_count = counter.most_common(1)[0]
-
-        if consistent_count <= threshold:
-            return False, f"consistent={consistent_count} <= 3K/4={threshold}"
-
-        return True, f"valid={len(valid_cands)}, high_conf={len(high_conf_cands)}>{threshold}, consistent={consistent_count}>{threshold}"
 
     def _build_aggregated_prompt(
         self,
@@ -440,300 +391,137 @@ class LineageEvolve(BaseSelfEvolve):
         metadata: List[Dict] = None,
         source: str = "elicit",
         iteration: int = 0,
+        thread_lock=None,
     ) -> int:
-        """
-        Unified Execute Operator: Execute SQL and add to pool.
+        """Wrapper for execute_to_pool operator."""
+        return execute_to_pool(
+            problems=problems,
+            responses_or_outputs=responses_or_outputs,
+            metadata=metadata,
+            source=source,
+            iteration=iteration,
+            extract_sql_fn=self.extract_sql,
+            execute_batch_fn=self.execute_batch,
+            sql_timeout=self.sql_timeout,
+            num_workers=self.num_workers,
+            exec_logger=self.exec_logger,
+            thread_lock=thread_lock,
+        )
 
-        Handles both:
-        - Round 0 elicit responses: List[List[str]] (responses per problem)
-        - Round 1+ mutation outputs: vLLM outputs with metadata
+    # ==========================================================================
+    # OPERATOR 2: Critic - Combined scoring + target selection
+    # ==========================================================================
 
-        Args:
-            problems: List of problem dicts
-            responses_or_outputs: Either List[List[str]] or vLLM outputs
-            metadata: Metadata list for mutation outputs (prob_idx, target)
-            source: Source label ("elicit" or "mutation")
+    def _critic(self, problems: List[Dict]) -> int:
+        """Wrapper for critic operator."""
+        return critic(
+            problems=problems,
+            build_score_prompt_fn=score_and_target,
+            render_prompt_fn=self.render_prompt,
+            get_status_string_fn=self.get_status_string,
+            critic_llm=self.critic_llm,
+            verifier_temperature=self.verifier_temperature,
+            verifier_max_tokens=self.verifier_max_tokens,
+            gamma=self.gamma,
+            consistency_weight=self.consistency_weight,
+            use_verification=self.use_verification,
+            execute_batch_fn=self.execute_batch,
+            logger=self.logger,
+            time_logger=self.time_logger,
+            vllm_logger=self.vllm_logger,
+            critic_logger=self.critic_logger,
+        )
 
-        Returns:
-            Total number of candidates added
-        """
-        from collections import defaultdict
+    # ==========================================================================
+    # Helper methods for run_iteration
+    # ==========================================================================
 
-        # Normalize input to grouped format: prob_idx -> [(raw_text, target), ...]
-        grouped = defaultdict(list)
-
-        if metadata is not None:
-            # Mutation outputs with metadata
-            for output, meta in zip(responses_or_outputs, metadata):
-                prob_idx = meta['prob_idx']
-                target = meta.get('target', 'GENERAL')
-                for out in output.outputs:
-                    grouped[prob_idx].append((out.text, target))
+    def _run_critic_and_update(self, problems: List[Dict], K: int, iteration: int):
+        """Run critic and update pool state."""
+        if self.use_verifier:
+            self.logger.step(f"[vLLM] Critic: Scoring candidates...")
+            self.time_logger.start('critic')
+            self._critic(problems)
+            self.time_logger.stop('critic', {'phase': 'critic', 'iteration': iteration})
         else:
-            # Elicit responses: List[List[str]]
-            for prob_idx, resps in enumerate(responses_or_outputs):
-                for resp in resps:
-                    grouped[prob_idx].append((resp, "ELICIT"))
+            self.logger.info(f"[Skip] Critic: use_verifier=False")
 
-        if not grouped:
-            return 0
+        # Update pool state
+        for problem in problems:
+            if problem.get('early_stop', False):
+                continue
+            problem['pool'].mark_invalid_zero()
+            problem['top_k_candidates'] = problem['pool'].get_top_k(K)
+            problem['n_valid'] = problem['pool'].valid_size
 
-        # Batch execute: collect all (db_path, candidates) pairs
-        # Sort by prob_idx to maintain order
-        sorted_prob_idxs = sorted(grouped.keys())
-        batch_inputs = []  # [(db_path, [raw_texts]), ...]
-        items_per_problem = []  # [(prob_idx, items), ...]
-
-        for prob_idx in sorted_prob_idxs:
-            items = grouped[prob_idx]
-            problem = problems[prob_idx]
-            db_path = problem.get('db_path')
-            raw_texts = [item[0] for item in items]
-
-            if db_path:
-                batch_inputs.append((db_path, raw_texts))
-                items_per_problem.append((prob_idx, items))
-            else:
-                # No db_path, just extract SQL without execution
-                problem_pool = problem['pool']
-                for raw_text, target in items:
-                    sql = self.extract_sql(raw_text)
-                    cand = {
-                        'sql': sql,
-                        'raw_response': raw_text,
-                        'exec_info': {'sql': sql},
-                        'mutation_target': target,
-                        'source': source,
-                        'created_iter': iteration,
-                    }
-                    problem_pool.add(cand)
-                    problem.setdefault('all_candidates', []).append(cand)
-
-        if not batch_inputs:
-            return 0
-
-        # Execute all at once using base class batch method
-        batch_results = self.execute_batch(batch_inputs, timeout=self.exec_timeout)
-
-        # Distribute results back to pools
-        total_added = 0
-        for (prob_idx, items), exec_infos in zip(items_per_problem, batch_results):
-            problem = problems[prob_idx]
-            pool = problem['pool']
-
-            for (raw_text, target), exec_info in zip(items, exec_infos):
-                sql = exec_info.get('sql', '')
-                cand = {
-                    'sql': sql,
-                    'raw_response': raw_text,
-                    'exec_info': exec_info,
-                    'mutation_target': target,
-                    'source': source,
-                    'created_iter': iteration,
-                }
-                if pool.add(cand):
-                    total_added += 1
-                problem.setdefault('all_candidates', []).append(cand)
-
-                # Log execution result (--debug)
-                self.exec_logger.log_execution(
-                    problem_idx=prob_idx,
-                    sql=sql,
-                    exec_info=exec_info,
-                    db_id=problem.get('db_id', ''),
-                    iteration=iteration,
-                    source=source,
-                )
-
-        return total_added
-
-    # ==========================================================================
-    # OPERATOR 2: ScoreAndTarget - Combined scoring + target selection
-    # ==========================================================================
-
-    def _score_and_select_targets(self, problems: List[Dict]) -> int:
+    def _build_mutation_prompts(
+        self,
+        problems: List[Dict],
+        K: int,
+        M: int,
+        T: int,
+        iteration: int,
+    ) -> tuple:
         """
-        Unified ScoreAndTarget Operator: Score ALL candidates AND select mutation targets.
-
-        Scores ALL candidates (including syntax errors and empty results).
-        The detector uses exec_info to apply rubrics penalties:
-        - Syntax Error → SYNTAX max 3
-        - Empty Result → SCHEMA max 4
-
-        One vLLM call per candidate that:
-        1. Assigns confidence score (0-10) via rubrics
-        2. Selects mutation target for next round
-
-        Args:
-            problems: List of problem dicts
+        Build mutation prompts for Round 1+.
 
         Returns:
-            Total number of candidates scored
+            (prompts, metadata) or ([], []) if no prompts to generate
         """
-        from vllm import SamplingParams
+        num_groups = K // M
+        mutation_prompts = []
+        mutation_metadata = []
 
-        # Collect ALL unscored candidates (including syntax errors)
-        # Skip early_stopped problems - they already have final candidates
-        all_prompts = []
-        prompt_to_idx = []  # (prob_idx, cand_idx_in_unscored_list)
-
-        unscored_lists = []
         for prob_idx, problem in enumerate(problems):
-            # Skip early_stopped problems
-            if problem.get('early_stop', False):
-                unscored_lists.append([])
+            # Skip consistent problems
+            if self.skip_evolve_if_consistent and problem.get('is_consistent', False):
                 continue
 
-            # Score ALL candidates - detector will handle errors via rubrics
-            unscored = problem['pool'].get_all_unscored()
-            unscored_lists.append(unscored)
+            pool = problem['pool']
+            if pool.size == 0:
+                continue
 
-            for cand_idx, cand in enumerate(unscored):
-                sql = cand.get('sql', '')
-                exec_status = self.get_status_string(cand.get('exec_info', {}))
-                prompt = score_and_target(
-                    question=problem['orig_prompt'],
-                    sql=sql,
-                    exec_status=exec_status
+            # Early stop check
+            should_skip, skip_reason = self.early_stop_policy.should_stop_problem(pool, K)
+            if should_skip:
+                problem['early_stop'] = True
+                problem['early_stop_reason'] = skip_reason
+                continue
+
+            # Get scored candidates
+            all_scored = [c for c in pool.candidates if 'confidence' in c]
+            if not all_scored:
+                continue
+
+            # Group candidates for mutation
+            groups = pool.group_candidates_for_mutation(
+                num_groups=num_groups,
+                M=M,
+                iteration=iteration,
+                T=T,
+                seed=self.seed,
+                use_consistency_bonus=True,
+                consistency_weight=self.consistency_weight
+            )
+
+            for group_idx, selected_cands in enumerate(groups):
+                if not selected_cands:
+                    continue
+
+                prompt = self._build_aggregated_prompt(
+                    problem=problem,
+                    candidates=selected_cands,
+                    iteration=iteration,
                 )
-                all_prompts.append(self.render_prompt(prompt, phase="critic"))
-                prompt_to_idx.append((prob_idx, cand_idx))
+                mutation_prompts.append(prompt)
+                mutation_metadata.append({
+                    'prob_idx': prob_idx,
+                    'base_cands': selected_cands,
+                    'group_idx': group_idx,
+                    'n_candidates': len(selected_cands),
+                })
 
-        total_unscored = len(all_prompts)
-        if total_unscored == 0:
-            print(f"         No unscored candidates to process")
-            return 0
-
-        print(f"         Scoring {total_unscored} valid candidates...")
-
-        # Single batch vLLM call using critic model
-        sampling_params = SamplingParams(
-            n=1,
-            temperature=self.verifier_temperature,
-            max_tokens=self.verifier_max_tokens
-        )
-        # Use critic_llm for scoring (may be same as llm or different)
-        outputs = self.critic_llm.generate(all_prompts, sampling_params)
-
-        # Log vLLM call for debug
-        all_responses = [[o.text for o in out.outputs] for out in outputs]
-        self.vllm_logger.log_call(
-            phase="scoring",
-            prompts=all_prompts,
-            responses=all_responses,
-            sampling_params={'n': 1, 'temperature': self.verifier_temperature, 'max_tokens': self.verifier_max_tokens},
-            iteration=0  # scoring happens at iteration 0
-        )
-
-        # Parse and assign scores + targets
-        for output, (prob_idx, cand_idx) in zip(outputs, prompt_to_idx):
-            response = output.outputs[0].text
-            parsed = parse_score_and_target(response)
-
-            cand = unscored_lists[prob_idx][cand_idx]
-
-            # If parsing failed (target is None), set confidence to 0
-            # This ensures PARSE_FAILED candidates don't pollute greedy selection
-            if parsed['target'] is None:
-                cand['confidence'] = 0
-                cand['verifier_scores'] = {
-                    'syntax': 0, 'schema': 0, 'logic': 0, 'completeness': 0,
-                    'confidence': 0, 'parse_failed': True,
-                }
-            else:
-                cand['confidence'] = parsed['confidence']
-                cand['verifier_scores'] = {
-                    'syntax': parsed['syntax'],
-                    'schema': parsed['schema'],
-                    'logic': parsed['logic'],
-                    'completeness': parsed['completeness'],
-                    'confidence': parsed['confidence'],
-                }
-
-            cand['next_target'] = parsed['target']
-            cand['issues'] = parsed.get('issues', '')
-            # Store detector's reasoning chain (important for aggregation prompt)
-            cand['reasoning'] = parsed.get('reasoning', '')
-            # Save raw verifier response for debugging
-            cand['verifier_raw_response'] = response
-
-        # Update pools with scores (with gamma decay)
-        for problem, scored in zip(problems, unscored_lists):
-            problem['pool'].update_scores(scored, gamma=self.gamma)
-
-        # Log critic scores (--debug)
-        for prob_idx, (problem, scored) in enumerate(zip(problems, unscored_lists)):
-            if scored:
-                self.critic_logger.log_scores(
-                    problem_idx=prob_idx,
-                    candidates=scored,
-                    iteration=0,  # scoring happens during iteration
-                    phase="scoring",
-                    db_id=problem.get('db_id', ''),
-                    question=problem.get('question', problem.get('orig_prompt', '')),
-                )
-
-        # Count invalid candidates by category (these weren't sent to verifier)
-        exec_error_count = 0  # syntax_valid=False (syntax error, runtime error)
-        empty_result_count = 0  # syntax_valid=True, has_result=False (empty result)
-        timeout_count = 0  # timeout=True
-
-        for problem in problems:
-            for cand in problem['pool'].get_invalid():
-                exec_info = cand.get('exec_info', {})
-                if exec_info.get('timeout', False):
-                    timeout_count += 1
-                elif exec_info.get('syntax_valid', False) and not exec_info.get('has_result', False):
-                    empty_result_count += 1
-                else:
-                    exec_error_count += 1
-
-        # Log target distribution and confidence stats for scored candidates
-        target_counts = {}
-        confidence_stats = {'scores': []}
-
-        for scored_list in unscored_lists:
-            for cand in scored_list:
-                target = cand.get('next_target')  # Can be None now
-                if target is None:
-                    target = 'PARSE_FAILED'
-                target_counts[target] = target_counts.get(target, 0) + 1
-
-                # Track confidence for successfully parsed
-                if target != 'PARSE_FAILED':
-                    confidence_stats['scores'].append(cand.get('confidence', 0))
-
-        # Separate into categories:
-        # 1. Actionable mutation targets (e.g., SELECT, WHERE, JOIN)
-        # 2. NONE - model says SQL is correct (has valid confidence)
-        # 3. Errors - split into 4 types, all get conf=0
-        parse_failed_count = target_counts.pop('PARSE_FAILED', 0)
-        none_count = target_counts.pop('NONE', 0)
-
-        # Log actionable mutation targets
-        if target_counts:
-            target_dist = ", ".join(f"{k}:{v}" for k, v in sorted(target_counts.items()))
-            print(f"         Mutation targets: {target_dist}")
-        else:
-            print(f"         Mutation targets: (none)")
-
-        # Log model-selected NONE (these have valid confidence scores)
-        if none_count > 0:
-            print(f"         Model says OK:    NONE:{none_count} (model thinks SQL is correct)")
-
-        # Log error cases separately (all get conf=0)
-        # 4 categories: EXEC_ERROR (syntax/runtime), EMPTY_RESULT, TIMEOUT, PARSE_FAILED
-        print(f"         Errors (conf=0):  EXEC_ERROR:{exec_error_count}, EMPTY_RESULT:{empty_result_count}, TIMEOUT:{timeout_count}, PARSE_FAILED:{parse_failed_count}")
-
-        # Log confidence distribution for valid scores (NONE + mutation targets)
-        if confidence_stats['scores']:
-            scores = confidence_stats['scores']
-            avg_conf = sum(scores) / len(scores)
-            high_conf = sum(1 for s in scores if s >= 8)
-            low_conf = sum(1 for s in scores if s < 5)
-            print(f"         Confidence stats: avg={avg_conf:.1f}, high(>=8):{high_conf}, low(<5):{low_conf}")
-
-        return total_unscored
+        return mutation_prompts, mutation_metadata
 
     # ==========================================================================
     # Main iteration logic
@@ -750,401 +538,121 @@ class LineageEvolve(BaseSelfEvolve):
         **kwargs
     ) -> List[Dict]:
         """
-        Run single hybrid evolution iteration.
+        Run single evolution iteration.
 
         Flow:
-        - Round 0: Elicit → Execute → ScoreAndTarget
-        - Round 1+: Mutate (using targets from previous round) → Execute → ScoreAndTarget
-
-        vLLM calls per round:
-        - Round 0: generate + [over-gen] + score_and_target = 2-3 calls
-        - Round 1+: mutation + [over-gen] + score_and_target = 2-3 calls
+        - Round 0: Elicit → Execute → Critic
+        - Round 1+: Aggregation → Execute → Critic
         """
         T = kwargs.get('T', 5)
         seed = kwargs.get('seed', self.seed) + iteration
         random.seed(seed)
 
-        # Initialize debugger on first iteration if debug is enabled
-        if self.debug and self.debugger is None:
-            try:
-                from multi_turn.debug.on_the_fly import OnTheFlyDebugger, create_eval_func
-                eval_func = create_eval_func(timeout=int(self.exec_timeout))
-                self.debugger = OnTheFlyDebugger(
-                    log_dir=self.debug_log_dir,
-                    confidence_threshold=8.0,
-                    enabled=True,
-                    eval_func=eval_func,
-                    config={},  # Empty config = write debug.jsonl directly to log_dir (shard output dir)
-                )
-            except ImportError as e:
-                print(f"[Warning] Could not initialize debugger: {e}")
-                self.debug = False
-
-        # Use first_round_temperature for round 0
-        round_temp = self.first_round_temperature if (iteration == 0 and self.first_round_temperature) else temperature
-
-        # Initialize pools if not present
+        # Initialize pools
         for problem in problems:
             if 'pool' not in problem:
                 problem['pool'] = ProblemState()
 
-        # Check for already early_stopped problems (from previous iterations)
-        # These should be completely skipped - they already have their final candidates
-        n_already_stopped = sum(1 for p in problems if p.get('early_stop', False))
-        if n_already_stopped > 0 and iteration > 0:
-            print(f"\n[Early Stop] {n_already_stopped}/{len(problems)} problems already stopped (confidence=10 + consistent)")
+        # Log early stopped count
+        n_stopped = sum(1 for p in problems if p.get('early_stop', False))
+        if n_stopped > 0 and iteration > 0:
+            self.logger.info(f"[Early Stop] {n_stopped}/{len(problems)} already stopped")
 
+        self.logger.section(f"Iteration {iteration}/{T-1}")
+
+        # ===== Generator Phase =====
         if iteration == 0:
-            # ===== Round 0: Initial generation =====
-            print(f"\n{'='*60}")
-            print(f"Iteration {iteration}/{T-1}")
-            print(f"{'='*60}")
-            print(f"\n=== Round 0: Elicit (temp={round_temp}) ===")
-            print(f"Flow: Generate → Execute → ScoreAndTarget")
-
+            # Round 0: Elicit
+            self.logger.info(f"=== Round 0: Elicit ===")
             prompts = [self.build_prompt(p, 0) for p in problems]
-
-            # Step 1: Generate K candidates
-            print(f"\n[vLLM #1] Generate: Elicit {K} candidates per problem...")
-            responses = self.generate_candidates(prompts, K, round_temp, max_tokens)
-
-            # Step 2: Execute and add to pool (unified operator)
-            print(f"[CPU] Execute: Running SQL and adding to pool...")
-            n_added = self._execute_to_pool(problems, responses, source="elicit", iteration=iteration)
-            print(f"         Added {n_added} candidates to pools")
-
-            # Step 3: Over-gen if needed
-            if self.rollout_multiplier > 1:
-                overgen_indices = [i for i, p in enumerate(problems) if p['pool'].valid_size <= K // 2]
-                if overgen_indices:
-                    extra_K = (self.rollout_multiplier - 1) * K
-                    overgen_prompts = [prompts[i] for i in overgen_indices]
-                    print(f"\n[vLLM #2] Over-gen: {len(overgen_indices)} problems with valid_size <= {K//2}")
-                    print(f"         Generating {extra_K} more candidates each...")
-                    extra_responses = self.generate_candidates(overgen_prompts, extra_K, round_temp, max_tokens)
-
-                    # Map back to original problem indices
-                    extra_responses_full = [[] for _ in problems]
-                    for i, resp in zip(overgen_indices, extra_responses):
-                        extra_responses_full[i] = resp
-
-                    print(f"[CPU] Execute: Running SQL for over-gen candidates...")
-                    n_extra = self._execute_to_pool(problems, extra_responses_full, source="overgen", iteration=iteration)
-                    print(f"         Added {n_extra} over-gen candidates")
-                else:
-                    print(f"\n[Skip] Over-gen: All problems have valid_size > {K//2}")
-
-            # Step 4: Score and select targets (unified operator)
-            # Score ALL candidates (including syntax errors) - detector uses rubrics
-            if self.use_verifier:
-                vllm_num = '3' if self.rollout_multiplier > 1 else '2'
-                print(f"\n[vLLM #{vllm_num}] ScoreAndTarget: Scoring ALL candidates via rubrics...")
-                self._score_and_select_targets(problems)
-
-                # Debug: check for high-confidence wrong predictions
-                if self.debugger:
-                    self.debugger.check_candidates(problems, iteration=0, phase="elicit")
-            else:
-                print(f"\n[Skip] ScoreAndTarget: use_verifier=False")
-
-            # Step 5: Mark invalid as 0, set top_k
-            for problem in problems:
-                problem['pool'].mark_invalid_zero()
-                problem['top_k_candidates'] = problem['pool'].get_top_k_valid(K)
-                problem['n_valid'] = problem['pool'].valid_size
-
-            # Summary
-            total_valid = sum(p['pool'].valid_size for p in problems)
-            print(f"\n{'─'*40}")
-            print(f"Round 0 Summary: avg valid = {total_valid/len(problems):.1f}")
-
+            responses = self.generate_candidates(prompts, K, temperature, max_tokens)
+            self._execute_to_pool(problems, responses, source="elicit", iteration=iteration)
         else:
-            # ===== Round 1+: Mutation using targets from previous round =====
-            num_groups = K // M
-            print(f"\n{'='*60}")
-            print(f"Iteration {iteration}/{T-1}")
-            print(f"{'='*60}")
-            print(f"\n=== Round {iteration}: Mutation ({num_groups} groups × {M} outputs) ===")
-            print(f"Flow: Mutate → Execute → ScoreAndTarget")
+            # Round 1+: Aggregation
+            self.logger.info(f"=== Round {iteration}: Mutation ===")
+            prompts, metadata = self._build_mutation_prompts(problems, K, M, T, iteration)
 
-            # Step 1: Build mutation prompts using target-grouped aggregation
-            mutation_prompts = []
-            mutation_metadata = []
-            target_counts = {}
-            n_skipped_consistent = 0
-            n_skipped_early_stop = 0
-            n_skipped_empty = 0
-            n_none_included = 0
-            n_total_candidates_used = 0
-
-            for prob_idx, problem in enumerate(problems):
-                # Check legacy is_consistent flag
-                if self.skip_evolve_if_consistent and problem.get('is_consistent', False):
-                    n_skipped_consistent += 1
-                    continue
-
-                pool = problem['pool']
-                if pool.size == 0:
-                    n_skipped_empty += 1
-                    continue
-
-                # Early stop: > K//2 candidates with confidence=10 and same result
-                should_skip, skip_reason = self._check_early_stop(pool, K)
-                if should_skip:
-                    problem['early_stop'] = True
-                    problem['early_stop_reason'] = skip_reason
-                    n_skipped_early_stop += 1
-                    continue
-
-                # Get all scored candidates
-                all_scored = [c for c in pool.candidates if 'confidence' in c]
-
-                if not all_scored:
-                    n_skipped_empty += 1
-                    continue
-
-                # Group candidates into non-overlapping groups
-                # Each candidate appears in at most ONE group (no duplicates)
-                groups = self._group_candidates_by_target(all_scored, num_groups, M=M)
-
-                for group_idx, selected_cands in enumerate(groups):
-                    if not selected_cands:
-                        continue
-
-                    # Count statistics - collect all targets from candidates in this group
-                    for cand in selected_cands:
-                        targets = cand.get('targets', cand.get('_targets', []))
-                        if not targets:
-                            single = cand.get('next_target', 'GENERAL')
-                            targets = [single] if single else ['GENERAL']
-                        for t in targets:
-                            target_counts[t] = target_counts.get(t, 0) + 1
-
-                    n_total_candidates_used += len(selected_cands)
-                    n_none_included += sum(1 for c in selected_cands if c.get('next_target') == 'NONE')
-
-                    # Build aggregated prompt - each candidate has its own targets/analysis/action
-                    prompt = self._build_aggregated_prompt(
-                        problem=problem,
-                        candidates=selected_cands,
-                        iteration=iteration,
-                    )
-                    mutation_prompts.append(prompt)
-                    mutation_metadata.append({
-                        'prob_idx': prob_idx,
-                        'base_cands': selected_cands,
-                        'group_idx': group_idx,
-                        'n_candidates': len(selected_cands),
-                    })
-
-            # Log statistics
-            skip_parts = []
-            if n_skipped_early_stop > 0:
-                skip_parts.append(f"{n_skipped_early_stop} early_stop (confidence=10)")
-            if n_skipped_consistent > 0:
-                skip_parts.append(f"{n_skipped_consistent} consistent")
-            if n_skipped_empty > 0:
-                skip_parts.append(f"{n_skipped_empty} empty")
-            if skip_parts:
-                print(f"         Skipped: {', '.join(skip_parts)}")
-
-            target_dist = ", ".join(f"{k}:{v}" for k, v in sorted(target_counts.items()))
-            print(f"         Target groups: {target_dist}")
-            print(f"         Aggregated: {n_total_candidates_used} candidates across {len(mutation_prompts)} prompts")
-            if n_none_included > 0:
-                print(f"         NONE included: {n_none_included} (for diversity)")
-
-            if not mutation_prompts:
-                print("[Skip] No candidates to mutate")
+            if not prompts:
+                self.logger.info("[Skip] No candidates to mutate")
                 return problems
 
-            # Step 2: Generate mutations
-            print(f"\n[vLLM #1] Mutation: Generating {len(mutation_prompts)} × {M} = {len(mutation_prompts)*M} candidates...")
+            # Generate mutations
             from vllm import SamplingParams
-            mutation_params = SamplingParams(n=M, temperature=temperature, max_tokens=max_tokens)
-            mutation_outputs = self.llm.generate(mutation_prompts, mutation_params)
+            params = SamplingParams(n=M, temperature=temperature, max_tokens=max_tokens)
+            outputs = self.llm.generate(prompts, params)
+            self._execute_to_pool(problems, outputs, metadata, source="mutation", iteration=iteration)
 
-            # Log vLLM call for debug
-            mutation_responses = [[o.text for o in out.outputs] for out in mutation_outputs]
-            self.vllm_logger.log_call(
-                phase="mutation",
-                prompts=mutation_prompts,
-                responses=mutation_responses,
-                sampling_params={'n': M, 'temperature': temperature, 'max_tokens': max_tokens},
-                iteration=iteration
+        # ===== Over-gen Phase =====
+        run_overgen(
+            problems, K, self.rollout_multiplier,
+            self.generate_candidates, self._execute_to_pool,
+            self.build_prompt, temperature, max_tokens, iteration,
+            logger=self.logger
+        )
+
+        # ===== Critic Phase =====
+        self._run_critic_and_update(problems, K, iteration)
+
+        # ===== Summary =====
+        active = [p for p in problems if not p.get('early_stop', False)]
+        valid_sizes = [p['pool'].valid_size for p in active] if active else []
+        total_valid = sum(valid_sizes) if valid_sizes else 0
+        min_valid = min(valid_sizes) if valid_sizes else 0
+        max_valid = max(valid_sizes) if valid_sizes else 0
+        n_stopped = len(problems) - len(active)
+        if n_stopped > 0:
+            self.logger.summary(f"Round {iteration}: {n_stopped} stopped, avg valid = {total_valid/len(active):.1f}, min = {min_valid}, max = {max_valid}" if active else f"Round {iteration}: ALL stopped")
+        else:
+            self.logger.summary(f"Round {iteration}: avg valid = {total_valid/len(problems):.1f}, min = {min_valid}, max = {max_valid}")
+
+        # ===== Finalize (last iteration or global termination) =====
+        should_terminate, reason = self.early_stop_policy.should_terminate_global(problems, iteration, T)
+        if iteration == T - 1 or should_terminate:
+            if should_terminate:
+                self.logger.info(f"[TERMINATE] {reason}")
+                for p in problems:
+                    p['_evolve_terminated'] = True
+            self.early_stop_policy.finalize_problems(
+                problems, K, M, iteration,
+                self.gamma, self.consistency_weight, self.seed
             )
 
-            # Step 3: Execute and add to pool (unified operator)
-            print(f"[CPU] Execute: Running SQL and adding mutations to pool...")
-            n_mutations = self._execute_to_pool(problems, mutation_outputs, mutation_metadata, source="mutation", iteration=iteration)
-            print(f"         Added {n_mutations} mutation candidates")
-
-            # Step 4: Over-gen if needed (skip early_stopped problems)
-            if self.rollout_multiplier > 1:
-                overgen_prompts = []
-                overgen_metadata = []
-                for prob_idx, problem in enumerate(problems):
-                    # Skip early_stopped problems
-                    if problem.get('early_stop', False):
-                        continue
-                    if problem['pool'].valid_size <= K // 2:
-                        best = problem['pool'].get_best_base()
-                        if best:
-                            prompt = self.build_prompt(problem, iteration, base_candidate=best)
-                            overgen_prompts.append(prompt)
-                            overgen_metadata.append({'prob_idx': prob_idx})
-
-                if overgen_prompts:
-                    extra_K = (self.rollout_multiplier - 1) * K
-                    print(f"\n[vLLM #2] Over-gen: {len(overgen_prompts)} problems with valid_size <= {K//2}")
-                    print(f"         Generating {extra_K} more candidates each...")
-                    extra_params = SamplingParams(n=extra_K, temperature=temperature, max_tokens=max_tokens)
-                    extra_outputs = self.llm.generate(overgen_prompts, extra_params)
-
-                    # Log vLLM call for debug
-                    overgen_responses = [[o.text for o in out.outputs] for out in extra_outputs]
-                    self.vllm_logger.log_call(
-                        phase="overgen",
-                        prompts=overgen_prompts,
-                        responses=overgen_responses,
-                        sampling_params={'n': extra_K, 'temperature': temperature, 'max_tokens': max_tokens},
-                        iteration=iteration
-                    )
-
-                    print(f"[CPU] Execute: Running SQL for over-gen candidates...")
-                    n_extra = self._execute_to_pool(problems, extra_outputs, overgen_metadata, source="overgen", iteration=iteration)
-                    print(f"         Added {n_extra} over-gen candidates")
-                else:
-                    print(f"\n[Skip] Over-gen: All problems have valid_size > {K//2}")
-
-            # Step 5: Score and select targets (unified operator)
-            if self.use_verifier:
-                vllm_num = '3' if self.rollout_multiplier > 1 else '2'
-                print(f"\n[vLLM #{vllm_num}] ScoreAndTarget: Combined scoring + target selection...")
-                self._score_and_select_targets(problems)
-
-                # Debug: check for high-confidence wrong predictions
-                if self.debugger:
-                    self.debugger.check_candidates(problems, iteration=iteration, phase="mutation")
-            else:
-                print(f"\n[Skip] ScoreAndTarget: use_verifier=False")
-
-            # Step 6: Update top_k (skip early_stopped - they keep their candidates)
-            for problem in problems:
-                if problem.get('early_stop', False):
-                    continue  # Keep existing top_k_candidates
-                problem['pool'].mark_invalid_zero()
-                problem['top_k_candidates'] = problem['pool'].get_top_k_valid(K)
-                problem['n_valid'] = problem['pool'].valid_size
-
-            # Summary
-            active_problems = [p for p in problems if not p.get('early_stop', False)]
-            n_early_stopped = len(problems) - len(active_problems)
-            total_valid = sum(p['pool'].valid_size for p in active_problems) if active_problems else 0
-            print(f"\n{'─'*40}")
-            if n_early_stopped > 0:
-                print(f"Round {iteration} Summary: {n_early_stopped}/{len(problems)} early_stopped, active avg valid = {total_valid/len(active_problems):.1f}" if active_problems else f"Round {iteration} Summary: ALL {len(problems)} problems early_stopped")
-            else:
-                print(f"Round {iteration} Summary: avg valid in pool = {total_valid/len(problems):.1f}")
-
-            # Finalize on last iteration
-            if iteration == T - 1:
-                self._finalize_top_k(problems, K, M, iteration)
-
-                # Print debug summary at the end
-                if self.debugger:
-                    self.debugger.print_summary()
-
-        # Recompute all confidences with updated current_iter (gamma decay)
+        # Update current_iter for timestamp tracking
         for problem in problems:
-            pool = problem['pool']
-            pool.current_iter = max(pool.current_iter, iteration)
-            pool.recompute_all_confidences(gamma=self.gamma)
+            problem['pool'].current_iter = max(problem['pool'].current_iter, iteration)
 
         return problems
 
-    def _finalize_top_k(
-        self,
-        problems: List[Dict],
-        K: int,
-        M: int,
-        iteration: int
-    ):
-        """
-        Final round: Select top-K from candidates with created_iter <= iteration.
-
-        IMPORTANT: Uses get_top_k_by_iter to ensure proper timestamp filtering.
-        When evaluating at T=t, only candidates with created_iter <= t are considered.
-        """
-        print(f"\n=== Final Round (iteration {iteration}) - Selecting top-K from pool (created_iter <= {iteration}) ===")
-
-        for prob_idx, problem in enumerate(problems):
-            pool = problem['pool']
-            # Use get_top_k_by_iter to filter by timestamp with on-the-fly confidence computation
-            top_k = pool.get_top_k_by_iter(iteration, K, valid_only=True, gamma=self.gamma)
-            problem['top_k_candidates'] = top_k
-            problem['selected_candidates'] = self.select_candidates(top_k, M)
-
-            # Log scoring summary
-            print(f"\n[Problem {prob_idx}] Top-{K} candidates by confidence:")
-            for rank, cand in enumerate(top_k[:5], 1):  # Show top 5
-                conf = cand.get('confidence', 0)
-                scores = cand.get('verifier_scores', {})
-                target = cand.get('mutation_target', 'ELICIT')
-                next_target = cand.get('next_target', '-')
-                sql_preview = cand.get('sql', '')[:60].replace('\n', ' ')
-                print(f"  #{rank}: conf={conf}, target={target}, next={next_target}")
-                print(f"       SQL: {sql_preview}...")
-
-        print(f"\n{'='*60}")
-        print(f"Final Summary: {len(problems)} problems, each with top-{K} candidates")
-        print(f"{'='*60}")
-
-    def get_final_candidates(self, problem: Dict) -> List[Any]:
-        """
-        Get final candidates for export from the pool.
-
-        Override base class to use pool-based storage with timestamp filtering.
-
-        Args:
-            problem: Problem dict with 'pool' or 'top_k_candidates'
-
-        Returns:
-            List of final candidates
-        """
-        # First check for top_k_candidates (set by _finalize_top_k)
-        if 'top_k_candidates' in problem:
-            return problem['top_k_candidates']
-
-        # Fallback to pool with timestamp filtering
-        if 'pool' in problem:
-            pool = problem['pool']
-            # Use current_iter to filter candidates by timestamp
-            # Pass gamma for on-the-fly confidence computation
-            return pool.get_top_k_by_iter(pool.current_iter, 16, valid_only=True, gamma=self.gamma)
-
-        # Last fallback to base class behavior
-        return super().get_final_candidates(problem)
-
     def print_config(self, K: int, M: int, T: int, temperature: float, max_tokens: int):
         """Print lineage-evolve configuration."""
-        print(f"\n{'='*60}")
-        print(f"Lineage-Based Self-Evolve (Critic-Guided) Configuration:")
-        print(f"  Model: {self.model_name}")
-        print(f"  K (candidates per iteration): {K}")
-        print(f"  M (selected for next): {M}")
-        print(f"  T (total iterations): {T}")
-        print(f"  Temperature: {temperature}")
-        if self.first_round_temperature is not None:
-            print(f"  First round temperature: {self.first_round_temperature}")
-        print(f"  Use verifier: {self.use_verifier}")
-        print(f"  Verifier max_tokens: {self.verifier_max_tokens}")
-        print(f"  Skip evolve if consistent: {self.skip_evolve_if_consistent}")
-        print(f"  Consistency threshold: {self.consistency_threshold}")
-        print(f"  Force evolve: {self.force_evolve}")
-        print(f"  Rollout multiplier: {self.rollout_multiplier}")
-        print(f"  --- Aggregated Evolution ---")
-        print(f"  NONE supplement ratio: {self.none_supplement_ratio}")
-        print(f"  Max candidates per target: {self.max_candidates_per_target}")
-        print(f"  Debug mode: {self.debug}")
-        print(f"{'='*60}\n")
+        self.logger.section("Lineage-Based Self-Evolve (Critic-Guided) Configuration:")
+        self.logger.info(f"  Model: {self.model_name}")
+        self.logger.info(f"  K (candidates per iteration): {K}")
+        self.logger.info(f"  M (selected for next): {M}")
+        self.logger.info(f"  T (total iterations): {T}")
+        self.logger.info(f"  Temperature: {temperature}")
+        self.logger.info(f"  Use verifier: {self.use_verifier}")
+        self.logger.info(f"  Verifier max_tokens: {self.verifier_max_tokens}")
+        self.logger.info(f"  Skip evolve if consistent: {self.skip_evolve_if_consistent}")
+        self.logger.info(f"  Consistency threshold: {self.consistency_threshold}")
+        self.logger.info(f"  Force evolve: {self.force_evolve}")
+        self.logger.info(f"  Rollout multiplier: {self.rollout_multiplier}")
+        self.logger.info(f"  --- Score Computation ---")
+        self.logger.info(f"  Gamma (temporal decay): {self.gamma}")
+        self.logger.info(f"  Consistency weight: {self.consistency_weight}")
+        self.logger.info(f"  --- Aggregated Evolution ---")
+        self.logger.info(f"  NONE supplement ratio: {self.none_supplement_ratio}")
+        self.logger.info(f"  Max candidates per target: {self.max_candidates_per_target}")
+        self.logger.info(f"  --- Pipeline ---")
+        if self.batch_size > 0:
+            self.logger.info(f"  Batch size: {self.batch_size} (mini-batch pipeline enabled)")
+        else:
+            self.logger.info(f"  Batch size: {self.batch_size} (full sync, no pipeline)")
+        self.logger.info(f"  Min active ratio: {self.min_active_ratio} (skip mutation if below)")
+        self.logger.info(f"  --- Verification SQL (Multi-hop) ---")
+        self.logger.info(f"  Use verification: {self.use_verification}")
+        if self.use_verification:
+            self.logger.info(f"  Verification top-K: {self.verification_top_k}")
+            self.logger.info(f"  Verification temperature: {self.verification_temperature}")
+        self.logger.info(f"  Debug mode: {self.debug}")
+        self.logger.info(f"  Verbose mode: {self.verbose}")

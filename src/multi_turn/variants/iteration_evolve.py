@@ -29,10 +29,7 @@ from multi_turn.prompt import build_elicit_prompt
 from multi_turn.prompt.iteration_prompts import none_exec_aggregate, exec_aggregate
 from multi_turn.base.base_evolve import BaseSelfEvolve
 from multi_turn.base.candidate_pool import ProblemState
-
-# Default execution timeout
-DEFAULT_EXEC_TIMEOUT = 30.0
-
+from multi_turn.base.candidate_selection import uniform_select
 
 class IterationEvolve(BaseSelfEvolve):
     """
@@ -54,10 +51,6 @@ class IterationEvolve(BaseSelfEvolve):
         selection_strategy: str = 'exec_first',  # 'random' | 'exec_first'
         # Aggregation mode
         markovian: bool = False,  # True=only last round, False=full history
-        # Temperature
-        first_round_temperature: float = None,
-        # Execution
-        exec_timeout: float = DEFAULT_EXEC_TIMEOUT,
         # Prompt style
         prompt_style: str = 'exec',  # 'rsa' | 'exec'
         **kwargs
@@ -71,16 +64,12 @@ class IterationEvolve(BaseSelfEvolve):
                 - 'random': Uniform random sampling
                 - 'exec_first': Only select from valid candidates (has_result=True)
             markovian: If True, only select from last round; False=full history
-            first_round_temperature: Temperature for round 0
-            exec_timeout: SQL execution timeout
             prompt_style: Prompt template style ('rsa' or 'exec')
-            **kwargs: Additional args passed to base
+            **kwargs: Additional args passed to base (includes sql_timeout, num_workers)
         """
         super().__init__(model_name, **kwargs)
         self.selection_strategy = selection_strategy
         self.markovian = markovian
-        self.first_round_temperature = first_round_temperature
-        self.exec_timeout = exec_timeout
         self.prompt_style = prompt_style
 
     def build_prompt(
@@ -138,6 +127,8 @@ class IterationEvolve(BaseSelfEvolve):
         """
         Select M candidates using specified strategy.
 
+        Delegates to selection.uniform_select for implementation.
+
         Strategies:
         - 'random': Uniform random sampling from all candidates
         - 'exec_first': Only select from valid candidates (has_result=True)
@@ -152,26 +143,7 @@ class IterationEvolve(BaseSelfEvolve):
             Selected candidates
         """
         strategy = strategy or self.selection_strategy
-        rng = random.Random(seed)
-
-        if strategy == 'exec_first':
-            # Only select from valid candidates (has_result=True)
-            valid_candidates = [
-                c for c in candidates
-                if isinstance(c, dict) and c.get('exec_info', {}).get('has_result', False)
-            ]
-            if not valid_candidates:
-                # Fallback to all candidates if no valid ones
-                valid_candidates = candidates
-
-            if len(valid_candidates) <= M:
-                return valid_candidates
-            return rng.sample(valid_candidates, M)
-
-        else:  # 'random'
-            if len(candidates) <= M:
-                return candidates
-            return rng.sample(candidates, M)
+        return uniform_select(candidates, M, strategy=strategy, seed=seed)
 
     def run_iteration(
         self,
@@ -206,9 +178,6 @@ class IterationEvolve(BaseSelfEvolve):
         seed = kwargs.get('seed', self.seed) + iteration
         random.seed(seed)
 
-        # Use first_round_temperature for round 0
-        round_temp = self.first_round_temperature if (iteration == 0 and self.first_round_temperature) else temperature
-
         # Initialize pools if not present
         for problem in problems:
             if 'pool' not in problem:
@@ -218,32 +187,34 @@ class IterationEvolve(BaseSelfEvolve):
 
         if iteration == 0:
             # ===== Round 0: Initial generation =====
-            print(f"\n=== Round 0: Elicit (temp={round_temp}) ===")
+            self.logger.info(f"\n=== Round 0: Elicit (temp={temperature}) ===")
 
             requests = []
             for problem in problems:
                 prompt = self.build_prompt(problem, iteration, selected_candidates=None)
                 requests.append(prompt)
 
-            print(f"\n=== First prompt example (ELICIT) ===")
-            print(requests[0][:2000] + "..." if len(requests[0]) > 2000 else requests[0])
-            print("=" * 50)
+            self.logger.debug(f"\n=== First prompt example (ELICIT) ===")
+            self.logger.debug(requests[0][:2000] + "..." if len(requests[0]) > 2000 else requests[0])
+            self.logger.debug("=" * 50)
 
-            print(f"[vLLM] Generating {K} candidates per problem (temp={round_temp})...")
+            self.logger.step(f"[vLLM] Generating {K} candidates per problem (temp={temperature})...")
             all_responses = self.generate_candidates(
-                requests, K, round_temp, max_tokens,
+                requests, K, temperature, max_tokens,
                 phase="elicit", iteration=iteration
             )
 
-            print("\n=== First response example ===")
+            self.logger.debug("\n=== First response example ===")
             if all_responses and all_responses[0]:
-                print(all_responses[0][0][:1000] + "..." if len(all_responses[0][0]) > 1000 else all_responses[0][0])
-            print("=" * 50)
+                self.logger.debug(all_responses[0][0][:1000] + "..." if len(all_responses[0][0]) > 1000 else all_responses[0][0])
+            self.logger.debug("=" * 50)
 
             # Batch execute all candidates
-            print(f"[CPU] Executing SQL for {len(problems)} problems × {K} candidates...")
+            self.logger.step(f"[CPU] Executing SQL for {len(problems)} problems × {K} candidates...")
             batch_inputs = [(p.get('db_path'), resps) for p, resps in zip(problems, all_responses)]
-            batch_results = self.execute_batch(batch_inputs, timeout=self.exec_timeout)
+            self.time_logger.start('exec')
+            batch_results = self.execute_batch(batch_inputs, timeout=self.sql_timeout, num_workers=self.num_workers)
+            self.time_logger.stop('exec', {'phase': 'elicit', 'iteration': iteration, 'num_problems': len(problems), 'K': K})
 
             # Distribute results and add to pool
             for problem, responses, exec_infos in zip(problems, all_responses, batch_results):
@@ -273,7 +244,7 @@ class IterationEvolve(BaseSelfEvolve):
             # Print stats
             first_cands = problems[0]['candidates']
             valid = sum(1 for c in first_cands if c['exec_info'].get('syntax_valid') and c['exec_info'].get('has_result'))
-            print(f"\n✓ Round {iteration} complete: {valid}/{len(first_cands)} valid for first problem")
+            self.logger.info(f"\n Round {iteration} complete: {valid}/{len(first_cands)} valid for first problem")
 
         else:
             # ===== Round 1+: Aggregation =====
@@ -281,10 +252,11 @@ class IterationEvolve(BaseSelfEvolve):
             outputs_per_prompt = M
 
             agg_mode = "Markovian (last round)" if self.markovian else "Full history (pool)"
-            print(f"\n=== Round {iteration}: {num_prompts} prompts × {outputs_per_prompt} outputs = {K} candidates ===")
-            print(f"Selection strategy: {self.selection_strategy} | Aggregation: {agg_mode}")
+            self.logger.info(f"\n=== Round {iteration}: {num_prompts} prompts × {outputs_per_prompt} outputs = {K} candidates ===")
+            self.logger.info(f"Selection strategy: {self.selection_strategy} | Aggregation: {agg_mode}")
 
             # Build prompts for each problem
+            self.time_logger.start('aggregation')
             all_requests = []
             request_metadata = []
 
@@ -312,20 +284,24 @@ class IterationEvolve(BaseSelfEvolve):
                         all_requests.append(prompt)
                         request_metadata.append(prob_idx)
 
+            self.time_logger.stop('aggregation', {'iteration': iteration, 'num_prompts': len(all_requests)})
+
             if all_requests:
-                print(f"\n=== First prompt example (AGGREGATION) ===")
-                print(all_requests[0][:2000] + "..." if len(all_requests[0]) > 2000 else all_requests[0])
-                print("=" * 50)
+                self.logger.debug(f"\n=== First prompt example (AGGREGATION) ===")
+                self.logger.debug(all_requests[0])
+                self.logger.debug("=" * 50)
 
             # Generate outputs
-            print(f"[vLLM] Generating {len(all_requests)} prompts × {outputs_per_prompt} outputs...")
+            self.logger.step(f"[vLLM] Generating {len(all_requests)} prompts × {outputs_per_prompt} outputs...")
             from vllm import SamplingParams
             sampling_params = SamplingParams(
                 n=outputs_per_prompt,
                 temperature=temperature,
                 max_tokens=max_tokens
             )
+            self.time_logger.start('vllm_aggregate')
             outputs = self.llm.generate(all_requests, sampling_params)
+            self.time_logger.stop('vllm_aggregate', {'iteration': iteration, 'num_prompts': len(all_requests), 'M': outputs_per_prompt})
 
             # Log vLLM call
             all_responses = [[o.text for o in out.outputs] for out in outputs]
@@ -344,9 +320,12 @@ class IterationEvolve(BaseSelfEvolve):
                     problem_responses[prob_idx].append(out.text)
 
             # Batch execute
-            print(f"[CPU] Executing SQL for {len(problems)} problems...")
+            self.logger.step(f"[CPU] Executing SQL for {len(problems)} problems...")
             batch_inputs = [(problems[i].get('db_path'), problem_responses[i]) for i in range(len(problems))]
-            batch_results = self.execute_batch(batch_inputs, timeout=self.exec_timeout)
+            self.time_logger.start('exec')
+            batch_results = self.execute_batch(batch_inputs, timeout=self.sql_timeout, num_workers=self.num_workers)
+            total_candidates = sum(len(r) for r in problem_responses.values())
+            self.time_logger.stop('exec', {'phase': 'aggregate', 'iteration': iteration, 'num_problems': len(problems), 'num_candidates': total_candidates})
 
             # Distribute results
             for prob_idx, problem in enumerate(problems):
@@ -377,24 +356,22 @@ class IterationEvolve(BaseSelfEvolve):
             total_generated = sum(len(r) for r in problem_responses.values())
             first_cands = problems[0]['candidates']
             valid = sum(1 for c in first_cands if c['exec_info'].get('syntax_valid') and c['exec_info'].get('has_result'))
-            print(f"\n✓ Round {iteration} complete: {total_generated} candidates, {valid}/{len(first_cands)} valid for first problem")
+            self.logger.info(f"\n Round {iteration} complete: {total_generated} candidates, {valid}/{len(first_cands)} valid for first problem")
 
         return problems
 
     def print_config(self, K: int, M: int, T: int, temperature: float, max_tokens: int):
         """Print iteration-evolve configuration."""
-        print(f"\n{'='*60}")
-        print(f"Iteration-Based Self-Evolve Configuration:")
-        print(f"  Model: {self.model_name}")
-        print(f"  K (rollouts per iteration): {K}")
-        print(f"  M (samples for aggregation): {M}")
-        print(f"  T (total iterations): {T}")
         agg_mode = "Markovian (last round only)" if self.markovian else "Full history (from pool)"
-        print(f"  Aggregation: {agg_mode}")
-        print(f"  Selection strategy: {self.selection_strategy}")
-        print(f"  Prompt style: {self.prompt_style}")
-        print(f"  Temperature: {temperature}")
-        if self.first_round_temperature is not None:
-            print(f"  First round temperature: {self.first_round_temperature}")
-        print(f"  Exec timeout: {self.exec_timeout}s")
-        print(f"{'='*60}\n")
+        self.logger.section("Iteration-Based Self-Evolve Configuration:")
+        self.logger.info(f"  Model: {self.model_name}")
+        self.logger.info(f"  K (rollouts per iteration): {K}")
+        self.logger.info(f"  M (samples for aggregation): {M}")
+        self.logger.info(f"  T (total iterations): {T}")
+        self.logger.info(f"  Aggregation: {agg_mode}")
+        self.logger.info(f"  Selection strategy: {self.selection_strategy}")
+        self.logger.info(f"  Prompt style: {self.prompt_style}")
+        self.logger.info(f"  Temperature: {temperature}")
+        self.logger.info(f"  Exec timeout: {self.sql_timeout}s")
+        self.logger.info(f"  Debug mode: {self.debug}")
+        self.logger.info(f"  Verbose mode: {self.verbose}")

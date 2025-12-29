@@ -6,20 +6,19 @@
 # Example:
 #   source sh/single_turn/common_config.sh
 #   run_single_turn qwen3-4b bird origin
+#
+# Now uses unified run.py with --method single (tensor parallel)
 # ============================================================================
 
 # Environment defaults
 export LIMIT=${LIMIT:-0}
-export GPU_IDS=${GPU_IDS:-"0,1"}
-export N=${N:-16}
+export K=${K:-16}                    # Number of candidates (was N)
 export TEMPERATURE=${TEMPERATURE:-0.8}
+export TP_SIZE=${TP_SIZE:-1}         # Tensor parallel size
+export DEBUG=${DEBUG:-0}
 
 # Set PYTHONPATH for src module imports
-export PYTHONPATH="$PWD/src:$PWD:$PYTHONPATH"
-
-# Calculate NUM_GPUS
-NUM_GPUS=$(echo $GPU_IDS | tr "," "\n" | wc -l)
-export NUM_GPUS
+export PYTHONPATH="$PWD/src:$PWD/src/multi_turn:$PYTHONPATH"
 
 # Compute limit prefix for output path (with trailing slash)
 if [ "$LIMIT" -gt 0 ] 2>/dev/null; then
@@ -98,32 +97,36 @@ run_single_turn() {
     local OUTPUT_DIR="eval_tmp/inference/single_turn/${LIMIT_PREFIX}${MODEL}/${ALGO}/${DATASET}"
 
     echo "============================================================"
-    echo "Single-Turn Pipeline"
+    echo "Single-Turn Pipeline (via unified run.py)"
     echo "============================================================"
     echo "Model:   $MODEL ($ALGO)"
     echo "Path:    $MODEL_PATH"
     echo "Dataset: $DATASET"
     echo "Output:  $OUTPUT_DIR"
-    echo "GPUs:    $GPU_IDS ($NUM_GPUS)"
-    echo "N:       $N"
+    echo "K:       $K candidates"
+    echo "TP:      $TP_SIZE"
     echo "Limit:   $LIMIT"
     echo "============================================================"
 
-    # Build limit arg
-    local LIMIT_ARG=""
+    # Build optional args
+    local EXTRA_ARGS=""
     if [ "$LIMIT" -gt 0 ] 2>/dev/null; then
-        LIMIT_ARG="--limit $LIMIT"
+        EXTRA_ARGS="$EXTRA_ARGS --limit $LIMIT"
+    fi
+    if [ "$DEBUG" = "1" ]; then
+        EXTRA_ARGS="$EXTRA_ARGS --debug"
     fi
 
-    # Run pipeline
-    python src/single_turn/run.py \
+    # Run unified pipeline with --method single
+    python src/run.py \
+        --method single \
         --model "$MODEL_PATH" \
         --dataset "$DATASET" \
         --output "$OUTPUT_DIR" \
-        --gpu_ids "$GPU_IDS" \
-        --n "$N" \
+        --K "$K" \
         --temperature "$TEMPERATURE" \
-        $LIMIT_ARG
+        --tp-size "$TP_SIZE" \
+        $EXTRA_ARGS
 
     echo "============================================================"
     echo "COMPLETED: $MODEL ($ALGO) on $DATASET"
@@ -132,5 +135,5 @@ run_single_turn() {
 
 # Print config if verbose
 if [ -n "$VERBOSE" ]; then
-    echo "[single_turn config] LIMIT=$LIMIT, GPU_IDS=$GPU_IDS, N=$N"
+    echo "[single_turn config] LIMIT=$LIMIT, K=$K, TP_SIZE=$TP_SIZE"
 fi

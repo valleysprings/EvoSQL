@@ -1,85 +1,70 @@
 # Claude Code Guide for TTS²
 
-This document provides guidance for Claude Code when working on the TTS² (Test-Time Scaling Text2SQL) project.
-
 ## Project Overview
 
-TTS² is a test-time scaling framework for Text2SQL generation. It iteratively improves SQL query quality through self-evolution strategies, combining RL-trained models with multi-round refinement.
+TTS² (Test-Time Scaling Text2SQL) 通过自我演化策略在推理时迭代改进 SQL 生成质量。
 
 ## Key Directories
 
 ```
-src/                          # Main source directory
-├── run.py                    # Main entry point for self-evolve
-├── multi_turn/               # Core multi-turn evolution framework
-│   ├── base/                 # Base classes
-│   │   ├── base_evolve.py    # BaseSelfEvolve class, checkpoint utils
-│   │   └── candidate_pool.py # CandidatePool for managing SQL candidates
-│   ├── variants/             # Evolution method implementations
-│   │   ├── iteration_evolve.py  # Iteration (Markovian) method
-│   │   └── lineage_evolve.py    # Lineage (Critic-guided) method
-│   ├── prompt/               # Prompt templates
-│   │   ├── iteration_prompts.py # Prompts for iteration method
-│   │   ├── lineage_prompts.py   # Prompts for lineage method
-│   │   └── system_prompts.py    # System prompts
-│   ├── rewards/              # Reward functions
-│   │   ├── single_turn.py    # SQL execution reward (compute_score)
-│   │   └── multi_turn_critic.py # Critic reward for RL
-│   ├── trainer/              # Training modules
-│   │   ├── detector/         # SQL error detection training
-│   │   └── repairer/         # SQL repair training
-│   └── config/               # vLLM and model configuration
-├── single_turn/              # One-turn inference
-│   ├── run.py                # One-pass SQL generation
-│   └── inference_dp.py       # Data-parallel inference
-└── utils/                    # Shared utilities
-    ├── eval/                 # Evaluation
-    │   ├── sql_execution.py  # SQL execution engine
-    │   ├── evaluation_bird.py   # BIRD evaluation
-    │   ├── evaluation_spider.py # Spider evaluation
-    │   └── analysis.py       # Result analysis
-    ├── parser/               # Parsing utilities
-    │   ├── sql.py            # SQL parsing
-    │   ├── llm.py            # LLM output parsing
-    │   ├── for_critic.py     # Critic output parsing
-    │   └── for_eval.py       # Evaluation output parsing
-    ├── preprocess/           # Data preprocessing
-    │   ├── dataloader.py     # Dataset loaders (load_spider, load_bird, load_synsql)
-    │   └── input_seq.py      # Input sequence formatting
-    └── logger/               # Logging utilities
+src/
+├── run.py                    # 主入口
+├── multi_turn/               # 核心多轮演化框架
+│   ├── base/                 # 基础组件
+│   │   ├── base_evolve.py        # BaseSelfEvolve 基类
+│   │   ├── candidate_pool.py     # SQL 候选管理
+│   │   ├── candidate_score.py    # 评分逻辑
+│   │   ├── candidate_selection.py # 选择策略
+│   │   ├── candidate_executor.py  # SQL 执行
+│   │   └── early_stop.py         # 早停策略
+│   ├── op/                   # 算子
+│   │   ├── critic_operator.py    # Critic 调用
+│   │   └── generator_operator.py # Generator 调用
+│   ├── variants/             # 演化方法
+│   │   ├── iteration_evolve.py   # Iteration 方法
+│   │   └── lineage_evolve.py     # Lineage 方法 (推荐)
+│   ├── prompt/               # Prompt 模板
+│   ├── rewards/              # 奖励函数
+│   ├── trainer/              # 训练模块
+│   │   ├── detector/data_gen/    # Detector 数据生成
+│   │   ├── detector/training/    # Detector 训练
+│   │   └── repairer/             # Repairer 训练
+│   └── config/               # 配置
+└── utils/
+    ├── eval/                 # 评估
+    │   ├── sql_execution.py      # SQL 执行引擎
+    │   ├── evaluation_bird.py
+    │   ├── evaluation_spider.py
+    │   └── grid_eval.py          # Grid search 评估
+    ├── parser/               # 解析
+    │   ├── llm.py                # LLM 输出解析
+    │   └── args.py               # 参数解析
+    ├── preprocess/           # 数据预处理
+    │   ├── dataloader.py         # 数据加载
+    │   └── input_seq.py          # 输入序列格式化
+    ├── logger/               # 日志
+    │   ├── progress_logger.py
+    │   ├── time_logger.py
+    │   └── critic_logger.py
+    └── debug/                # 调试工具
 
-sh/                           # Shell scripts
-├── multi_turn/               # Test-time scaling scripts
-│   ├── common_config.sh      # Shared configuration
-│   ├── standard/             # Standard experiments
-│   │   ├── bird/             # BIRD dataset
-│   │   │   ├── origin/       # Base models
-│   │   │   ├── dapo/         # DAPO trained
-│   │   │   ├── drgrpo/       # DRGRPO trained
-│   │   │   └── grpo/         # GRPO trained
-│   │   ├── spider-dev/       # Spider dev set
-│   │   └── spider-test/      # Spider test set
-│   ├── composition/          # Multi-model composition
-│   ├── critic-data/          # Critic training data generation
-│   ├── critic-train/         # Critic training scripts
-│   │   ├── star/             # STaR training
-│   │   └── rl/               # RL training (GRPO)
-│   └── evaluate_grid_search.sh # Grid search evaluation
-└── single_turn/              # One-turn scripts
-    ├── composition/          # Batch inference
-    └── train/                # RL training (veRL)
+sh/
+├── multi_turn/
+│   ├── common_config.sh      # 共享配置
+│   ├── standard/             # 标准实验 (bird/, spider-dev/, spider-test/)
+│   ├── hybrid/               # 混合模型实验
+│   ├── composition/          # 组合实验
+│   ├── critic-data/          # Critic 数据生成
+│   └── critic-train/         # Critic 训练 (star/, rl/)
+└── single_turn/              # 单轮实验脚本
 ```
 
-## Running Experiments
+## Quick Start
 
-### Environment Setup
 ```bash
 export PYTHONPATH="$PWD/src:$PWD/src/multi_turn:$PYTHONPATH"
-```
 
-### Test-Time Scaling (Main)
-```bash
-# Lineage method (recommended)
+# Lineage 方法 (推荐)
 python src/run.py \
     --model models/qwen3-4b \
     --dataset bird \
@@ -87,126 +72,55 @@ python src/run.py \
     --method lineage \
     --K 16 --M 4 --T 4
 
-# Iteration method
-python src/run.py \
-    --model models/qwen3-4b \
-    --dataset bird \
-    --output results/test \
-    --method iteration \
-    --K 16 --M 4 --T 4
-
-# Quick test with limit
-python src/run.py \
-    --model models/qwen3-4b \
-    --dataset bird \
-    --output results/test \
-    --method lineage \
-    --K 8 --M 2 --T 2 \
-    --limit 10
+# 快速测试
+python src/run.py --model models/qwen3-4b --dataset bird \
+    --output results/test --method lineage --limit 10
 ```
 
-### Using Shell Scripts
-```bash
-# Standard experiment (lineage)
-VERSION=lineage bash sh/multi_turn/standard/bird/origin/qwen3-4b.sh
-
-# Iteration method
-VERSION=iteration bash sh/multi_turn/standard/bird/origin/qwen3-4b.sh
-
-# With sample limit
-VERSION=lineage LIMIT=100 bash sh/multi_turn/standard/bird/origin/qwen3-4b.sh
-```
-
-## Key Files Reference
+## Key Files
 
 | File | Purpose |
 |------|---------|
-| `src/run.py` | Main entry point for self-evolve |
-| `src/multi_turn/variants/lineage_evolve.py` | Lineage (recommended) implementation |
-| `src/multi_turn/variants/iteration_evolve.py` | Iteration implementation |
-| `src/multi_turn/prompt/lineage_prompts.py` | Lineage prompt templates |
-| `src/multi_turn/prompt/iteration_prompts.py` | Iteration prompt templates |
-| `src/multi_turn/base/base_evolve.py` | BaseSelfEvolve class and checkpoint utilities |
-| `src/multi_turn/base/candidate_pool.py` | CandidatePool for SQL candidate management |
-| `src/multi_turn/rewards/single_turn.py` | SQL execution reward (compute_score) |
-| `src/utils/eval/sql_execution.py` | SQL execution engine |
-| `src/utils/preprocess/dataloader.py` | Dataset loaders |
-| `sh/multi_turn/common_config.sh` | Shared shell script configuration |
+| `src/run.py` | 主入口 |
+| `src/multi_turn/variants/lineage_evolve.py` | Lineage 实现 |
+| `src/multi_turn/base/candidate_pool.py` | 候选管理 |
+| `src/multi_turn/base/early_stop.py` | 早停策略 |
+| `src/multi_turn/op/critic_operator.py` | Critic 算子 |
+| `src/multi_turn/prompt/lineage_prompts.py` | Lineage prompts |
+| `src/utils/eval/sql_execution.py` | SQL 执行 |
+| `src/utils/preprocess/dataloader.py` | 数据加载 |
 
-## Self-Evolution Methods
+## Methods
 
-### Iteration (Markovian Aggregation)
-- Per-round aggregation based on M best candidates
-- Selection based on SQL execution results or random
-- Two prompt styles: `exec` (with execution info) or `rsa` (without)
-- File: `src/multi_turn/variants/iteration_evolve.py`
+### Lineage (推荐)
+- LLM Verifier 4维评分 (syntax, schema, logic, completeness)
+- 目标突变 (SELECT/JOIN/WHERE/GROUP)
+- 一致性路由跳过简单问题
 
-### Lineage (Critic-guided Evolution) - Recommended
-- LLM Verifier for 4-dimensional scoring (syntax, schema, logic, completeness)
-- Targeted mutation with specific clause fixing
-- Consistency routing to skip easy problems
-- File: `src/multi_turn/variants/lineage_evolve.py`
+### Iteration
+- 每轮 Markovian 聚合
+- 支持 exec/rsa prompt 风格
 
 ## Common Tasks
 
-### Adding a New Evolution Method
-1. Create new file in `src/multi_turn/variants/`
-2. Inherit from `BaseSelfEvolve` in `src/multi_turn/base/base_evolve.py`
-3. Implement `run_iteration()` method
-4. Register in `src/run.py`
+### 修改 Prompts
+- `src/multi_turn/prompt/lineage_prompts.py`
+- `src/multi_turn/prompt/iteration_prompts.py`
 
-### Modifying Prompts
-- Iteration prompts: `src/multi_turn/prompt/iteration_prompts.py`
-- Lineage prompts: `src/multi_turn/prompt/lineage_prompts.py`
-
-### Adding Evaluation Metrics
-- SQL execution: `src/utils/eval/sql_execution.py`
-- One-turn reward: `src/multi_turn/rewards/single_turn.py`
-- Multi-turn critic reward: `src/multi_turn/rewards/multi_turn_critic.py`
+### 训练 Critic
+```bash
+bash sh/multi_turn/critic-data/raw/generate.sh   # 生成数据
+bash sh/multi_turn/critic-train/star/qwen3-4b.sh # STaR 训练
+bash sh/multi_turn/critic-train/rl/qwen3-4b.sh   # RL 训练
+```
 
 ## Datasets
 
 - **Spider**: `data/Spider/` (dev.json, test_database/)
 - **BIRD**: `data/BIRD/` (dev.json, database/)
 
-Database paths:
-- Spider: `data/Spider/test_database/{db_id}/{db_id}.sqlite`
-- BIRD: `data/BIRD/database/{db_id}/{db_id}.sqlite`
-
-## Output Structure
-
-```
-eval_tmp/inference/{version}/{model}/{method}/{dataset}/
-├── M1/                    # Results for M=1
-│   ├── checkpoints/       # Iteration checkpoints
-│   └── {dataset}_self_evolve_results.json
-├── M2/
-└── M4/
-```
-
-## Debugging
-
-### Check iteration progress
-```python
-import pickle
-data = pickle.load(open('results/checkpoints/iter_0.pkl', 'rb'))
-print(data[0].keys())
-```
-
-### Run with debug logging
-```bash
-python src/run.py \
-    --model models/qwen3-4b \
-    --dataset bird \
-    --output results/debug \
-    --method lineage \
-    --debug \
-    --limit 10
-```
-
 ## Notes
 
-- Models are accessed via symlink: `models/ -> ../../model/`
-- Use `--M-list "1,2,4"` to run multiple M values with single model load
-- Checkpoints are saved after each iteration for resume capability
-- Use `--resume` flag to continue from last checkpoint
+- Models symlink: `models/ -> ../../model/`
+- `--M-list "1,2,4"` 单次加载运行多个 M 值
+- `--resume` 从 checkpoint 恢复

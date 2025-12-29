@@ -84,24 +84,37 @@ python src/run.py \
 ```
 TTS2/
 ├── src/
-│   ├── run.py                    # Main entry point for self-evolve
+│   ├── run.py                    # Main entry point
 │   ├── multi_turn/               # Core self-evolution framework
-│   │   ├── base/                 # Base classes (base_evolve.py, candidate_pool.py)
+│   │   ├── base/                 # Base components
+│   │   │   ├── base_evolve.py        # BaseSelfEvolve class
+│   │   │   ├── candidate_pool.py     # SQL candidate management
+│   │   │   ├── candidate_score.py    # Scoring logic
+│   │   │   ├── candidate_selection.py # Selection strategies
+│   │   │   └── early_stop.py         # Early stopping
+│   │   ├── op/                   # Operators
+│   │   │   ├── critic_operator.py    # Critic calls
+│   │   │   └── generator_operator.py # Generator calls
 │   │   ├── variants/             # Method implementations
-│   │   │   ├── iteration_evolve.py  # Markovian per-round aggregation
-│   │   │   └── lineage_evolve.py    # LLM critic-guided evolution
+│   │   │   ├── iteration_evolve.py   # Markovian aggregation
+│   │   │   └── lineage_evolve.py     # LLM critic-guided (recommended)
 │   │   ├── prompt/               # Prompt templates
-│   │   ├── rewards/              # Reward functions (single_turn.py, multi_turn_critic.py)
+│   │   ├── rewards/              # Reward functions
 │   │   └── trainer/              # Detector + Repairer training
-│   ├── single_turn/              # One-turn inference
-│   └── utils/                    # Utilities (eval/, parser/, preprocess/)
+│   └── utils/                    # Utilities
+│       ├── eval/                 # Evaluation (sql_execution, grid_eval)
+│       ├── parser/               # Parsing (llm, args)
+│       ├── preprocess/           # Data loading
+│       └── logger/               # Logging utilities
 │
 ├── sh/
-│   └── multi_turn/               # Test-time scaling scripts
-│       ├── standard/             # Standard experiments (bird/, spider-dev/, spider-test/)
-│       ├── composition/          # Multi-stage pipelines
-│       ├── critic-data/          # Data generation scripts
-│       └── critic-train/         # Critic training (star/, rl/)
+│   ├── multi_turn/               # Multi-turn experiments
+│   │   ├── standard/             # Standard experiments
+│   │   ├── hybrid/               # Hybrid model experiments
+│   │   ├── composition/          # Composition experiments
+│   │   ├── critic-data/          # Data generation
+│   │   └── critic-train/         # Critic training (star/, rl/)
+│   └── single_turn/              # Single-turn experiments
 │
 ├── data/
 │   ├── Spider/                   # Spider dataset

@@ -46,7 +46,3 @@ python src/run.py \
     || { echo "Error in experiment"; exit 1; }
 echo "✓ Phase 1 completed"
 
-# ============================================================
-# Evaluate
-# ============================================================
-bash sh/multi_turn/evaluate_grid_search.sh "$BASE_DIR" "$EVAL_DIR" "${MODEL_TAG}-${VERSION}" "$DATASET"

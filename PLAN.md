@@ -1,266 +1,145 @@
-# TTS² ACL Submission Plan
+# TTS² Development Plan (Revised)
 
-**Deadline**: 15 days from now
-**Target**: ACL 2025
-
----
-
-## Timeline Overview
-
-```
-Day 1-3:   Core experiments (TTS² full results)
-Day 4-7:   Baseline implementations & comparisons
-Day 8-10:  Ablation studies & analysis
-Day 11-13: Paper writing
-Day 14:    Polish & internal review
-Day 15:    Final submission
-```
+**Focus**: 实验改进 > 复现 baseline
+**Priority**: 1. 数据集扩展 2. Critic/Gen 训练 3. Prompt/Context 优化
 
 ---
 
-## Phase 1: Core Experiments (Day 1-3)
+## Priority 1: 数据集扩展 (HIGH)
 
-### Day 1: TTS² Main Results
-- [ ] Run V3 on Spider-dev (all models: qwen3-4b, qwen3-30b, qwen3b, qwen7b)
-- [ ] Run V3 on Spider-test
-- [ ] Run V3 on BIRD
-- [ ] Collect execution accuracy (EX) and exact match (EM) metrics
+### 目标
+扩展到更多数据集，增强泛化性和论文说服力
 
-### Day 2: V1/V2 Baselines (Internal)
-- [ ] Run V1 (RSA) on Spider-dev, BIRD
-- [ ] Run V2 (Execution) on Spider-dev, BIRD
-- [ ] Document V1 → V2 → V3 improvement
+### 任务
+- [ ] **SynSQL** 集成
+  - 已有 dataloader 支持 (`load_synsql`)
+  - 验证数据格式兼容性
+  - 运行 baseline 实验
 
-### Day 3: Detector Variants
-- [ ] V3 with base model (no STaR, no GRPO)
-- [ ] V3 with STaR-only detector
-- [ ] V3 with STaR+GRPO detector
-- [ ] Compile main results table
+- [ ] **WikiSQL** (可选)
+  - 简单数据集，用于展示 scaling 效果
+  - 需要添加 dataloader
 
-**Deliverable**: Main results table (Table 1)
+- [ ] **KaggleDBQA** (可选)
+  - 真实世界数据集
+  - 复杂度介于 Spider 和 BIRD 之间
 
----
-
-## Phase 2: Baseline Comparisons (Day 4-7)
-
-### Day 4: Prompt-based Methods
-- [ ] **DIN-SQL** implementation/reproduction
-  - Paper: https://arxiv.org/abs/2304.11015
-  - Key: Schema linking + decomposition
-- [ ] **DAIL-SQL** implementation/reproduction
-  - Paper: https://arxiv.org/abs/2308.15363
-  - Key: Question-SQL pair selection
-
-### Day 5: Multi-Agent & Recent SOTA
-- [ ] **MAC-SQL** (if code available)
-  - Paper: https://arxiv.org/abs/2312.11242
-  - Key: Selector + Decomposer + Refiner agents
-- [ ] **CHESS**
-  - Paper: https://arxiv.org/abs/2405.16755
-  - Key: Contextual schema filtering
-
-### Day 6: Self-Correction Baselines
-- [ ] **Self-Refine** adaptation for SQL
-  - Paper: https://arxiv.org/abs/2303.17651
-  - Implement: Generate → Feedback → Refine loop
-- [ ] **Self-Debug** adaptation for SQL
-  - Paper: https://arxiv.org/abs/2304.05128
-  - Implement: Generate → Execute → Debug loop
-
-### Day 7: Results Compilation
-- [ ] Run all baselines on Spider-dev, BIRD
-- [ ] Ensure fair comparison (same base model where possible)
-- [ ] Create comparison table
-
-**Deliverable**: Baseline comparison table (Table 2)
+### 实现步骤
+1. 在 `src/utils/preprocess/dataloader.py` 添加新数据集 loader
+2. 在 `src/utils/eval/` 添加对应评估脚本
+3. 在 `sh/multi_turn/standard/` 添加实验脚本
 
 ---
 
-## Phase 3: Ablation Studies (Day 8-10)
+## Priority 2: Critic/Gen 训练 (HIGH)
 
-### Day 8: Scaling Analysis
-- [ ] **K scaling**: K ∈ {2, 4, 8, 16, 32} with fixed M=4, T=3
-- [ ] **M scaling**: M ∈ {1, 2, 4, 8} with fixed K=16, T=3
-- [ ] **T scaling**: T ∈ {1, 2, 3, 4, 5} with fixed K=16, M=4
-- [ ] Plot: Accuracy vs Compute (FLOPs or tokens generated)
+### 目标
+训练更好的 Critic 模型，提升 mutation target 识别准确率
 
-### Day 9: Component Ablation
-- [ ] V3 w/o LLM Verifier (use execution only)
-- [ ] V3 w/o Target Mutation (random mutation)
-- [ ] V3 w/o Early Stopping
-- [ ] V3 w/o Aggregated Mutation (single candidate)
-- [ ] V3 w/o Over-generation
+### Critic 训练流程
+```
+数据生成 → STaR 训练 → RL 训练 (GRPO)
+```
 
-### Day 10: Analysis
-- [ ] Error analysis: What types of errors does TTS² fix?
-- [ ] Case study: 3-5 examples showing evolution process
-- [ ] Compute efficiency analysis: tokens/accuracy trade-off
+### 任务
+- [ ] **数据生成**
+  - `sh/multi_turn/critic-data/raw/generate.sh`
+  - 从 self-evolve 过程中收集 (question, sql, target) 三元组
+  - 确保正负样本平衡
 
-**Deliverable**:
-- Scaling curves (Figure 2)
-- Ablation table (Table 3)
-- Case study examples (Figure 3)
+- [ ] **STaR 训练**
+  - `sh/multi_turn/critic-train/star/`
+  - 使用 LlamaFactory 进行 SFT
+  - 验证 loss 收敛
+
+- [ ] **RL 训练 (可选)**
+  - `sh/multi_turn/critic-train/rl/`
+  - 使用 GRPO 进一步优化
+  - 需要定义好 reward function
+
+### 关键文件
+- `src/multi_turn/trainer/detector/data_gen/` - 数据生成
+- `src/multi_turn/trainer/detector/training/` - 训练脚本
+- `src/multi_turn/op/critic_operator.py` - Critic 调用
 
 ---
 
-## Phase 4: Paper Writing (Day 11-13)
+## Priority 3: Prompt/Context 优化 (MEDIUM)
 
-### Day 11: Structure & Introduction
-- [ ] Create paper skeleton (LaTeX)
-- [ ] Write Abstract (200 words)
-- [ ] Write Introduction
-  - Motivation: LLMs still make errors on complex SQL
-  - Insight: Test-time compute can improve quality
-  - Contribution summary (3 points)
-- [ ] Write Related Work
-  - Text2SQL methods
-  - Test-time scaling / self-correction
-  - RL for code generation
+### 目标
+优化 prompt 和 context management，提升模型效果
 
-### Day 12: Method & Experiments
-- [ ] Write Method section
-  - Problem formulation
-  - V3 algorithm (with pseudocode)
-  - Detector training (STaR + GRPO)
-- [ ] Write Experiments section
-  - Setup (datasets, metrics, baselines)
-  - Main results
-  - Baseline comparisons
-  - Ablation studies
-- [ ] Create all figures and tables
+### 任务
+- [ ] **Lineage Prompt 优化**
+  - `src/multi_turn/prompt/lineage_prompts.py`
+  - 改进 mutation target 描述
+  - 优化 verifier scoring prompt
 
-### Day 13: Analysis & Conclusion
-- [ ] Write Analysis section
-  - Scaling behavior
-  - Error analysis
-  - Case studies
-- [ ] Write Conclusion
-- [ ] Write Limitations section
-- [ ] Complete Appendix
-  - Prompt templates
-  - Hyperparameters
-  - Additional results
+- [ ] **Context Management**
+  - 控制 context 长度，避免超出模型限制
+  - 优化历史信息的选择和压缩
+  - 考虑 sliding window 策略
 
-**Deliverable**: Complete paper draft
+- [ ] **Schema Linking 改进**
+  - `src/utils/preprocess/input_seq.py`
+  - 更好的 schema 表示
+  - 相关列/表的筛选
 
 ---
 
-## Phase 5: Polish & Submit (Day 14-15)
+## Priority 4: Ablation 实验 (LOW)
 
-### Day 14: Internal Review
-- [ ] Proofread entire paper
-- [ ] Check all numbers are correct
-- [ ] Verify reproducibility (commands in appendix)
-- [ ] Check formatting (ACL template)
-- [ ] Send to co-authors/advisors for quick review
+### 任务
+- [ ] **Scaling Analysis**
+  - K scaling: K ∈ {4, 8, 16, 32}
+  - M scaling: M ∈ {1, 2, 4}
+  - T scaling: T ∈ {1, 2, 3, 4}
 
-### Day 15: Final Submission
-- [ ] Address any feedback
-- [ ] Final proofread
-- [ ] Prepare supplementary materials
-- [ ] Submit to OpenReview/ARR
+- [ ] **Component Ablation**
+  - w/o LLM Verifier
+  - w/o Target Mutation
+  - w/o Early Stopping
 
 ---
 
-## Key Results to Report
+## 关键结果表格
 
-### Main Table (Table 1): TTS² Results
+### Main Results
 ```
-| Model      | Method | Spider-dev | Spider-test | BIRD |
-|------------|--------|------------|-------------|------|
-| Qwen3-4B   | V1     | ?          | ?           | ?    |
-| Qwen3-4B   | V2     | ?          | ?           | ?    |
-| Qwen3-4B   | V3     | ?          | ?           | ?    |
-| Qwen3-30B  | V3     | ?          | ?           | ?    |
-```
-
-### Baseline Comparison (Table 2)
-```
-| Method       | Type          | Spider-dev | BIRD |
-|--------------|---------------|------------|------|
-| DIN-SQL      | Prompt        | ?          | ?    |
-| DAIL-SQL     | Prompt        | ?          | ?    |
-| MAC-SQL      | Multi-Agent   | ?          | ?    |
-| Self-Refine  | Self-Correct  | ?          | ?    |
-| Self-Debug   | Self-Correct  | ?          | ?    |
-| TTS² (Ours)  | Test-Time     | ?          | ?    |
+| Model      | Method    | Spider-dev | BIRD |
+|------------|-----------|------------|------|
+| Qwen3-4B   | Iteration | ?          | ?    |
+| Qwen3-4B   | Lineage   | ?          | ?    |
+| Qwen3-30B  | Lineage   | ?          | ?    |
 ```
 
-### Ablation (Table 3)
+### Ablation
 ```
-| Variant                    | Spider-dev | BIRD |
-|----------------------------|------------|------|
-| TTS² Full (V3)             | ?          | ?    |
-| - w/o LLM Verifier         | ?          | ?    |
-| - w/o Target Mutation      | ?          | ?    |
-| - w/o Early Stopping       | ?          | ?    |
-| - w/o STaR Training        | ?          | ?    |
-| - w/o GRPO Training        | ?          | ?    |
+| Variant              | Spider-dev | BIRD |
+|----------------------|------------|------|
+| Full (Lineage)       | ?          | ?    |
+| - w/o LLM Verifier   | ?          | ?    |
+| - w/o Target Mutation| ?          | ?    |
+| - w/o Early Stopping | ?          | ?    |
 ```
 
 ---
 
-## Risk Mitigation
+## 风险应对
 
-### If baselines take too long:
-- Use reported numbers from papers (cite properly)
-- Focus on Self-Refine/Self-Debug (easier to implement)
-- Prioritize ablations over all baselines
-
-### If results are not SOTA:
-- Emphasize scaling analysis (unique contribution)
-- Focus on efficiency (accuracy per compute)
-- Highlight specific improvements (complex queries, JOINs, etc.)
-
-### If writing takes too long:
-- Use bullet points first, prose later
-- Reuse text from related work surveys
-- Focus on Method + Experiments first
+- **Baseline 复现困难**: 直接引用论文数据
+- **效果不够 SOTA**: 强调 scaling 分析和效率
+- **时间不够**: 优先完成 Priority 1-2
 
 ---
 
-## Daily Checklist Template
+## 参考资源
 
-```
-Day N: [Date]
-Morning:
-- [ ] Task 1
-- [ ] Task 2
+### Papers
+- Spider: Yu et al., 2018
+- BIRD: Li et al., 2023
+- STaR: Zelikman et al., 2022
+- GRPO: Shao et al., 2024
 
-Afternoon:
-- [ ] Task 3
-- [ ] Task 4
-
-Evening:
-- [ ] Review progress
-- [ ] Plan next day
-
-Blockers:
--
-
-Notes:
--
-```
-
----
-
-## Resources
-
-### Papers to Cite
-1. Spider: Yu et al., 2018
-2. BIRD: Li et al., 2023
-3. DIN-SQL: Pourreza & Rafiei, 2023
-4. DAIL-SQL: Gao et al., 2023
-5. Self-Refine: Madaan et al., 2023
-6. Self-Debug: Chen et al., 2023
-7. STaR: Zelikman et al., 2022
-8. GRPO: Shao et al., 2024
-
-### Code References
-- DIN-SQL: https://github.com/MohammadrezaPourreza/Few-shot-NL2SQL-with-prompting
-- DAIL-SQL: https://github.com/BeachWang/DAIL-SQL
-- MAC-SQL: https://github.com/wbbeyourself/MAC-SQL
-
----
-
-**Good luck! Stay focused, one day at a time.**
+### 相关工作 (引用数据即可)
+- DIN-SQL, DAIL-SQL, MAC-SQL, Self-Refine, Self-Debug

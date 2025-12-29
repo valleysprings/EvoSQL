@@ -152,7 +152,6 @@ python src/run.py \
 | `--no-skip-consistent` | 不跳过一致问题 | False |
 | `--force-evolve` | 强制进化 | False |
 | `--rollout-multiplier` | 过采样倍数 | 1 |
-| `--first-round-temperature` | 首轮温度 | 同 --temperature |
 
 ---
 

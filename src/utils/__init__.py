@@ -1,38 +1,25 @@
 """
-Utils module for SQL-R2.
+Utils module for TTS2.
 
 Structure:
-- parser/: Parse SQL and LLM outputs
-  - llm: Parse LLM responses to extract SQL
-  - sql: SQL string parsing
-  - for_eval: Single-shard extraction for pass@K evaluation
-  - for_critic: Multi-shard extraction for critic training
-- preprocess/: Data preprocessing
-  - input_seq: Prepare input sequences
-  - sql_exec: SQL execution and validation
-- logger/: Logging utilities
-  - vllm_debug: vLLM debug logger
+- parser/: LLM 输出解析
+  - llm: 从 LLM 响应中提取 SQL
+- eval/: 评估工具
+  - sql_execution: SQL 执行和比较
+  - evaluation_bird/spider: 数据集评估
+- preprocess/: 数据预处理
+  - input_seq: 输入序列构建
+  - dataloader: 数据集加载
+- logger/: 日志工具
+
+Note: Import from submodules directly to avoid circular imports.
+  e.g., from utils.parser.llm import extract_sql_from_response
 """
 
-# Re-export commonly used functions for backward compatibility
-from .parser import (
-    extract_sql_from_response,
-    get_exec_status_string,
-)
-
-from .preprocess import (
-    execute_sql_check,
-    execute_candidates_parallel,
-)
-
-from .logger import VLLMDebugLogger, CriticLogger, ExecLogger
-
+# Only export submodule names, not functions (avoid deep import chains)
 __all__ = [
-    'extract_sql_from_response',
-    'get_exec_status_string',
-    'execute_sql_check',
-    'execute_candidates_parallel',
-    'VLLMDebugLogger',
-    'CriticLogger',
-    'ExecLogger',
+    'parser',
+    'eval',
+    'preprocess',
+    'logger',
 ]

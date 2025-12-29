@@ -61,19 +61,19 @@ get_method_args() {
             ;;
         lineage)
             # Lineage-based evolution with LLM critic (recommended)
-            echo "--method lineage --first-round-temperature 0.6"
+            echo "--method lineage"
             ;;
         lineage-overgen)
             # Lineage with over-generation
-            echo "--method lineage --first-round-temperature 0.6 --rollout-multiplier 4"
+            echo "--method lineage --rollout-multiplier 4"
             ;;
         lineage-force)
             # 强制evolve：不跳过一致问题 + 即使LLM选NONE也evolve
-            echo "--method lineage --first-round-temperature 0.6 --no-skip-consistent --force-evolve"
+            echo "--method lineage --no-skip-consistent --force-evolve"
             ;;
         lineage-force-overgen)
             # 强制evolve + over-generation
-            echo "--method lineage --first-round-temperature 0.6 --rollout-multiplier 4 --no-skip-consistent --force-evolve"
+            echo "--method lineage --rollout-multiplier 4 --no-skip-consistent --force-evolve"
             ;;
         *)
             echo "Unknown VERSION: $VERSION" >&2

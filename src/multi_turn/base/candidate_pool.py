@@ -22,6 +22,13 @@ import pickle
 from pathlib import Path
 
 from utils.eval.sql_execution import compare_results as _exec_compare_results
+from multi_turn.base.candidate_score import (
+    compute_decayed_confidence,
+    compute_decayed_verifier_scores,
+    compute_consistency_bonuses,
+    update_candidate_scores,
+    mark_invalid_zero as _mark_invalid_zero,
+)
 
 
 @dataclass
@@ -168,7 +175,13 @@ class ProblemState:
         - Scores will be averaged when updated
 
         Returns True if valid (has result), False otherwise.
+        Returns False and skips if no SQL (parse error during generation).
         """
+        sql = candidate.get('sql', '')
+        if not sql or not sql.strip():
+            # No SQL generated (parse error) - don't add to pool
+            return False
+
         exec_info = candidate.get('exec_info', {})
         is_syntax_valid = exec_info.get('syntax_valid', False)
         has_result = exec_info.get('has_result', False)
@@ -176,7 +189,6 @@ class ProblemState:
         candidate['syntax_only_valid'] = is_syntax_valid
         candidate['valid'] = is_syntax_valid and has_result
 
-        sql = candidate.get('sql', '')
         norm_sql = self._normalize_sql(sql)
 
         # Check for duplicate by normalized SQL only
@@ -310,59 +322,72 @@ class ProblemState:
     # Top-K Selection
     # =========================================================================
 
-    def get_top_k(self, k: int) -> List[Dict]:
-        """Get top-K candidates (valid first, then invalid, both by confidence)."""
-        valid = sorted(self.get_valid(), key=lambda x: x.get('confidence', 0), reverse=True)
-        invalid = sorted(self.get_invalid(), key=lambda x: x.get('confidence', 0), reverse=True)
-        result = valid[:k]
-        if len(result) < k:
-            result.extend(invalid[:k - len(result)])
-        return result
-
-    def get_top_k_valid(self, k: int) -> List[Dict]:
-        """Get top-K valid candidates sorted by confidence."""
-        valid = self.get_valid()
-        if not valid:
-            return []
-        sorted_valid = sorted(
-            valid,
-            key=lambda x: (x.get('confidence', 0), x.get('count', 1)),
-            reverse=True,
-        )
-        return sorted_valid[:k]
-
-    def get_top_k_by_iter(self, t: int, k: int, valid_only: bool = True, gamma: float = 0.9) -> List[Dict]:
+    def get_top_k(
+        self,
+        k: int,
+        t: Optional[int] = None,
+        valid_only: bool = True,
+        gamma: float = 0.9,
+        consistency_weight: float = 0.5,
+    ) -> List[Dict]:
         """
-        Top-K filtered by created_iter cutoff with on-the-fly confidence computation.
-
-        IMPORTANT: Confidence is computed on-the-fly for timestamp t because
-        gamma decay means confidence varies at different timestamps.
+        Get top-K candidates from entire lineage with on-the-fly confidence computation.
 
         Args:
-            t: Timestamp cutoff (only candidates with created_iter <= t)
             k: Number of candidates to return
+            t: Optional timestamp cutoff (None = use current_iter)
             valid_only: Only consider valid candidates
             gamma: Decay factor for confidence computation
+            consistency_weight: Weight for consistency bonus
 
         Returns:
-            Top-K candidates sorted by confidence computed at time t
+            Top-K candidates sorted by confidence
         """
+        if t is None:
+            t = self.current_iter
+        from collections import Counter
+
         base = self.get_by_iter_leq(t, valid_only=valid_only)
 
+        # Compute consistency bonus based on candidates at time t
+        # bonus = weight * max_score * consistency_ratio
+        # Max bonus = 0.5 * 10 = 5 when all candidates have same result
+        max_score = 10.0
+        n_valid = len(base)
+        if n_valid > 0:
+            hash_counts = Counter(
+                c.get('exec_info', {}).get('result_hash')
+                for c in base
+                if c.get('exec_info', {}).get('result_hash') is not None
+            )
+            consistency_bonuses = {
+                h: consistency_weight * max_score * (count / n_valid)
+                for h, count in hash_counts.items()
+            }
+        else:
+            consistency_bonuses = {}
+
         # Compute confidence on-the-fly for each candidate at timestamp t
+        from multi_turn.base.candidate_score import compute_decayed_confidence
+
         candidates_with_conf = []
         for cand in base:
             # Filter score_history to only include scores at timestamp <= t
             score_history = cand.get('score_history', [])
             valid_scores = [(conf, ts) for conf, ts in score_history if ts <= t]
 
+            # Get consistency bonus
+            result_hash = cand.get('exec_info', {}).get('result_hash')
+            bonus = consistency_bonuses.get(result_hash, 0.0) if result_hash else 0.0
+
             if valid_scores:
-                # Aggregate scores with gamma decay, then average
-                # conf_at_t = mean(conf_i * gamma^(t - ts_i)) for all scores at ts_i <= t
-                conf_at_t = self._compute_decayed_confidence(valid_scores, t, gamma)
+                # Aggregate scores with gamma decay + consistency bonus
+                conf_at_t = compute_decayed_confidence(
+                    valid_scores, t, gamma, consistency_bonus=bonus
+                )
             else:
                 # No scores at timestamp <= t means not yet scored at this time
-                conf_at_t = 0.0
+                conf_at_t = 0.0  # No score, no bonus
 
             candidates_with_conf.append((cand, conf_at_t))
 
@@ -371,197 +396,55 @@ class ProblemState:
 
         return [cand for cand, _ in candidates_with_conf[:k]]
 
-    def top_k_at(self, t: Optional[int], k: int, valid_only: bool = True, gamma: float = 0.9) -> List[Dict[str, Any]]:
-        """Get top-K candidates at time t."""
-        return self.get_top_k_by_iter(t, k, valid_only=valid_only, gamma=gamma)
-
-    def get_best_base(self) -> Optional[Dict]:
-        """Get the candidate with highest confidence as base for over-gen."""
-        if not self.candidates:
-            return None
-        return max(self.candidates, key=lambda x: x.get('confidence', 0))
-
     # =========================================================================
-    # Score Management
+    # Candidate Selection (delegates to selection module)
     # =========================================================================
 
-    def _compute_decayed_confidence(
+    def group_candidates_for_mutation(
         self,
-        score_history: List[tuple],
-        current_iter: int,
-        gamma: float = 0.9
-    ) -> float:
-        """
-        Compute confidence with temporal decay (like RL gamma discount).
+        num_groups: int,
+        M: int = 4,
+        iteration: int = 1,
+        T: int = 4,
+        seed: int = 42,
+        use_consistency_bonus: bool = True,
+        consistency_weight: float = 0.5,
+    ) -> List[List[Dict]]:
+        """Sample candidates from pool into groups for mutation."""
+        from multi_turn.base.candidate_selection import group_candidates_for_mutation
+        from multi_turn.base.candidate_score import compute_consistency_bonuses
 
-        Earlier scores are decayed more heavily. Formula:
-        - For each (score, timestamp): decayed = score * gamma^(current_iter - timestamp)
-        - Final confidence = mean(all decayed scores)
+        if use_consistency_bonus:
+            consistency_bonuses = compute_consistency_bonuses(self.candidates, consistency_weight)
+        else:
+            consistency_bonuses = None
 
-        Args:
-            score_history: List of (confidence, timestamp) tuples
-            current_iter: Current iteration for decay calculation
-            gamma: Decay factor (0 < gamma <= 1), default 0.9
+        return group_candidates_for_mutation(
+            self.candidates, num_groups,
+            M=M, iteration=iteration, T=T, seed=seed,
+            consistency_bonuses=consistency_bonuses
+        )
 
-        Returns:
-            Decayed average confidence score
-        """
-        if not score_history:
-            return 0.0
 
-        decayed_scores = []
-        for conf, timestamp in score_history:
-            # Decay scores: score * gamma^(time_diff)
-            # Current round scores are not decayed (time_diff = 0)
-            time_diff = current_iter - timestamp
-            decayed = conf * (gamma ** time_diff)
-            decayed_scores.append(decayed)
+    # =========================================================================
+    # Score Management (delegates to candidate_score module)
+    # =========================================================================
 
-        return sum(decayed_scores) / len(decayed_scores)
-
-    def _compute_decayed_verifier_scores(
+    def update_scores(
         self,
-        verifier_history: List[tuple],
-        current_iter: int,
-        gamma: float = 0.9
-    ) -> Dict[str, float]:
-        """
-        Compute decayed verifier scores for all dimensions.
-
-        Args:
-            verifier_history: List of (verifier_scores_dict, timestamp) tuples
-            current_iter: Current iteration for decay calculation
-            gamma: Decay factor
-
-        Returns:
-            Dict with decayed average for each dimension
-        """
-        if not verifier_history:
-            return {'syntax': 0, 'schema': 0, 'logic': 0, 'completeness': 0, 'confidence': 0}
-
-        keys = ['syntax', 'schema', 'logic', 'completeness']
-        result = {k: 0.0 for k in keys}
-
-        for scores, timestamp in verifier_history:
-            time_diff = current_iter - timestamp
-            decay = gamma ** time_diff
-            for k in keys:
-                result[k] += scores.get(k, 0) * decay
-
-        n = len(verifier_history)
-        for k in keys:
-            result[k] /= n
-
-        # confidence is computed separately
-        return result
-
-    def update_scores(self, scored_candidates: List[Dict], gamma: float = 0.9):
-        """
-        Update confidence scores with temporal decay (gamma discount).
-
-        Scores are stored as (confidence, timestamp) pairs. Final confidence
-        is computed as the decayed average, where earlier scores are weighted
-        less (similar to RL gamma discount).
-
-        Args:
-            scored_candidates: List of candidates with new scores
-            gamma: Decay factor for temporal discount (default 0.9)
-        """
-        score_map = {}
-        for c in scored_candidates:
-            norm_sql = self._normalize_sql(c.get('sql', ''))
-            if norm_sql:
-                score_map[norm_sql] = c
-
-        for cand in self.candidates:
-            norm_sql = self._normalize_sql(cand.get('sql', ''))
-            if norm_sql and norm_sql in score_map:
-                scored = score_map[norm_sql]
-                new_conf = scored.get('confidence', 0)
-                new_scores = scored.get('verifier_scores', {})
-                timestamp = self.current_iter
-
-                # Initialize score_history if not exists
-                if 'score_history' not in cand:
-                    cand['score_history'] = []
-                if 'verifier_history' not in cand:
-                    cand['verifier_history'] = []
-
-                # Append new score with timestamp
-                cand['score_history'].append((new_conf, timestamp))
-                cand['verifier_history'].append((new_scores.copy(), timestamp))
-
-                # Update score_count for backward compatibility
-                cand['score_count'] = len(cand['score_history'])
-
-                # Compute decayed confidence
-                cand['confidence'] = self._compute_decayed_confidence(
-                    cand['score_history'],
-                    self.current_iter,
-                    gamma
-                )
-
-                # Compute decayed verifier scores
-                decayed_verifier = self._compute_decayed_verifier_scores(
-                    cand['verifier_history'],
-                    self.current_iter,
-                    gamma
-                )
-                decayed_verifier['confidence'] = cand['confidence']
-                cand['verifier_scores'] = decayed_verifier
-
-                # Targets
-                existing_targets = cand.get('targets', [])
-                new_target = scored.get('next_target')
-                if new_target and new_target not in existing_targets:
-                    existing_targets.append(new_target)
-                cand['targets'] = existing_targets
-                cand['next_target'] = new_target
-
-                # Text fields
-                for field in ['issues', 'reasoning']:
-                    if scored.get(field):
-                        old_val = cand.get(field, '')
-                        new_val = scored[field]
-                        if old_val and new_val not in old_val:
-                            cand[field] = f"{old_val} | {new_val}"
-                        else:
-                            cand[field] = new_val
-
-                if 'verifier_raw_response' in scored:
-                    cand['verifier_raw_response'] = scored['verifier_raw_response']
-
-    def recompute_all_confidences(self, gamma: float = 0.9):
-        """
-        Recompute all candidate confidences with current iteration and gamma.
-
-        Call this after current_iter changes to update decay weights.
-        """
-        for cand in self.candidates:
-            if 'score_history' in cand and cand['score_history']:
-                cand['confidence'] = self._compute_decayed_confidence(
-                    cand['score_history'],
-                    self.current_iter,
-                    gamma
-                )
-                if 'verifier_history' in cand:
-                    decayed_verifier = self._compute_decayed_verifier_scores(
-                        cand['verifier_history'],
-                        self.current_iter,
-                        gamma
-                    )
-                    decayed_verifier['confidence'] = cand['confidence']
-                    cand['verifier_scores'] = decayed_verifier
+        scored_candidates: List[Dict],
+        gamma: float = 0.9,
+        consistency_weight: float = 0.5,
+    ):
+        """Update confidence scores. Delegates to candidate_score module."""
+        update_candidate_scores(
+            self.candidates, scored_candidates, self.current_iter,
+            self._normalize_sql, gamma, consistency_weight
+        )
 
     def mark_invalid_zero(self):
         """Mark all invalid candidates with confidence=0."""
-        for cand in self.get_invalid():
-            if 'confidence' not in cand:
-                cand['confidence'] = 0
-                cand['verifier_scores'] = {
-                    'syntax': 0, 'schema': 0, 'logic': 0,
-                    'completeness': 0, 'confidence': 0
-                }
+        _mark_invalid_zero(self.candidates)
 
     # =========================================================================
     # Serialization for Checkpoint/Resume

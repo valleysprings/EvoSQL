@@ -5,8 +5,6 @@ Centralized parsing functions for extracting structured data from LLM responses.
 This module handles:
 1. SQL extraction from model responses
 2. Verifier score/target parsing
-
-Note: This does NOT handle SQL syntax parsing (see rewards/parse.py for that).
 """
 
 import re
@@ -167,7 +165,8 @@ def _parse_json_data(data: Dict) -> Optional[Dict[str, Any]]:
         "reasoning": "<step-by-step analysis>",
         "scores": {"syntax": 0-10, "schema": 0-10, "logic": 0-10, "completeness": 0-10},
         "issues": "<specific issues found>",
-        "target": "<mutation target>" or ["TARGET1", "TARGET2"] (supports multiple)
+        "target": "<mutation target>" or ["TARGET1", "TARGET2"] (supports multiple),
+        "verification_sqls": [{"purpose": "...", "sql": "..."}] or null
     }
 
     CONFIDENCE = weighted average of scores
@@ -189,6 +188,7 @@ def _parse_json_data(data: Dict) -> Optional[Dict[str, Any]]:
         'reasoning': '',  # Store detector's reasoning chain
         'target': None,
         'targets': [],  # Support multiple targets
+        'verification_sqls': [],  # Verification SQLs from critic
     }
 
     # Extract scores
@@ -199,21 +199,10 @@ def _parse_json_data(data: Dict) -> Optional[Dict[str, Any]]:
         result['logic'] = min(10, max(0, int(scores.get('logic', 5))))
         result['completeness'] = min(10, max(0, int(scores.get('completeness', 5))))
 
-        # CONFIDENCE = weighted average (NOT min!)
-        # Import weights from lineage_evolve configuration
-        try:
-            from multi_turn.variants.lineage_evolve import CONFIDENCE_WEIGHTS
-            weights = CONFIDENCE_WEIGHTS
-        except ImportError:
-            # Fallback weights if import fails
-            weights = {'syntax': 0.15, 'schema': 0.15, 'logic': 0.40, 'completeness': 0.30}
-
-        result['confidence'] = int(round(
-            weights['syntax'] * result['syntax'] +
-            weights['schema'] * result['schema'] +
-            weights['logic'] * result['logic'] +
-            weights['completeness'] * result['completeness']
-        ))
+        # CONFIDENCE = min(syntax, avg(schema, logic, completeness))
+        # Syntax is the foundation - if syntax is wrong, nothing else matters
+        other_avg = (result['schema'] + result['logic'] + result['completeness']) / 3
+        result['confidence'] = int(round(min(result['syntax'], other_avg)))
 
     # Extract target(s) - support both single string and list
     raw_target = data.get('target', data.get('targets', ''))
@@ -247,12 +236,27 @@ def _parse_json_data(data: Dict) -> Optional[Dict[str, Any]]:
     # Extract issues (specific problems found)
     issues = data.get('issues', '')
     if issues and str(issues).lower() != 'none':
-        result['issues'] = str(issues)[:500]
+        result['issues'] = str(issues)
 
     # Extract reasoning (detector's analysis chain) - important for aggregation prompt
     reasoning = data.get('reasoning', '')
     if reasoning:
-        result['reasoning'] = str(reasoning)[:1000]  # Keep more for aggregation
+        result['reasoning'] = str(reasoning)[:2000]  # Keep more for aggregation
+
+    # Extract verification SQLs (for multi-hop reasoning)
+    verification_sqls = data.get('verification_sqls', None)
+    if verification_sqls and isinstance(verification_sqls, list):
+        valid_verifications = []
+        for v in verification_sqls:
+            if not isinstance(v, dict):
+                continue
+            sql = v.get('sql', '')
+            if sql and isinstance(sql, str) and 'SELECT' in sql.upper():
+                valid_verifications.append({
+                    'purpose': str(v.get('purpose', 'check'))[:50],
+                    'sql': sql.strip(),
+                })
+        result['verification_sqls'] = valid_verifications[:3]  # Max 3 verification SQLs
 
     return result
 
@@ -310,6 +314,85 @@ def parse_score_and_target(response: str) -> Dict[str, Any]:
 
     # JSON parse failed - return default with confidence=0
     return result
+
+
+# =============================================================================
+# VERIFICATION SQL PARSING
+# =============================================================================
+
+def parse_verification_response(response: str) -> List[Dict[str, Any]]:
+    """
+    Parse verification SQL response from LLM.
+
+    Expected JSON format:
+    {
+        "verifications": [
+            {"purpose": "count_check", "description": "...", "sql": "SELECT ..."},
+            {"purpose": "range_check", "description": "...", "sql": "SELECT ..."},
+            ...
+        ]
+    }
+
+    Args:
+        response: Raw LLM response text
+
+    Returns:
+        List of verification dicts with keys: purpose, description, sql
+        Returns empty list if parse fails
+    """
+    import json as json_module
+
+    # Try to find JSON in code block
+    code_block_match = re.search(r'```(?:json)?\s*(\{[\s\S]*?\})\s*```', response)
+    if code_block_match:
+        try:
+            data = json_module.loads(code_block_match.group(1))
+            if 'verifications' in data and isinstance(data['verifications'], list):
+                return _validate_verifications(data['verifications'])
+        except (json_module.JSONDecodeError, ValueError, TypeError):
+            pass
+
+    # Try to find raw JSON
+    brace_count = 0
+    start_idx = -1
+    for i, char in enumerate(response):
+        if char == '{':
+            if brace_count == 0:
+                start_idx = i
+            brace_count += 1
+        elif char == '}':
+            brace_count -= 1
+            if brace_count == 0 and start_idx >= 0:
+                json_str = response[start_idx:i+1]
+                try:
+                    data = json_module.loads(json_str)
+                    if 'verifications' in data and isinstance(data['verifications'], list):
+                        return _validate_verifications(data['verifications'])
+                except (json_module.JSONDecodeError, ValueError, TypeError):
+                    pass
+                start_idx = -1
+
+    return []
+
+
+def _validate_verifications(verifications: List[Dict]) -> List[Dict[str, Any]]:
+    """Validate and clean verification list."""
+    valid = []
+    for v in verifications:
+        if not isinstance(v, dict):
+            continue
+        sql = v.get('sql', '')
+        if not sql or not isinstance(sql, str):
+            continue
+        # Must contain SELECT
+        if 'SELECT' not in sql.upper():
+            continue
+        valid.append({
+            'purpose': str(v.get('purpose', 'unknown')),
+            'description': str(v.get('description', ''))[:1000],
+            'sql': sql.strip(),
+        })
+    return valid[:5]  # Max 5 verification SQLs
 
 
 # =============================================================================

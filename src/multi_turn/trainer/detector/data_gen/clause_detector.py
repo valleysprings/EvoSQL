@@ -28,12 +28,11 @@ except ImportError:
         classify_error_severity
     )
 
-# Import from utils - handle path correctly
-_src_dir = os.path.dirname(os.path.dirname(__file__))  # src/
-if _src_dir not in sys.path:
-    sys.path.insert(0, _src_dir)
-
-from utils.parser.sql import SQLParser, ParsedSQL
+# Import SQL parser (now local to this module)
+try:
+    from .sql_parser import SQLParser, ParsedSQL
+except ImportError:
+    from sql_parser import SQLParser, ParsedSQL
 
 
 # ==============================================================================

@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../..'))
 
 from multi_turn.config import create_llm
-from utils.logger import VLLMDebugLogger, CriticLogger, ExecLogger
+from utils.logger import VLLMDebugLogger, CriticLogger, ExecLogger, TimeLogger, ProgressLogger
 from utils.parser.llm import (
     extract_sql_from_response,
     get_exec_status_string,
@@ -93,7 +93,11 @@ class BaseSelfEvolve(ABC):
         dtype: str = "bfloat16",
         seed: int = 1234,
         debug: bool = False,
+        verbose: bool = True,
         debug_log_dir: str = None,
+        time_logger: TimeLogger = None,
+        num_workers: int = DEFAULT_NUM_WORKERS,
+        sql_timeout: int = DEFAULT_TIMEOUT,
         **kwargs
     ):
         """
@@ -105,14 +109,23 @@ class BaseSelfEvolve(ABC):
             dtype: Model dtype
             seed: Random seed
             debug: Enable debug logging of vLLM calls
+            verbose: Print progress messages to console
             debug_log_dir: Directory for debug logs
+            time_logger: TimeLogger instance for timing
+            num_workers: Number of parallel workers for SQL execution
+            sql_timeout: Timeout per SQL query in seconds
         """
         self.model_name = model_name
         self.tp_size = tp_size
         self.dtype = dtype
         self.seed = seed
         self.debug = debug
+        self.verbose = verbose
         self.debug_log_dir = debug_log_dir
+
+        # SQL execution parameters
+        self.num_workers = num_workers
+        self.sql_timeout = sql_timeout
 
         # Will be initialized in setup()
         self.tokenizer = None
@@ -122,6 +135,16 @@ class BaseSelfEvolve(ABC):
         self.vllm_logger = VLLMDebugLogger(debug_log_dir, enabled=debug)
         self.critic_logger = CriticLogger(debug_log_dir, enabled=debug)
         self.exec_logger = ExecLogger(debug_log_dir, enabled=debug)
+
+        # Progress logger (verbose controls console, debug controls file)
+        self.logger = ProgressLogger(
+            verbose=verbose,
+            debug=debug,
+            log_dir=debug_log_dir,
+        )
+
+        # Time logger (always enabled by default)
+        self.time_logger = time_logger or TimeLogger(enabled=False)
 
         # Store extra kwargs for subclasses
         self.kwargs = kwargs
@@ -201,7 +224,7 @@ class BaseSelfEvolve(ABC):
             state = problem.get('state')
             pool = problem.get('pool')
             if state:
-                problem['eval_candidates'] = state.top_k_at(iter_cutoff, k=problem.get('K_eval', 16), valid_only=False)
+                problem['eval_candidates'] = state.get_top_k(k=problem.get('K_eval', 16), t=iter_cutoff, valid_only=False)
             elif pool:
                 problem['eval_candidates'] = pool.get_by_iter_leq(iter_cutoff, valid_only=False)
             else:
@@ -310,7 +333,14 @@ class BaseSelfEvolve(ABC):
             max_tokens=max_tokens
         )
 
+        # Time vLLM generation
+        self.time_logger.start(f'vllm_{phase}')
         outputs = self.llm.generate(requests, sampling_params)
+        self.time_logger.stop(f'vllm_{phase}', {
+            'num_prompts': len(requests),
+            'K': K,
+            'iteration': iteration,
+        })
 
         all_responses = []
         for output in outputs:
