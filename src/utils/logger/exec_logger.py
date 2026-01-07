@@ -17,7 +17,7 @@ from datetime import datetime
 class ExecLogger:
     """Logger for SQL execution results."""
 
-    def __init__(self, log_dir: str, enabled: bool = False):
+    def __init__(self, log_dir: str, enabled: bool = False, model_tag: str = "model"):
         self.enabled = enabled
         self.log_dir = log_dir
         self.log_file = None
@@ -30,7 +30,7 @@ class ExecLogger:
 
         if enabled and log_dir:
             os.makedirs(log_dir, exist_ok=True)
-            self.log_file = os.path.join(log_dir, 'sql_executions.jsonl')
+            self.log_file = os.path.join(log_dir, f'{model_tag}.jsonl')
             # Write header
             with open(self.log_file, 'w') as f:
                 f.write(f"# SQL Execution Log - {datetime.now().isoformat()}\n")

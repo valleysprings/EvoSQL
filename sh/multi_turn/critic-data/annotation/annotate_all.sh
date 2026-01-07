@@ -70,7 +70,7 @@ for model in "${MODELS[@]}"; do
     echo "Input: ${INPUT_FILE}"
     echo "Output: ${OUTPUT_FILE}"
 
-    python src/multi_turn/trainer/detector/data_gen/external_annotate.py \
+    python src/trainer/detector/data_gen/external_annotate.py \
         --input "$INPUT_FILE" \
         --output "$OUTPUT_FILE" \
         --provider openai \

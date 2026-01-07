@@ -420,3 +420,227 @@ def get_exec_status_string(exec_info: Dict[str, Any]) -> str:
             return f"Success: {exec_info.get('num_rows', 0)} rows"
         return "Valid but no result"
     return "Invalid SQL"
+
+
+# =============================================================================
+# ADAPTIVE PARSING (for LineageEvolveAdaptive)
+# =============================================================================
+
+def parse_group_strategy(response: str, num_groups: int, max_auxiliary: int = 2) -> Dict[str, Any]:
+    """
+    Parse pre-evaluation response for group strategies.
+
+    Expected JSON format:
+    {
+        "difficulty": "easy|medium|hard",
+        "num_auxiliary_groups": 0|1|2,
+        "auxiliary_type": "value_check|count_check|schema_explore|result_verify",
+        "suggestions": ["what to check 1", "what to check 2"]
+    }
+
+    Args:
+        response: Raw LLM response
+        num_groups: Total number of groups
+        max_auxiliary: Maximum auxiliary groups allowed
+
+    Returns:
+        Dict with keys: difficulty, auxiliary_groups, auxiliary_types, suggestions
+    """
+    import json as json_module
+
+    result = {
+        'difficulty': 'medium',
+        'auxiliary_groups': [],
+        'auxiliary_types': {},
+        'suggestions': [],
+    }
+
+    # Try to find JSON in code block
+    code_block_match = re.search(r'```(?:json)?\s*(\{[\s\S]*?\})\s*```', response)
+    json_str = code_block_match.group(1) if code_block_match else None
+
+    # Try raw JSON if no code block
+    if not json_str:
+        brace_match = re.search(r'\{[\s\S]*\}', response)
+        json_str = brace_match.group(0) if brace_match else None
+
+    if json_str:
+        try:
+            parsed = json_module.loads(json_str)
+            result['difficulty'] = parsed.get('difficulty', 'medium')
+            result['suggestions'] = parsed.get('suggestions', [])
+
+            # Parse auxiliary groups
+            aux_count = parsed.get('num_auxiliary_groups', 0)
+            aux_count = min(aux_count, max_auxiliary, num_groups)
+            result['auxiliary_groups'] = list(range(aux_count))
+
+            # Parse auxiliary type (uniform for all aux groups)
+            aux_type = parsed.get('auxiliary_type', 'value_check')
+            for g in result['auxiliary_groups']:
+                result['auxiliary_types'][g] = aux_type
+        except (json_module.JSONDecodeError, ValueError, TypeError):
+            pass
+
+    return result
+
+
+def parse_auxiliary_sql_response(response: str) -> List[Dict[str, Any]]:
+    """
+    Parse auxiliary SQL generation response.
+
+    Expected JSON format:
+    {
+        "auxiliary_sqls": [
+            {"purpose": "value_check", "description": "...", "sql": "SELECT ..."},
+            ...
+        ]
+    }
+
+    Args:
+        response: Raw LLM response
+
+    Returns:
+        List of auxiliary SQL dicts with keys: purpose, description, sql
+    """
+    import json as json_module
+
+    # Try JSON in code block
+    code_block_match = re.search(r'```(?:json)?\s*(\{[\s\S]*?\})\s*```', response)
+    if code_block_match:
+        try:
+            data = json_module.loads(code_block_match.group(1))
+            if 'auxiliary_sqls' in data:
+                return _validate_auxiliary_sqls(data['auxiliary_sqls'])
+        except (json_module.JSONDecodeError, ValueError, TypeError):
+            pass
+
+    # Fallback: extract SQL blocks
+    sql_matches = re.findall(r'```sql\s*(.*?)\s*```', response, re.DOTALL)
+    return [{'purpose': 'check', 'description': '', 'sql': sql.strip()} for sql in sql_matches if sql.strip()]
+
+
+def _validate_auxiliary_sqls(sqls: List[Dict]) -> List[Dict[str, Any]]:
+    """Validate and clean auxiliary SQL list."""
+    valid = []
+    for s in sqls:
+        if not isinstance(s, dict):
+            continue
+        sql = s.get('sql', '')
+        if not sql or not isinstance(sql, str):
+            continue
+        valid.append({
+            'purpose': str(s.get('purpose', 'check')),
+            'description': str(s.get('description', ''))[:200],
+            'sql': sql.strip(),
+        })
+    return valid
+
+
+def parse_adaptive_score_response(response: str) -> Dict[str, Any]:
+    """
+    Parse scoring response for candidates and experience.
+
+    Expected JSON format:
+    {
+        "candidate_scores": [
+            {"id": 1, "syntax": 8, "schema": 7, "logic": 6, "completeness": 7, "issues": "...", "target": "WHERE"},
+            ...
+        ],
+        "experience_scores": [
+            {"id": 1, "usefulness": 8, "reason": "..."},
+            ...
+        ]
+    }
+
+    Args:
+        response: Raw LLM response
+
+    Returns:
+        Dict with keys: candidate_scores, experience_scores
+    """
+    import json as json_module
+
+    result = {
+        'candidate_scores': [],
+        'experience_scores': [],
+    }
+
+    # Try JSON in code block
+    code_block_match = re.search(r'```(?:json)?\s*(\{[\s\S]*?\})\s*```', response)
+    json_str = code_block_match.group(1) if code_block_match else None
+
+    # Try raw JSON
+    if not json_str:
+        brace_match = re.search(r'\{[\s\S]*\}', response)
+        json_str = brace_match.group(0) if brace_match else None
+
+    if json_str:
+        try:
+            parsed = json_module.loads(json_str)
+            # Handle both 'candidate_scores' and legacy 'scores' key
+            result['candidate_scores'] = parsed.get('candidate_scores', parsed.get('scores', []))
+            result['experience_scores'] = parsed.get('experience_scores', [])
+        except (json_module.JSONDecodeError, ValueError, TypeError):
+            pass
+
+    return result
+
+
+def parse_decide_response(response: str, num_groups: int, max_auxiliary: int = 2) -> Dict[str, Any]:
+    """
+    Parse decide next round strategy response.
+
+    Expected JSON format:
+    {
+        "analysis": "brief analysis of current state",
+        "num_auxiliary_groups": 0|1|2,
+        "auxiliary_type": "value_check|count_check|schema_explore|result_verify",
+        "suggestions": ["what to check 1", "what to check 2"]
+    }
+
+    Args:
+        response: Raw LLM response
+        num_groups: Total number of groups
+        max_auxiliary: Maximum auxiliary groups allowed
+
+    Returns:
+        Dict with keys: analysis, auxiliary_groups, auxiliary_types, suggestions
+    """
+    import json as json_module
+
+    result = {
+        'analysis': '',
+        'auxiliary_groups': [],
+        'auxiliary_types': {},
+        'suggestions': [],
+    }
+
+    # Try JSON in code block
+    code_block_match = re.search(r'```(?:json)?\s*(\{[\s\S]*?\})\s*```', response)
+    json_str = code_block_match.group(1) if code_block_match else None
+
+    # Try raw JSON
+    if not json_str:
+        brace_match = re.search(r'\{[\s\S]*\}', response)
+        json_str = brace_match.group(0) if brace_match else None
+
+    if json_str:
+        try:
+            parsed = json_module.loads(json_str)
+            result['analysis'] = parsed.get('analysis', '')
+            result['suggestions'] = parsed.get('suggestions', [])
+
+            # Parse auxiliary groups
+            aux_count = parsed.get('num_auxiliary_groups', 0)
+            aux_count = min(aux_count, max_auxiliary, num_groups)
+            result['auxiliary_groups'] = list(range(aux_count))
+
+            # Parse auxiliary type
+            aux_type = parsed.get('auxiliary_type', 'value_check')
+            for g in result['auxiliary_groups']:
+                result['auxiliary_types'][g] = aux_type
+        except (json_module.JSONDecodeError, ValueError, TypeError):
+            pass
+
+    return result

@@ -37,9 +37,9 @@ from tqdm import tqdm
 import pickle
 
 # Import self-evolve modules
-from multi_turn.variants.iteration_evolve import IterationEvolve
-from multi_turn.variants.lineage_evolve import LineageEvolve
-from multi_turn.base.base_evolve import load_latest_checkpoint, save_checkpoint
+from variants.iteration_evolve import IterationEvolve
+from variants.lineage_evolve import LineageEvolve
+from base.base_evolve import load_latest_checkpoint, save_checkpoint
 
 # Import dataset loaders
 from utils.preprocess.dataloader import load_spider, load_bird, load_synsql
@@ -48,7 +48,7 @@ from utils.preprocess.dataloader import load_spider, load_bird, load_synsql
 from utils.parser.args import parse_args
 
 # Import centralized config
-from multi_turn.config import create_llm, get_vllm_config
+from config import create_llm, get_vllm_config
 
 # Import loggers
 from utils.logger import TimeLogger, ProgressLogger, set_global_time_logger
@@ -203,6 +203,11 @@ def main():
     else:
         M_values = [args.M]
 
+    # Build path components for logging
+    limit_prefix = f"limit{args.limit}" if args.limit else "full"
+    model_tag = os.path.basename(args.model.rstrip('/'))
+    variant = "origin"  # TODO: add --variant arg if needed
+
     # Helper function to apply sharding
     def apply_sharding(dataset, shard_id, num_shards, logger):
         if shard_id is None or num_shards is None:
@@ -248,7 +253,12 @@ def main():
             seed=args.seed,
             debug=args.debug,
             verbose=args.verbose,
-            debug_log_dir=args.output,
+            eval_base="eval_tmp",
+            limit_prefix=limit_prefix,
+            method_tag="single",
+            dataset=args.dataset,
+            variant=variant,
+            model_tag=model_tag,
             time_logger=time_logger,
             num_workers=args.num_workers,
             sql_timeout=args.sql_timeout,
@@ -289,7 +299,12 @@ def main():
             seed=args.seed,
             debug=args.debug,
             verbose=args.verbose,
-            debug_log_dir=args.output,
+            eval_base="eval_tmp",
+            limit_prefix=limit_prefix,
+            method_tag="iteration",
+            dataset=args.dataset,
+            variant=variant,
+            model_tag=model_tag,
             time_logger=time_logger,
             num_workers=args.num_workers,
             sql_timeout=args.sql_timeout,
@@ -324,7 +339,6 @@ def main():
             force_evolve=args.force_evolve,
             rollout_multiplier=args.rollout_multiplier,
             gamma=args.gamma,
-            batch_size=args.batch_size,
             min_active_ratio=args.min_active_ratio,
             # Verification SQL for multi-hop reasoning
             use_verification=args.use_verification,
@@ -332,7 +346,12 @@ def main():
             verification_temperature=args.verification_temperature,
             debug=args.debug,
             verbose=args.verbose,
-            debug_log_dir=args.output,
+            eval_base="eval_tmp",
+            limit_prefix=limit_prefix,
+            method_tag="lineage",
+            dataset=args.dataset,
+            variant=variant,
+            model_tag=model_tag,
             tp_size=args.tp_size,
             dtype=args.dtype,
             seed=args.seed,

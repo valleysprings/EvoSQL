@@ -47,7 +47,7 @@ pip install verl==0.6.0
 
 ```bash
 # Environment setup
-export PYTHONPATH="$PWD/src:$PWD/src/multi_turn:$PYTHONPATH"
+export PYTHONPATH="$PWD/src:$PYTHONPATH"
 
 # BIRD dataset - origin model (Lineage method)
 VERSION=lineage bash sh/multi_turn/standard/bird/origin/qwen3-4b.sh
@@ -85,35 +85,39 @@ python src/run.py \
 TTS2/
 ├── src/
 │   ├── run.py                    # Main entry point
-│   ├── multi_turn/               # Core self-evolution framework
-│   │   ├── base/                 # Base components
-│   │   │   ├── base_evolve.py        # BaseSelfEvolve class
-│   │   │   ├── candidate_pool.py     # SQL candidate management
-│   │   │   ├── candidate_score.py    # Scoring logic
-│   │   │   ├── candidate_selection.py # Selection strategies
-│   │   │   └── early_stop.py         # Early stopping
-│   │   ├── op/                   # Operators
-│   │   │   ├── critic_operator.py    # Critic calls
-│   │   │   └── generator_operator.py # Generator calls
-│   │   ├── variants/             # Method implementations
-│   │   │   ├── iteration_evolve.py   # Markovian aggregation
-│   │   │   └── lineage_evolve.py     # LLM critic-guided (recommended)
-│   │   ├── prompt/               # Prompt templates
-│   │   ├── rewards/              # Reward functions
-│   │   └── trainer/              # Detector + Repairer training
+│   ├── base/                     # Base components
+│   │   ├── base_evolve.py            # BaseSelfEvolve class
+│   │   ├── early_stop.py             # Early stopping policy
+│   │   └── batched_evolve_pipeline.py # Mini-batch pipeline
+│   ├── memory/                   # Candidate management
+│   │   ├── pool.py                   # ProblemState, candidate pool
+│   │   ├── score.py                  # Scoring logic
+│   │   ├── selection.py              # Selection strategies
+│   │   └── executor.py               # SQL execution
+│   ├── op/                       # Operators
+│   │   ├── critic_operator.py        # Critic calls
+│   │   └── generator_operator.py     # Generator calls
+│   ├── variants/                 # Method implementations
+│   │   ├── iteration_evolve.py       # Markovian aggregation
+│   │   ├── lineage_evolve.py         # LLM critic-guided
+│   │   └── lineage_evolve_adaptive.py # Adaptive critic-guided (recommended)
+│   ├── prompt/                   # Prompt templates
+│   ├── config/                   # LLM configuration
+│   ├── rewards/                  # Reward functions
+│   ├── trainer/                  # Detector + Repairer training
 │   └── utils/                    # Utilities
-│       ├── eval/                 # Evaluation (sql_execution, grid_eval)
-│       ├── parser/               # Parsing (llm, args)
-│       ├── preprocess/           # Data loading
-│       └── logger/               # Logging utilities
+│       ├── eval/                     # Evaluation (sql_execution, grid_eval)
+│       ├── parser/                   # Parsing (llm, args)
+│       ├── preprocess/               # Data loading
+│       └── logger/                   # Logging utilities
 │
 ├── sh/
 │   ├── multi_turn/               # Multi-turn experiments
-│   │   ├── standard/             # Standard experiments
-│   │   ├── hybrid/               # Hybrid model experiments
-│   │   ├── composition/          # Composition experiments
-│   │   ├── critic-data/          # Data generation
-│   │   └── critic-train/         # Critic training (star/, rl/)
+│   │   ├── standard/                 # Standard experiments
+│   │   ├── hybrid/                   # Hybrid model experiments
+│   │   ├── composition/              # Composition experiments
+│   │   ├── critic-data/              # Data generation
+│   │   └── critic-train/             # Critic training (star/, rl/)
 │   └── single_turn/              # Single-turn experiments
 │
 ├── data/
@@ -125,12 +129,13 @@ TTS2/
 
 ## Self-Evolution Methods
 
-| Feature | Iteration | Lineage (Recommended) |
-|---------|-----------|----------------------|
-| Selection | Random / Execution-based | Execution + LLM Verifier Score (Persistent) |
-| Aggregation | Markovian (per-round) | Lineage-aware |
-| Verifier | SQL Execution | Execution +  LLM Scoring |
-| Skip Easy | No | Yes (Consistency) |
+| Feature | Iteration | Lineage | Lineage Adaptive (Recommended) |
+|---------|-----------|---------|-------------------------------|
+| Selection | Random / Execution-based | Execution + LLM Verifier | Execution + LLM Verifier |
+| Aggregation | Markovian (per-round) | Lineage-aware | Lineage + Experience |
+| Verifier | SQL Execution | Execution + LLM Scoring | Parallel Score + Decide |
+| Skip Easy | No | Yes (Consistency) | Yes (Consistency) |
+| Auxiliary SQL | No | No | Yes (Experience accumulation) |
 
 ### Lineage Algorithm
 
@@ -150,6 +155,26 @@ Round 1+: Detector identifies mutation target (SELECT/JOIN/WHERE/GROUP/...)
 Final: Majority voting on final candidates
 ```
 
+### Lineage Adaptive Algorithm
+
+```
+Round 0: Pre-evaluate difficulty → Decide auxiliary groups
+         Generate K candidates (some groups generate auxiliary SQL)
+         Execute all SQLs
+         Store: Solutions → pool.candidates, Auxiliary → pool.experience
+
+Round 1+: Parallel Score + Decide (single vLLM call)
+          - Score all candidates + experience
+          - Decide next round strategy (which groups generate auxiliary)
+          Softmax sampling with experience distribution
+          Mutation with accumulated experience context
+
+Key Features:
+- Critic FIRST evaluates difficulty and decides generation strategy
+- Experience accumulates across rounds and distributes to all groups
+- Parallel Score + Decide reduces vLLM calls
+```
+
 ## Parameters
 
 ### Core Parameters
@@ -159,7 +184,7 @@ Final: Majority voting on final candidates
 | `--model` | Generator model path | (required) |
 | `--critic-model` | Separate critic model | None |
 | `--dataset` | spider-dev / spider-test / bird / synsql | spider-dev |
-| `--method` | iteration / lineage | lineage |
+| `--method` | iteration / lineage / lineage-adaptive | lineage-adaptive |
 | `--output` | Output directory | (required) |
 
 ### Self-Evolve Parameters
@@ -199,7 +224,7 @@ VERSION=lineage CRITIC_MODEL=models/critic/qwen3-4b-merged \
 ## Citation
 
 ```bibtex
-@misc{zhou2025tts2,
+@misc{zhou2025tts2_repo,
   title={TTS²: Test-Time Scaling Text2SQL Generation through RL-Guided Self-Evolution},
   author={Jiawei Zhou},
   year={2025},

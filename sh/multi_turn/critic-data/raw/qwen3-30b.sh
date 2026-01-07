@@ -167,7 +167,7 @@ if [ "${MACHINE_ID}" -eq 0 ] && [ "${SKIP_PHASE2:-0}" != "1" ]; then
     # Step 2.2: Build critic training data
     echo ""
     echo "Step 2.2: Building critic training data..."
-    python src/multi_turn/trainer/detector/data_gen/filter_critic_data.py \
+    python src/trainer/detector/data_gen/filter_critic_data.py \
         --input "$ALL_CANDIDATES" \
         --output "$CRITIC_TRAINING" \
         --only-high-conf-wrong \

@@ -96,7 +96,10 @@ def _sample_table_values(db_file: str, table_names: list,
 
 
 # Cache parameters - change these to trigger rebuild
-CACHE_PARAMS = {"enum_threshold": 100, "max_sample": 20, "version": 1}
+# enum_threshold: columns with <=N distinct values get ALL values (true enums like status, type)
+# max_sample: high-cardinality columns get only N examples (IDs, names, etc.)
+# CACHE_PARAMS = {"enum_threshold": 100, "max_sample": 20, "version": 1}  
+CACHE_PARAMS = {"enum_threshold": 30, "max_sample": 5, "version": 2}
 
 
 def _ensure_cache(database_path: str, output_path: str, force_refresh: bool = False):

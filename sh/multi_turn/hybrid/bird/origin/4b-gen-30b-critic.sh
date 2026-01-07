@@ -22,5 +22,5 @@ python src/run.py \
     --dataset "$DATASET" --split dev \
     --output "${BASE_DIR}" $LIMIT_ARG \
     --K 16 --M-list "1,2,4" --T 4 \
-    --temperature 0.8 --max-tokens 2048 --tp-size 1 --dtype bfloat16 --seed 42 \
+    --temperature 0.8 --max-tokens 2048 --tp-size 4 --dtype bfloat16 --seed 42 \
     $METHOD_ARGS

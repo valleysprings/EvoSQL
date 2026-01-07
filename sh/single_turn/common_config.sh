@@ -18,7 +18,7 @@ export TP_SIZE=${TP_SIZE:-1}         # Tensor parallel size
 export DEBUG=${DEBUG:-0}
 
 # Set PYTHONPATH for src module imports
-export PYTHONPATH="$PWD/src:$PWD/src/multi_turn:$PYTHONPATH"
+export PYTHONPATH="$PWD/src:$PYTHONPATH"
 
 # Compute limit prefix for output path (with trailing slash)
 if [ "$LIMIT" -gt 0 ] 2>/dev/null; then

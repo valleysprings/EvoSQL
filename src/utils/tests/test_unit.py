@@ -41,7 +41,7 @@ Question: Find all users who have placed orders over $100"""
 
     def test_none_exec_aggregate_basic(self):
         """Test none_exec_aggregate prompt generation."""
-        from multi_turn.prompt.iteration_prompts import none_exec_aggregate
+        from prompt.iteration_prompts import none_exec_aggregate
 
         candidates = [
             "SELECT * FROM users",
@@ -59,7 +59,7 @@ Question: Find all users who have placed orders over $100"""
 
     def test_none_exec_aggregate_single_candidate(self):
         """Test with single candidate."""
-        from multi_turn.prompt.iteration_prompts import none_exec_aggregate
+        from prompt.iteration_prompts import none_exec_aggregate
 
         candidates = ["SELECT * FROM users"]
         prompt = none_exec_aggregate(self.test_question, candidates)
@@ -69,7 +69,7 @@ Question: Find all users who have placed orders over $100"""
 
     def test_exec_aggregate_basic(self):
         """Test exec_aggregate prompt with execution info."""
-        from multi_turn.prompt.iteration_prompts import exec_aggregate
+        from prompt.iteration_prompts import exec_aggregate
 
         candidates = [
             {
@@ -99,7 +99,7 @@ Question: Find all users who have placed orders over $100"""
 
     def test_exec_aggregate_timeout(self):
         """Test exec_aggregate with timeout candidate."""
-        from multi_turn.prompt.iteration_prompts import exec_aggregate
+        from prompt.iteration_prompts import exec_aggregate
 
         candidates = [
             {
@@ -113,7 +113,7 @@ Question: Find all users who have placed orders over $100"""
 
     def test_exec_aggregate_empty_result(self):
         """Test exec_aggregate with empty result."""
-        from multi_turn.prompt.iteration_prompts import exec_aggregate
+        from prompt.iteration_prompts import exec_aggregate
 
         candidates = [
             {
@@ -141,7 +141,7 @@ Question: Find the oldest user"""
 
     def test_score_and_target_basic(self):
         """Test score_and_target prompt generation."""
-        from multi_turn.prompt.lineage_prompts import score_and_target
+        from prompt.lineage_prompts import score_and_target
 
         sql = "SELECT * FROM users ORDER BY age DESC LIMIT 1"
         prompt = score_and_target(self.test_question, sql, "OK: 1 row")
@@ -156,7 +156,7 @@ Question: Find the oldest user"""
 
     def test_score_and_target_custom_targets(self):
         """Test score_and_target with custom targets."""
-        from multi_turn.prompt.lineage_prompts import score_and_target
+        from prompt.lineage_prompts import score_and_target
 
         sql = "SELECT * FROM users"
         custom_targets = ["SELECT", "WHERE", "NONE"]
@@ -168,7 +168,7 @@ Question: Find the oldest user"""
 
     def test_aggregated_mutation_basic(self):
         """Test aggregated_mutation prompt generation."""
-        from multi_turn.prompt.lineage_prompts import aggregated_mutation
+        from prompt.lineage_prompts import aggregated_mutation
 
         candidates = [
             {
@@ -191,7 +191,7 @@ Question: Find the oldest user"""
 
     def test_aggregated_mutation_multiple_candidates(self):
         """Test aggregated_mutation with multiple candidates."""
-        from multi_turn.prompt.lineage_prompts import aggregated_mutation
+        from prompt.lineage_prompts import aggregated_mutation
 
         candidates = [
             {
@@ -220,7 +220,7 @@ Question: Find the oldest user"""
 
     def test_format_exec_status(self):
         """Test format_exec_status utility."""
-        from multi_turn.prompt.lineage_prompts import format_exec_status
+        from prompt.lineage_prompts import format_exec_status
 
         # Test with result
         status = format_exec_status({

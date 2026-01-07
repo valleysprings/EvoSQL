@@ -155,7 +155,7 @@ python src/utils/parser/for_critic.py \
 筛选高分但错误的样本，添加正确标签：
 
 ```bash
-python src/multi_turn/trainer/detector/data_gen/filter_critic_data.py \
+python src/trainer/detector/data_gen/filter_critic_data.py \
     --input all_candidates.jsonl \
     --output critic_training.jsonl \
     --only-high-conf-wrong \
@@ -172,7 +172,7 @@ python src/multi_turn/trainer/detector/data_gen/filter_critic_data.py \
 使用外部 LLM 标注 correct_target (可选，更准确)：
 
 ```bash
-python src/multi_turn/trainer/detector/data_gen/external_annotate.py \
+python src/trainer/detector/data_gen/external_annotate.py \
     --input critic_training.jsonl \
     --output annotated.jsonl \
     --provider openai \
@@ -193,7 +193,7 @@ python src/multi_turn/trainer/detector/data_gen/external_annotate.py \
 转换为训练框架格式：
 
 ```bash
-python src/multi_turn/trainer/detector/training/format_training_data.py \
+python src/trainer/detector/training/format_training_data.py \
     --input critic_training.jsonl \
     --output data/critic-train/qwen3-30b \
     --format llamafactory

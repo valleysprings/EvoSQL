@@ -8,7 +8,7 @@ PROJECT_ROOT="${SCRIPT_DIR}/../../../.."
 MODEL_TAG="qwen3-30b"
 DATA_INPUT="data/critic-data/full/v3/synsql/origin/${MODEL_TAG}/critic_training.jsonl"
 DATA_OUTPUT="data/critic-train/${MODEL_TAG}"
-CONFIG="src/multi_turn/config/training/rl/critic_grpo_${MODEL_TAG}.yaml"
+CONFIG="src/config/training/rl/critic_grpo_${MODEL_TAG}.yaml"
 LOG_DIR="logs/critic-training/rl"
 LOG_FILE="${LOG_DIR}/${MODEL_TAG}.log"
 

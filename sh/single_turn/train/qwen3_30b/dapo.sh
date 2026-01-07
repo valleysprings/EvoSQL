@@ -157,7 +157,7 @@ COMMON_ARGS=(
 
   # ---- 自定义 Reward 函数 ----
   custom_reward_function.name=compute_score
-  custom_reward_function.path=src/multi_turn/rewards/single_turn.py
+  custom_reward_function.path=src/rewards/single_turn.py
 
   # ---- Reward Manager 配置 ----
   reward_model.reward_manager=dapo
