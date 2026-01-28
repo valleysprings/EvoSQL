@@ -1,0 +1,89 @@
+# Evolve Configuration for TTS²
+# Runtime parameters for self-evolve SQL generation
+
+# Dataset settings
+dataset:
+  name: bird                    # spider-dev, spider-test, bird, synsql
+  split: dev                    # dev, test
+  data_dir: null                # Auto-detect if null
+  database_path: null           # Auto-detect if null
+  limit: null                   # Limit samples (null = all)
+
+# Data sharding for parallel execution
+sharding:
+  shard_id: null                # Shard ID (0-indexed)
+  num_shards: null              # Total shards
+
+# Model settings
+model:
+  path: null                    # Required: model path (can override via CLI)
+  critic_path: null             # Separate critic model (null = same as model)
+  tp_size: 1                    # Tensor parallel size
+  dtype: bfloat16
+  seed: 42
+
+# Self-evolve hyperparameters
+evolve:
+  method: lineage               # single, iteration, lineage, adaptive
+  K: 8                          # Rollouts per iteration
+  M: 4                          # Samples for aggregation
+  M_list: "1,2,4"               # e.g., "1,2,4" for batch runs
+  T: 5                          # Number of iterations
+
+# SQL execution settings
+sql_execution:
+  timeout: 30
+  num_workers: 32
+
+# Consistency check thresholds
+# Higher thresholds = harder to skip mutation
+consistency:
+  valid_ratio_threshold: 0.9    # Min ratio of valid candidates
+  consistency_threshold: 0.9    # Min result consistency to skip
+
+# Iteration-evolve specific
+iteration:
+  prompt_style: exec            # rsa, exec
+  markovian: false              # Use Markovian aggregation
+
+# Lineage-evolve specific
+lineage:
+  use_verifier: true            # LLM verifier for scoring
+  no_skip_consistent: false     # Don't skip consistent problems
+  force_evolve: false           # Force evolution even when NONE
+  rollout_multiplier: 1         # Over-generate when valid <= K//2
+  gamma: 0.9                    # Temporal score decay
+  min_active_ratio: 0.2         # Skip if active ratio < threshold
+
+# Verification SQL (multi-hop reasoning) - for lineage
+verification:
+  enabled: false
+  top_k: 4
+
+# Adaptive-evolve specific (critic-guided auxiliary SQL)
+adaptive:
+  use_verifier: true            # LLM verifier for scoring
+  rollout_multiplier: 1         # Over-generate when valid <= K//2
+  gamma: 0.9                    # Temporal score decay
+  consistency_weight: 0.6       # Bonus for result consistency
+  min_active_ratio: 0.2         # Skip if active ratio < threshold
+  # Auxiliary SQL settings
+  max_auxiliary_groups: 2       # Max groups generating auxiliary SQL per round
+  auxiliary_temperature: 0.3    # Temperature for auxiliary SQL generation
+  experience_top_k: 10          # Max experience entries in aggregation prompt
+  # Critic settings
+  verifier_temperature: 0.3     # Temperature for scoring
+  verifier_max_tokens: 2048     # Max tokens for scoring response
+
+# Evaluation settings
+evaluation:
+  enabled: true                 # Run eval after inference
+  K_values: "4,8,16"            # Grid search K values
+
+# Control flags
+control:
+  resume: false
+  skip_inference: false
+  inference_only: false
+  eval_only: false
+  debug: false

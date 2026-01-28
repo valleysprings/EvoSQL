@@ -1,0 +1,257 @@
+"""
+BIRD Dataset Evaluation.
+
+Uses unified sql_execution.run_all_metrics() for all evaluation logic.
+This file only handles BIRD-specific data loading and result saving.
+"""
+import sys
+import json
+import argparse
+import os
+
+from utils.eval.sql_execution import (
+    run_all_metrics,
+    print_all_metrics,
+    DEFAULT_NUM_WORKERS,
+    DEFAULT_TIMEOUT,
+)
+
+
+def parse_option():
+    parser = argparse.ArgumentParser(description='BIRD Dataset Evaluation')
+    parser.add_argument('--pred', type=str, required=True, help='Prediction file path')
+    parser.add_argument('--gold', type=str, required=True, help='Gold file path')
+    parser.add_argument('--db_path', type=str, required=True, help='Database directory path')
+    parser.add_argument('--mode', type=str, default='all_metrics',
+                        choices=['greedy_search', 'major_voting', 'pass_at_k', 'all_metrics'])
+    parser.add_argument('--sampling_num', type=int, default=None,
+                        help='Number of samples to use (e.g., 4, 8, 16)')
+    parser.add_argument('--k', type=int, default=None, help='k value for pass@k')
+    parser.add_argument('--save_dir', type=str, default='bird',
+                        help='Directory to save detailed error analysis files')
+    parser.add_argument('--limit', type=int, default=None,
+                        help='Limit number of samples to evaluate')
+    parser.add_argument('--num_cpus', type=int, default=DEFAULT_NUM_WORKERS)
+    parser.add_argument('--timeout', type=int, default=DEFAULT_TIMEOUT)
+    return parser.parse_args()
+
+
+def load_bird_data(gold_file, pred_file, db_path, limit=None):
+    """
+    Load BIRD dataset for evaluation.
+
+    Returns:
+        db_files: List of database file paths
+        pred_sqls_list: List of lists of predicted SQLs
+        gold_sqls: List of gold SQLs
+        questions: List of questions (for error analysis)
+        gold_data: Original gold data (for metadata)
+        exec_infos_list: List of lists of cached exec_infos (if available, else None)
+    """
+    gold_all = json.load(open(gold_file))
+    pred_results = json.load(open(pred_file))
+
+    # Apply limit
+    if limit is not None and limit > 0:
+        gold_all = gold_all[:limit]
+        pred_results = pred_results[:limit]
+        print(f"[INFO] Limited to first {limit} samples")
+
+    # Handle partial datasets: match by db_id and question
+    if len(pred_results) != len(gold_all):
+        print(f"[INFO] Pred file has {len(pred_results)} entries, gold file has {len(gold_all)} entries")
+        print(f"[INFO] Matching predictions to gold entries by db_id and question...")
+
+        gold_lookup = {(g["db_id"], g["question"]): g for g in gold_all}
+
+        matched_gold = []
+        matched_pred = []
+        for pred in pred_results:
+            key = (pred.get("db_id"), pred.get("question"))
+            if key in gold_lookup:
+                matched_gold.append(gold_lookup[key])
+                matched_pred.append(pred)
+            else:
+                print(f"[WARN] No gold match for: {key}")
+
+        gold_all = matched_gold
+        pred_results = matched_pred
+        print(f"[INFO] Matched {len(gold_all)} entries for evaluation")
+
+    # Extract data
+    db_files = [
+        os.path.join(db_path, data["db_id"], data["db_id"] + ".sqlite")
+        for data in gold_all
+    ]
+    questions = [data["question"] for data in gold_all]
+    gold_sqls = [data["SQL"] for data in gold_all]
+
+    # Handle different prediction formats
+    pred_sql_key = "pred_sqls" if "pred_sqls" in pred_results[0] else "responses"
+    pred_sqls_list = [res[pred_sql_key] for res in pred_results]
+
+    # Extract cached exec_infos if available (from checkpoint extraction)
+    exec_infos_list = None
+    if pred_results and "exec_infos" in pred_results[0]:
+        exec_infos_list = [res.get("exec_infos", []) for res in pred_results]
+        # Validate that exec_infos have actual results
+        has_valid_cache = False
+        for infos in exec_infos_list:
+            if infos and any(info.get('result') is not None for info in infos):
+                has_valid_cache = True
+                break
+        if has_valid_cache:
+            print(f"[INFO] Found cached execution results in prediction file")
+        else:
+            exec_infos_list = None  # No valid cache
+
+    return db_files, pred_sqls_list, gold_sqls, questions, gold_all, exec_infos_list
+
+
+def save_error_details(results, questions, gold_sqls, db_files, pred_sqls_list, pred_file, save_dir):
+    """Save detailed error analysis files."""
+    import pandas as pd
+
+    os.makedirs(save_dir, exist_ok=True)
+    file_prefix = os.path.basename(pred_file).rsplit('.', 1)[0]
+
+    per_question_correctness = results['per_question_correctness']
+
+    # Greedy errors
+    failed_indices = []
+    failed_details = []
+    for idx in range(results['num_questions']):
+        is_correct = per_question_correctness[idx][0] if per_question_correctness[idx] else False
+        if not is_correct:
+            failed_indices.append(idx)
+            failed_details.append({
+                'question_id': idx,
+                'question': questions[idx],
+                'ground_truth_sql': gold_sqls[idx],
+                'predicted_sql': pred_sqls_list[idx][0] if pred_sqls_list[idx] else "",
+                'db_file': db_files[idx]
+            })
+
+    # Save indices
+    index_file = os.path.join(save_dir, f"{file_prefix}_greedy_exec0_index.txt")
+    with open(index_file, 'w') as f:
+        json.dump(failed_indices, f)
+
+    # Save details CSV
+    if failed_details:
+        details_file = os.path.join(save_dir, f"{file_prefix}_greedy_exec0_details.csv")
+        pd.DataFrame(failed_details).to_csv(details_file, index=False)
+        print(f"Saved {len(failed_details)} failed examples to {details_file}")
+
+
+def save_summary(results, pred_file, save_dir):
+    """Save all metrics summary to file."""
+    os.makedirs(save_dir, exist_ok=True)
+    summary_file = pred_file.rsplit('.', 1)[0] + "_all_metrics_summary.txt"
+
+    with open(summary_file, 'w') as f:
+        f.write("ALL METRICS EVALUATION SUMMARY (BIRD)\n")
+        f.write("=" * 80 + "\n")
+        f.write(f"Total questions: {results['num_questions']}\n")
+        f.write(f"Candidates per question: min={results['min_candidates']}, max={results['max_candidates']}\n")
+        f.write("=" * 80 + "\n\n")
+
+        f.write(f"Greedy Search:        {results['greedy']:.4f} ({results['greedy']*100:.2f}%)\n")
+
+        f.write("\nMajor Voting:\n")
+        for k in [4, 8, 16]:
+            key = f'major_voting_{k}'
+            if key in results:
+                f.write(f"  k={k:2d}:  {results[key]:.4f} ({results[key]*100:.2f}%)\n")
+
+        f.write("\nPass@k:\n")
+        for k in [1, 4, 8, 16]:
+            key = f'pass_at_{k}'
+            if key in results:
+                f.write(f"  k={k:2d}:  {results[key]:.4f} ({results[key]*100:.2f}%)\n")
+
+    print(f"Summary saved to: {summary_file}")
+    return summary_file
+
+
+def run_eval(gold_file, pred_file, db_path, mode='all_metrics', save_dir='bird',
+             num_cpus=DEFAULT_NUM_WORKERS, timeout=DEFAULT_TIMEOUT,
+             sampling_num=None, k=None, limit=None):
+    """
+    Main evaluation function for BIRD dataset.
+
+    Uses unified sql_execution.run_all_metrics() for all evaluation logic.
+    Automatically uses cached execution results from checkpoints if available.
+    """
+    # Load data (now includes exec_infos_list if available)
+    db_files, pred_sqls_list, gold_sqls, questions, gold_data, exec_infos_list = load_bird_data(
+        gold_file, pred_file, db_path, limit
+    )
+
+    print(f"\n[Evaluation] Running all_metrics evaluation...")
+    print(f"  Questions: {len(db_files)}")
+    print(f"  Sampling num: {sampling_num}")
+    if exec_infos_list is not None:
+        print(f"  Using cached exec results: YES (skipping SQL re-execution)")
+
+    # Run unified evaluation with cached results if available
+    results = run_all_metrics(
+        db_files=db_files,
+        pred_sqls_list=pred_sqls_list,
+        gold_sqls=gold_sqls,
+        sampling_num=sampling_num,
+        num_cpus=num_cpus,
+        timeout=timeout,
+        cached_exec_results=exec_infos_list,
+    )
+
+    # Print results
+    print_all_metrics(results, dataset_name="BIRD")
+
+    # Save error details
+    save_error_details(results, questions, gold_sqls, db_files, pred_sqls_list, pred_file, save_dir)
+
+    # Save summary
+    save_summary(results, pred_file, save_dir)
+
+    # Return for backward compatibility
+    if mode == 'greedy_search':
+        return results['greedy'], [sqls[0] for sqls in pred_sqls_list]
+    elif mode == 'major_voting':
+        return results.get(f'major_voting_{sampling_num or 16}', results['major_voting_16']), None
+    elif mode == 'pass_at_k':
+        return results.get(f'pass_at_{k or 16}', results['pass_at_16']), None
+    else:  # all_metrics
+        return results, None
+
+
+def main():
+    opt = parse_option()
+
+    print(f"Starting BIRD evaluation...")
+    print(f"Gold file: {opt.gold}")
+    print(f"Pred file: {opt.pred}")
+    print(f"DB path: {opt.db_path}")
+    print(f"Mode: {opt.mode}")
+    print(f"Sampling num: {opt.sampling_num}")
+    print(f"k: {opt.k}")
+    print(f"Save dir: {opt.save_dir}")
+    print(f"Limit: {opt.limit}")
+    sys.stdout.flush()
+
+    run_eval(
+        gold_file=opt.gold,
+        pred_file=opt.pred,
+        db_path=opt.db_path,
+        mode=opt.mode,
+        save_dir=opt.save_dir,
+        num_cpus=opt.num_cpus,
+        timeout=opt.timeout,
+        sampling_num=opt.sampling_num,
+        k=opt.k,
+        limit=opt.limit,
+    )
+
+
+if __name__ == "__main__":
+    main()
