@@ -1,5 +1,5 @@
 """
-ProblemState: Unified data structure for per-problem state in Self-Evolve.
+Pool: Unified data structure for per-problem state in Self-Evolve.
 
 This module provides a single, comprehensive data structure that combines:
 1. Candidate pool management (deduplication, scoring, timestamp tracking)
@@ -21,18 +21,15 @@ from dataclasses import dataclass, field
 import pickle
 from pathlib import Path
 
+from base.structures import Problem
 from utils.eval.sql_execution import compare_results as _exec_compare_results
 from memory.score import (
-    compute_decayed_confidence,
-    compute_decayed_verifier_scores,
-    compute_consistency_bonuses,
     update_candidate_scores,
-    mark_invalid_zero as _mark_invalid_zero,
 )
 
 
 @dataclass
-class ProblemState:
+class Pool:
     """
     Unified per-problem state with embedded candidate pool.
 
@@ -54,7 +51,6 @@ class ProblemState:
 
     problem_meta: Dict[str, Any] = field(default_factory=dict)
     candidates: List[Dict] = field(default_factory=list)
-    _sql_index: Dict[str, int] = field(default_factory=dict)  # normalized_sql -> index
     all_candidates: List[Dict[str, Any]] = field(default_factory=list)
     rounds: List[Dict[str, Any]] = field(default_factory=list)
     current_iter: int = field(default=0)
@@ -110,110 +106,36 @@ class ProblemState:
     # =========================================================================
 
     @classmethod
-    def from_problem(cls, problem: Dict[str, Any]) -> 'ProblemState':
-        """Create ProblemState from a problem dict."""
+    def from_problem(cls, problem: Dict[str, Any]) -> 'Pool':
+        """Create Pool from a problem dict."""
         return cls(
             problem_meta={k: problem.get(k) for k in problem.keys()}
         )
 
     # =========================================================================
-    # Candidate Deduplication and Merging
+    # Candidate Addition (no deduplication — dynamic scoring handles duplicates)
     # =========================================================================
 
-    def _merge_duplicate(
-        self,
-        existing: Dict,
-        candidate: Dict,
-        exec_info: Dict,
-        is_syntax_valid: bool,
-        has_result: bool,
-        norm_sql: str
-    ):
+    def add(self, candidate: 'Candidate') -> bool:
         """
-        Merge duplicate candidate metadata.
-
-        CRITICAL: Always keep the EARLIEST created_iter (timestamp).
-        This ensures evaluation at time t only sees SQL first generated at t' <= t.
-
-        Updates:
-        - count: increment for duplicate tracking
-        - created_iter: keep minimum (earliest timestamp)
-        - exec_info: prefer one with valid result
-        - sources: track all sources for provenance
-        """
-        existing['count'] = existing.get('count', 1) + 1
-
-        # CRITICAL: Keep earliest timestamp for proper eval filtering
-        cand_iter = candidate.get('created_iter')
-        if cand_iter is not None:
-            existing_iter = existing.get('created_iter')
-            if existing_iter is None or cand_iter < existing_iter:
-                existing['created_iter'] = cand_iter
-
-        # Prefer exec_info that has a result
-        if has_result and not existing.get('valid', False):
-            existing['exec_info'] = exec_info
-            existing['valid'] = True
-            existing['syntax_only_valid'] = is_syntax_valid
-        elif is_syntax_valid and not existing.get('syntax_only_valid', False):
-            existing['syntax_only_valid'] = True
-            if 'exec_info' not in existing:
-                existing['exec_info'] = exec_info
-
-        # Track sources
-        sources = existing.get('sources', [existing.get('source', 'unknown')])
-        new_source = candidate.get('source', 'unknown')
-        if new_source not in sources:
-            sources.append(new_source)
-        existing['sources'] = sources
-
-        # Index this SQL text
-        if norm_sql:
-            self._sql_index[norm_sql] = self._sql_index.get(norm_sql, self.candidates.index(existing))
-
-        return existing['valid']
-
-    def add(self, candidate: Dict) -> bool:
-        """
-        Add a candidate to pool with deduplication.
-
-        If SQL already exists:
-        - Increment count
-        - Keep exec_info with result (prefer has_result=True)
-        - Keep earliest created_iter timestamp
-        - Scores will be averaged when updated
+        Add a Candidate to pool (no deduplication).
 
         Returns True if valid (has result), False otherwise.
         Returns False and skips if no SQL (parse error during generation).
         """
-        sql = candidate.get('sql', '')
+        sql = candidate.sql
         if not sql or not sql.strip():
-            # No SQL generated (parse error) - don't add to pool
             return False
 
-        exec_info = candidate.get('exec_info', {})
+        exec_info = candidate.exec_info or {}
         is_syntax_valid = exec_info.get('syntax_valid', False)
         has_result = exec_info.get('has_result', False)
 
-        candidate['syntax_only_valid'] = is_syntax_valid
-        candidate['valid'] = is_syntax_valid and has_result
+        candidate.syntax_only_valid = is_syntax_valid
+        candidate.valid = is_syntax_valid and has_result
 
-        norm_sql = self._normalize_sql(sql)
-
-        # Check for duplicate by normalized SQL only
-        # NOTE: Do NOT deduplicate by execution result - different SQL with same result should be kept separate
-        if norm_sql and norm_sql in self._sql_index:
-            idx = self._sql_index[norm_sql]
-            existing = self.candidates[idx]
-            return self._merge_duplicate(existing, candidate, exec_info, is_syntax_valid, has_result, norm_sql)
-
-        # New SQL - add to pool
-        candidate['count'] = 1
-        candidate['sources'] = [candidate.get('source', 'unknown')]
         self.candidates.append(candidate)
-        if norm_sql:
-            self._sql_index[norm_sql] = len(self.candidates) - 1
-        return candidate['valid']
+        return candidate.valid
 
     def add_many(self, candidates: List[Dict]) -> int:
         """Add multiple candidates. Returns count of valid ones."""
@@ -222,7 +144,7 @@ class ProblemState:
     def add_candidates(
         self,
         iteration: int,
-        candidates: List[Dict[str, Any]],
+        candidates: List,
         add_to_pool: bool = True,
         source: str = None
     ):
@@ -231,7 +153,7 @@ class ProblemState:
 
         Args:
             iteration: Current iteration number (becomes created_iter)
-            candidates: List of candidate dicts
+            candidates: List of Candidate objects
             add_to_pool: Whether to add to pool (with dedup)
             source: Optional source label (elicit/mutation/overgen)
         """
@@ -240,10 +162,10 @@ class ProblemState:
 
         round_candidates = []
         for cand in candidates:
-            if 'created_iter' not in cand:
-                cand['created_iter'] = iteration
-            if source and 'source' not in cand:
-                cand['source'] = source
+            if cand.created_iter == 0:
+                cand.created_iter = iteration
+            if source and cand.source == 'unknown':
+                cand.source = source
 
             round_candidates.append(cand)
             self.all_candidates.append(cand)
@@ -266,7 +188,7 @@ class ProblemState:
     @property
     def valid_size(self) -> int:
         """Number of valid candidates."""
-        return sum(1 for c in self.candidates if c.get('valid', False))
+        return sum(1 for c in self.candidates if c.valid)
 
     @property
     def size(self) -> int:
@@ -276,31 +198,31 @@ class ProblemState:
     @property
     def syntax_valid_size(self) -> int:
         """Number of syntax-valid candidates."""
-        return sum(1 for c in self.candidates if c.get('syntax_only_valid', False))
+        return sum(1 for c in self.candidates if c.syntax_only_valid)
 
     # =========================================================================
     # Candidate Retrieval
     # =========================================================================
 
-    def get_valid(self) -> List[Dict]:
+    def get_valid(self) -> List:
         """Get all valid candidates."""
-        return [c for c in self.candidates if c.get('valid', False)]
+        return [c for c in self.candidates if c.valid]
 
-    def get_invalid(self) -> List[Dict]:
+    def get_invalid(self) -> List:
         """Get all invalid candidates."""
-        return [c for c in self.candidates if not c.get('valid', False)]
+        return [c for c in self.candidates if not c.valid]
 
-    def get_unscored_valid(self) -> List[Dict]:
+    def get_unscored_valid(self) -> List:
         """Get valid candidates that haven't been scored yet."""
-        return [c for c in self.get_valid() if 'confidence' not in c]
+        return [c for c in self.get_valid() if c.score_count == 0]
 
-    def get_syntax_valid(self) -> List[Dict]:
+    def get_syntax_valid(self) -> List:
         """Get all syntax-valid candidates."""
-        return [c for c in self.candidates if c.get('syntax_only_valid', False)]
+        return [c for c in self.candidates if c.syntax_only_valid]
 
-    def get_all_unscored(self) -> List[Dict]:
+    def get_all_unscored(self) -> List:
         """Get ALL candidates that haven't been scored yet."""
-        return [c for c in self.candidates if 'confidence' not in c]
+        return [c for c in self.candidates if c.score_count == 0]
 
     # =========================================================================
     # Experience Pool (Auxiliary SQL Results)
@@ -409,7 +331,7 @@ class ProblemState:
     # Timestamp-Based Filtering (for Eval)
     # =========================================================================
 
-    def get_by_iter_leq(self, t: int, valid_only: bool = False) -> List[Dict]:
+    def get_by_iter_leq(self, t: int, valid_only: bool = False) -> List:
         """
         Return candidates whose created_iter <= t.
 
@@ -419,11 +341,11 @@ class ProblemState:
             return self.get_valid() if valid_only else list(self.candidates)
         filtered = []
         for c in self.candidates:
-            ci = c.get('created_iter')
-            if ci is None or ci <= t:
-                if valid_only and not c.get('valid', False):
-                    continue
-                filtered.append(c)
+            if c.created_iter > t:
+                continue
+            if valid_only and not c.valid:
+                continue
+            filtered.append(c)
         return filtered
 
     def snapshot_candidates(self, t: Optional[int] = None, valid_only: bool = False) -> List[Dict[str, Any]]:
@@ -439,74 +361,31 @@ class ProblemState:
         k: int,
         t: Optional[int] = None,
         valid_only: bool = True,
-        gamma: float = 0.9,
-        consistency_weight: float = 0.5,
     ) -> List[Dict]:
         """
-        Get top-K candidates from entire lineage with on-the-fly confidence computation.
+        Get top-K candidates sorted by UCB score (Eq. 9).
+
+        Uses the ucb_score already computed by update_scores(). No on-the-fly
+        recomputation — scores are always up-to-date after each critic round.
 
         Args:
             k: Number of candidates to return
             t: Optional timestamp cutoff (None = use current_iter)
             valid_only: Only consider valid candidates
-            gamma: Decay factor for confidence computation
-            consistency_weight: Weight for consistency bonus
 
         Returns:
-            Top-K candidates sorted by confidence
+            Top-K candidates sorted by UCB score (descending)
         """
         if t is None:
             t = self.current_iter
-        from collections import Counter
 
         base = self.get_by_iter_leq(t, valid_only=valid_only)
 
-        # Compute consistency bonus based on candidates at time t
-        # bonus = weight * max_score * consistency_ratio
-        # Max bonus = 0.5 * 10 = 5 when all candidates have same result
-        max_score = 10.0
-        n_valid = len(base)
-        if n_valid > 0:
-            hash_counts = Counter(
-                c.get('exec_info', {}).get('result_hash')
-                for c in base
-                if c.get('exec_info', {}).get('result_hash') is not None
-            )
-            consistency_bonuses = {
-                h: consistency_weight * max_score * (count / n_valid)
-                for h, count in hash_counts.items()
-            }
-        else:
-            consistency_bonuses = {}
+        if not base:
+            return []
 
-        # Compute confidence on-the-fly for each candidate at timestamp t
-        from memory.score import compute_decayed_confidence
-
-        candidates_with_conf = []
-        for cand in base:
-            # Filter score_history to only include scores at timestamp <= t
-            score_history = cand.get('score_history', [])
-            valid_scores = [(conf, ts) for conf, ts in score_history if ts <= t]
-
-            # Get consistency bonus
-            result_hash = cand.get('exec_info', {}).get('result_hash')
-            bonus = consistency_bonuses.get(result_hash, 0.0) if result_hash else 0.0
-
-            if valid_scores:
-                # Aggregate scores with gamma decay + consistency bonus
-                conf_at_t = compute_decayed_confidence(
-                    valid_scores, t, gamma, consistency_bonus=bonus
-                )
-            else:
-                # No scores at timestamp <= t means not yet scored at this time
-                conf_at_t = 0.0  # No score, no bonus
-
-            candidates_with_conf.append((cand, conf_at_t))
-
-        # Sort by computed confidence
-        candidates_with_conf.sort(key=lambda x: (x[1], x[0].get('count', 1)), reverse=True)
-
-        return [cand for cand, _ in candidates_with_conf[:k]]
+        base.sort(key=lambda c: c.ucb_score, reverse=True)
+        return base[:k]
 
 
     # =========================================================================
@@ -518,16 +397,15 @@ class ProblemState:
         scored_candidates: List[Dict],
         gamma: float = 0.9,
         consistency_weight: float = 0.5,
+        ucb_kappa: float = 1.0,
+        conf_threshold: float = 5.0,
     ):
         """Update confidence scores. Delegates to candidate_score module."""
         update_candidate_scores(
             self.candidates, scored_candidates, self.current_iter,
-            self._normalize_sql, gamma, consistency_weight
+            self._normalize_sql, gamma, consistency_weight,
+            ucb_kappa, conf_threshold
         )
-
-    def mark_invalid_zero(self):
-        """Mark all invalid candidates with confidence=0."""
-        _mark_invalid_zero(self.candidates)
 
     def mark_early_stop(self, iteration: int, reason: str = None):
         """Mark this problem as early stopped at given iteration."""
@@ -579,10 +457,77 @@ class ProblemState:
         return str(pkl_file)
 
     @classmethod
-    def load_checkpoint(cls, checkpoint_file: str) -> 'ProblemState':
+    def load_checkpoint(cls, checkpoint_file: str) -> 'Pool':
         """Load state from checkpoint file (pickle)."""
         with open(checkpoint_file, 'rb') as f:
             return pickle.load(f)
+
+    # =========================================================================
+    # Batch Operations (for run.py)
+    # =========================================================================
+
+    @staticmethod
+    def initialize_problems(dataset: List[Dict[str, Any]]) -> List['Problem']:
+        """
+        Create fresh Problem list from dataset.
+
+        Each call returns NEW Problem instances so the original dataset stays
+        clean across M runs (no state pollution).
+        """
+        return [
+            Problem(
+                prompt=d.get('prompt', ''),
+                schema=d.get('schema', ''),
+                question=d.get('question', ''),
+                db_id=d.get('db_id', ''),
+                db_path=d.get('db_path', ''),
+                gold_sql=d.get('gold_sql', ''),
+                ground_truth=d.get('ground_truth'),
+                instruction=d.get('instruction', ''),
+                pool=Pool.from_problem(d),
+            )
+            for d in dataset
+        ]
+
+    @staticmethod
+    def save_all(problems: List['Problem'], checkpoint_dir: str, iteration: int):
+        """
+        Save all problems to checkpoint (pickle the entire list).
+
+        Args:
+            problems: List of Problem instances
+            checkpoint_dir: Directory to save checkpoints
+            iteration: Current iteration number
+        """
+        checkpoint_path = Path(checkpoint_dir)
+        checkpoint_path.mkdir(parents=True, exist_ok=True)
+        pkl_file = checkpoint_path / f"problems_iter_{iteration}.pkl"
+        with open(pkl_file, 'wb') as f:
+            pickle.dump(problems, f)
+
+    @classmethod
+    def load_latest(cls, checkpoint_dir: str):
+        """
+        Load the latest checkpoint from directory.
+
+        Args:
+            checkpoint_dir: Directory containing checkpoint files
+
+        Returns:
+            (problems, last_iteration) or (None, -1) if no checkpoint found
+        """
+        import glob
+        checkpoint_path = Path(checkpoint_dir)
+        pattern = str(checkpoint_path / "problems_iter_*.pkl")
+        checkpoints = sorted(glob.glob(pattern))
+        if not checkpoints:
+            return None, -1
+        latest = checkpoints[-1]
+        # Extract iteration number from filename
+        iter_num = int(Path(latest).stem.split('_')[-1])
+        with open(latest, 'rb') as f:
+            problems = pickle.load(f)
+        return problems, iter_num
 
     # =========================================================================
     # Statistics and Summary
@@ -606,8 +551,64 @@ class ProblemState:
     def __repr__(self) -> str:
         stats = self.summary()
         return (
-            f"ProblemState(total={stats['total_candidates']}, "
+            f"Pool(total={stats['total_candidates']}, "
             f"pool={stats['unique_in_pool']}, "
             f"valid={stats['valid_in_pool']}, "
             f"rounds={stats['n_rounds']})"
         )
+
+    # =========================================================================
+    # Final Candidate Retrieval (for export)
+    # =========================================================================
+
+    @staticmethod
+    def get_final_candidates(problem: 'Problem') -> List:
+        """
+        Get final candidates from a Problem for export.
+
+        Checks multiple sources in priority order:
+        selected_candidates > top_k_candidates > candidate_history > candidates > pool
+
+        Args:
+            problem: Problem dataclass instance
+
+        Returns:
+            List of final candidates
+        """
+        if problem.selected_candidates:
+            return problem.selected_candidates
+
+        if problem.top_k_candidates:
+            return problem.top_k_candidates
+
+        if problem.candidate_history:
+            return Pool.flatten_history(problem.candidate_history)
+
+        if problem.candidates:
+            return problem.candidates
+
+        pool = problem.pool
+        if pool is not None:
+            if hasattr(pool, 'get_by_iter_leq'):
+                current_iter = getattr(pool, 'current_iter', None)
+                return pool.get_by_iter_leq(t=current_iter, valid_only=False)
+            if hasattr(pool, 'candidates'):
+                return list(pool.candidates)
+
+        return []
+
+    @staticmethod
+    def flatten_history(history: List) -> List:
+        """Flatten candidate history with SQL deduplication."""
+        flat = []
+        seen = set()
+        for round_cands in history:
+            for cand in round_cands:
+                sql_text = cand.sql or cand.raw_response or ''
+                norm = ' '.join(sql_text.lower().split()) if sql_text else ''
+                if norm and norm in seen:
+                    continue
+                if norm:
+                    seen.add(norm)
+                flat.append(cand)
+        return flat

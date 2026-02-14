@@ -2,14 +2,7 @@
 Inference prompts for SQL generation.
 
 Used for initial SQL generation (elicit phase) across all variants.
-System prompts are in system_prompts.py.
 """
-
-from .system_prompts import (
-    SQL_EXPERT_SYSTEM_ELICIT,
-    SQL_EXPERT_SYSTEM_AGGREGATE,
-    SQL_EXPERT_SYSTEM_CRITIC,
-)
 
 # ==============================================================================
 # INPUT PROMPT TEMPLATE - Schema + Question ONLY (no generation instructions)

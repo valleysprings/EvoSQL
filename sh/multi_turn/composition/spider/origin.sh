@@ -1,12 +1,12 @@
 #!/bin/bash
 # Spider Origin: 运行 8 个 origin 模型 on GPU 0-7 (for each dataset)
-# Usage: bash run.sh [iteration|lineage]
+# Usage: bash run.sh [iteration|lineage|adaptive]
 
 set -e
 
-VERSION=${1:-${VERSION:-lineage}}
+VERSION=${1:-${VERSION:-iteration}}
 DELAY=${DELAY:-0}
-LIMIT=${LIMIT:-10}
+LIMIT=${LIMIT:-0}
 RESUME=${RESUME:-0}
 DEBUG=${DEBUG:-1}
 export VERSION LIMIT RESUME DEBUG
@@ -42,8 +42,8 @@ MODELS=(
     "models/qwen2.5-coder-7b|qwen2.5-7b"
     "models/qwen3-4b-thinking|qwen3-4b"
     "models/qwen3-30b-thinking|qwen3-30b"
+    "models/sql-r1-3b|sql-r1-3b"
     "models/sql-r1-7b|sql-r1-7b"
-    "models/gemma-3-4b-it|gemma3-4b"
     "models/omnisql-7b|omnisql7b"
     "models/gpt-oss-20b|gptoss20b"
 )

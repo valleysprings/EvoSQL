@@ -13,20 +13,20 @@
 # ============================================================
 # VERSION SELECTOR - 在这里统一选择版本
 # ============================================================
-# VERSION: iteration / lineage / adaptive (recommended: adaptive)
+# VERSION: iteration / lineage / adaptive (recommended: lineage)
 #
 #   iteration       - Iteration-based Evolution with execution info
 #                     基于执行结果选择候选，prompt 包含执行信息
 #
-#   lineage         - Lineage-based Evolution with LLM Critic
+#   lineage         - Lineage-based Evolution with LLM Critic (RECOMMENDED)
 #                     分解式 elicit + 一致性路由 + 控制式 evolution + LLM verifier
 #
-#   adaptive        - Lineage-based Evolution with Adaptive Critic-guided generation (RECOMMENDED)
+#   adaptive        - Lineage with Experience mode (--use-experience)
 #                     Critic 先评估难度，动态决策生成策略，经验跨轮累积
-#                     推荐用于生产环境
+#                     Maps to: --method lineage --use-experience
 #
 # ============================================================
-VERSION=${VERSION:-adaptive}
+VERSION=${VERSION:-lineage}
 
 # ============================================================
 # COMMON PARAMETERS
@@ -76,8 +76,8 @@ get_method_args() {
             echo "--method lineage"
             ;;
         adaptive)
-            # Adaptive lineage-based evolution with critic-guided generation
-            echo "--method adaptive"
+            # Adaptive = lineage with experience mode
+            echo "--method lineage --use-experience"
             ;;
         *)
             echo "Unknown VERSION: $VERSION" >&2

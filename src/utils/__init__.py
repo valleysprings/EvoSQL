@@ -1,16 +1,22 @@
 """
-Utils module for TTS2.
+Utils module for TTS².
 
 Structure:
-- parser/: LLM 输出解析
-  - llm: 从 LLM 响应中提取 SQL
-- eval/: 评估工具
-  - sql_execution: SQL 执行和比较
-  - evaluation_bird/spider: 数据集评估
-- preprocess/: 数据预处理
-  - input_seq: 输入序列构建
-  - dataloader: 数据集加载
-- logger/: 日志工具
+- parser/: LLM output parsing
+  - llm: Extract SQL from LLM responses
+  - args: CLI argument parser
+- eval/: Evaluation and testing
+  - sql_execution: SQL execution and comparison
+  - evaluation_bird/spider: Dataset evaluation
+  - grid_eval: Grid search evaluation
+  - analysis: Method comparison and confidence analysis
+  - method_comparison: Cross-method comparison
+  - early_stop_analysis: Early stop analysis
+  - test_unit: Unit tests
+- preprocess/: Data preprocessing
+  - input_seq: Input sequence construction
+  - dataloader: Dataset loading
+- logger/: Logging utilities
 
 Note: Import from submodules directly to avoid circular imports.
   e.g., from utils.parser.llm import extract_sql_from_response

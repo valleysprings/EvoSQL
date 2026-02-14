@@ -1,16 +1,15 @@
 """
 Logger utilities.
 
-- VLLMDebugLogger: Log vLLM prompts and responses
+- LLMLogger: Log LLM prompts and responses (elicit/mutation/critic)
 - CriticLogger: Log critic/verifier scores and targets
 - ExecLogger: Log SQL execution results
 - TimeLogger: Log timing for all phases
 - ProgressLogger: Unified progress logging (replaces print)
 """
 
-from .vllm_debug import VLLMDebugLogger
 from .critic_logger import CriticLogger
-from .exec_logger import ExecLogger
+from .llm_logger import LLMLogger
 from .time_logger import (
     TimeLogger,
     get_global_time_logger,
@@ -25,9 +24,8 @@ from .progress_logger import (
 )
 
 __all__ = [
-    'VLLMDebugLogger',
     'CriticLogger',
-    'ExecLogger',
+    'LLMLogger',
     'TimeLogger',
     'get_global_time_logger',
     'set_global_time_logger',

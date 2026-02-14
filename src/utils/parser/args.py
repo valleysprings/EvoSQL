@@ -122,18 +122,46 @@ def create_parser(config: dict = None):
     parser.add_argument("--use-verifier", action="store_true",
                        default=get_nested(config, 'lineage', 'use_verifier', default=True))
     parser.add_argument("--no-verifier", action="store_false", dest="use_verifier")
+    parser.add_argument("--verifier-temperature", type=float,
+                       default=get_nested(config, 'lineage', 'verifier_temperature', default=0.3))
+    parser.add_argument("--verifier-max-tokens", type=int,
+                       default=get_nested(config, 'lineage', 'verifier_max_tokens', default=2048))
     parser.add_argument("--consistency-threshold", type=float,
-                       default=get_nested(config, 'lineage', 'consistency_threshold'))
+                       default=get_nested(config, 'consistency', 'consistency_threshold', default=0.9))
+    parser.add_argument("--valid-ratio-threshold", type=float,
+                       default=get_nested(config, 'consistency', 'valid_ratio_threshold', default=0.9))
     parser.add_argument("--no-skip-consistent", action="store_true",
                        default=get_nested(config, 'lineage', 'no_skip_consistent', default=False))
     parser.add_argument("--force-evolve", action="store_true",
                        default=get_nested(config, 'lineage', 'force_evolve', default=False))
-    parser.add_argument("--rollout-multiplier", type=int,
-                       default=get_nested(config, 'lineage', 'rollout_multiplier', default=1))
+    parser.add_argument("--none-supplement-ratio", type=float,
+                       default=get_nested(config, 'lineage', 'none_supplement_ratio', default=0.5))
+    parser.add_argument("--max-candidates-per-target", type=int,
+                       default=get_nested(config, 'lineage', 'max_candidates_per_target', default=4))
     parser.add_argument("--gamma", type=float,
                        default=get_nested(config, 'lineage', 'gamma', default=0.9))
+    parser.add_argument("--consistency-weight", type=float,
+                       default=get_nested(config, 'lineage', 'consistency_weight', default=0.6))
     parser.add_argument("--min-active-ratio", type=float,
                        default=get_nested(config, 'lineage', 'min_active_ratio', default=0.2))
+    parser.add_argument("--ucb-kappa", type=float,
+                       default=get_nested(config, 'lineage', 'ucb_kappa', default=1.0),
+                       help="κ: UCB exploration coefficient (Eq. 9)")
+    parser.add_argument("--consistency-conf-threshold", type=float,
+                       default=get_nested(config, 'lineage', 'consistency_conf_threshold', default=5.0),
+                       help="s0: min confidence for consistency count (Eq. 8)")
+
+    # Selection (softmax sampling)
+    parser.add_argument("--use-linear-decay", action="store_true",
+                       default=get_nested(config, 'selection', 'softmax_use_linear_decay', default=True))
+    parser.add_argument("--temperature-start", type=float,
+                       default=get_nested(config, 'selection', 'softmax_temperature_start', default=10.0))
+    parser.add_argument("--temperature-end", type=float,
+                       default=get_nested(config, 'selection', 'softmax_temperature_end', default=2.5))
+    parser.add_argument("--temperature-default", type=float,
+                       default=get_nested(config, 'selection', 'softmax_temperature_default', default=1.0))
+    parser.add_argument("--score-offset", type=float,
+                       default=get_nested(config, 'selection', 'softmax_score_offset', default=0.1))
 
     # Verification SQL
     parser.add_argument("--use-verification", action="store_true",
@@ -142,6 +170,14 @@ def create_parser(config: dict = None):
                        default=get_nested(config, 'verification', 'top_k', default=4))
     parser.add_argument("--verification-temperature", type=float,
                        default=get_nested(config, 'verification', 'temperature', default=0.3))
+
+    # Experience mode (adaptive features for lineage)
+    parser.add_argument("--use-experience", action="store_true",
+                       default=get_nested(config, 'experience', 'use_experience', default=False),
+                       help="Enable experience accumulation and adaptive routing for lineage method")
+    parser.add_argument("--experience-top-k", type=int,
+                       default=get_nested(config, 'experience', 'experience_top_k', default=3),
+                       help="Max experience entries in aggregation prompt")
 
     # Debug
     parser.add_argument("--debug", action="store_true",

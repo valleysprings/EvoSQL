@@ -58,10 +58,7 @@ echo "────────────────────────�
 # Set PYTHONPATH to include the self-evolve module for pickle deserialization
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-export PYTHONPATH="${PROJECT_ROOT}/src/self-evolve:${PROJECT_ROOT}/src:${PYTHONPATH:-}"
-
-# Use the extract for_eval.py from utils/parser directory
-EXTRACT_SCRIPT="${PROJECT_ROOT}/src/utils/parser/for_eval.py"
+export PYTHONPATH="${PROJECT_ROOT}/src:${PYTHONPATH:-}"
 
 # Extract T=1,2,3,4 from checkpoints for each M
 for M in 1 2 4; do
@@ -73,37 +70,25 @@ for M in 1 2 4; do
 
     # T=1 (iter_0.pkl - no mutation, baseline)
     if [ -f "${EXP_DIR}/checkpoints/iter_0.pkl" ]; then
-        python "$EXTRACT_SCRIPT" \
-            "${EXP_DIR}/checkpoints/iter_0.pkl" \
-            "${EXP_DIR}/${DATASET}_T1_results.json" \
-            "$ORIGINAL"
+        python -c "from utils.eval.grid_eval import extract_checkpoint; extract_checkpoint('${EXP_DIR}/checkpoints/iter_0.pkl', '${EXP_DIR}/${DATASET}_T1_results.json', '$ORIGINAL')"
         echo "  ✓ T=1 (baseline, no mutation)"
     fi
 
     # T=2 (iter_1.pkl - 1 mutation)
     if [ -f "${EXP_DIR}/checkpoints/iter_1.pkl" ]; then
-        python "$EXTRACT_SCRIPT" \
-            "${EXP_DIR}/checkpoints/iter_1.pkl" \
-            "${EXP_DIR}/${DATASET}_T2_results.json" \
-            "$ORIGINAL"
+        python -c "from utils.eval.grid_eval import extract_checkpoint; extract_checkpoint('${EXP_DIR}/checkpoints/iter_1.pkl', '${EXP_DIR}/${DATASET}_T2_results.json', '$ORIGINAL')"
         echo "  ✓ T=2 (1 mutation)"
     fi
 
     # T=3 (iter_2.pkl - 2 mutations)
     if [ -f "${EXP_DIR}/checkpoints/iter_2.pkl" ]; then
-        python "$EXTRACT_SCRIPT" \
-            "${EXP_DIR}/checkpoints/iter_2.pkl" \
-            "${EXP_DIR}/${DATASET}_T3_results.json" \
-            "$ORIGINAL"
+        python -c "from utils.eval.grid_eval import extract_checkpoint; extract_checkpoint('${EXP_DIR}/checkpoints/iter_2.pkl', '${EXP_DIR}/${DATASET}_T3_results.json', '$ORIGINAL')"
         echo "  ✓ T=3 (2 mutations)"
     fi
 
     # T=4 (iter_3.pkl or final results - 3 mutations)
     if [ -f "${EXP_DIR}/checkpoints/iter_3.pkl" ]; then
-        python "$EXTRACT_SCRIPT" \
-            "${EXP_DIR}/checkpoints/iter_3.pkl" \
-            "${EXP_DIR}/${DATASET}_T4_results.json" \
-            "$ORIGINAL"
+        python -c "from utils.eval.grid_eval import extract_checkpoint; extract_checkpoint('${EXP_DIR}/checkpoints/iter_3.pkl', '${EXP_DIR}/${DATASET}_T4_results.json', '$ORIGINAL')"
         echo "  ✓ T=4 (3 mutations)"
     elif [ -f "$ORIGINAL" ]; then
         cp "$ORIGINAL" "${EXP_DIR}/${DATASET}_T4_results.json"

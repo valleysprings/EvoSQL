@@ -5,4 +5,4 @@
 set -e
 export VERSION=adaptive
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-bash "${SCRIPT_DIR}/run.sh"
+bash "${SCRIPT_DIR}/../origin.sh"

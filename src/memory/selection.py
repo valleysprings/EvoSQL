@@ -1,57 +1,39 @@
 """
 Candidate Selection Strategies for Self-Evolve.
 
-This module provides unified selection methods for both iteration-evolve and
-lineage-evolve. All selection logic is centralized here for consistency.
-
 Selection Methods:
-1. Greedy Selection:
-   - greedy_select: Top-K by confidence score
-
-2. Uniform Selection (for iteration-evolve):
-   - random_select: Uniform random sampling
-   - exec_first_select: Prioritize valid execution results
-
-3. Softmax Group Selection (for lineage-evolve):
-   - group_candidates_for_mutation: Sample into groups with optional linear decay
+1. Greedy: Top-K by UCB score (Eq. 9)
+2. Uniform: Random / exec-first sampling (for iteration-evolve)
+3. Softmax: Softmax over UCB scores (Eq. 10, for lineage-evolve)
 """
 
 import random
-from typing import List, Dict, Any, Optional, Callable
+from typing import List, Dict, Any, Optional
 
 import numpy as np
 
 
 # =============================================================================
-# Greedy Selection (Top-K by score)
+# Greedy Selection (Top-K by UCB score)
 # =============================================================================
 
 def greedy_select(
     candidates: List[Dict],
     k: int,
-    valid_only: bool = True,
+    valid_only: bool,
 ) -> List[Dict]:
     """
-    Greedy top-K selection by confidence score.
-
-    Args:
-        candidates: All candidates with confidence scores
-        k: Number to select
-        valid_only: Only consider valid candidates
-
-    Returns:
-        Top-K candidates sorted by confidence (descending)
+    Greedy top-K selection by UCB score (Eq. 9).
     """
     if valid_only:
-        pool = [c for c in candidates if c.get('valid', False)]
+        pool = [c for c in candidates if c.valid]
     else:
         pool = candidates
 
     if not pool:
         return []
 
-    # Sort by confidence (already normalized in candidate_score.py)
-    sorted_pool = sorted(pool, key=lambda x: x.get('confidence', 0), reverse=True)
+    sorted_pool = sorted(pool, key=lambda x: x.ucb_score, reverse=True)
     return sorted_pool[:k]
 
 
@@ -62,7 +44,7 @@ def greedy_select(
 def random_select(
     candidates: List[Any],
     M: int,
-    seed: Optional[int] = None,
+    seed: Optional[int],
 ) -> List[Any]:
     """
     Uniform random sampling from all candidates.
@@ -70,7 +52,7 @@ def random_select(
     Args:
         candidates: All candidates to select from
         M: Number to select
-        seed: Random seed for reproducibility
+        seed: Random seed for reproducibility (from config)
 
     Returns:
         Selected candidates
@@ -85,7 +67,7 @@ def random_select(
 def exec_first_select(
     candidates: List[Any],
     M: int,
-    seed: Optional[int] = None,
+    seed: Optional[int],
 ) -> List[Any]:
     """
     Select from valid candidates (has_result=True) first.
@@ -95,7 +77,7 @@ def exec_first_select(
     Args:
         candidates: All candidates to select from
         M: Number to select
-        seed: Random seed for reproducibility
+        seed: Random seed for reproducibility (from config)
 
     Returns:
         Selected candidates (prioritizing valid ones)
@@ -103,7 +85,7 @@ def exec_first_select(
     # Filter to valid candidates (has_result=True)
     valid_candidates = [
         c for c in candidates
-        if isinstance(c, dict) and c.get('exec_info', {}).get('has_result', False)
+        if c.exec_info.get('has_result', False)
     ]
 
     # Fallback to all candidates if no valid ones
@@ -120,8 +102,8 @@ def exec_first_select(
 def uniform_select(
     candidates: List[Any],
     M: int,
-    strategy: str = 'random',
-    seed: Optional[int] = None,
+    strategy: str,
+    seed: Optional[int],
 ) -> List[Any]:
     """
     Unified uniform selection with strategy parameter.
@@ -129,8 +111,8 @@ def uniform_select(
     Args:
         candidates: All candidates to select from
         M: Number to select
-        strategy: 'random' or 'exec_first'
-        seed: Random seed for reproducibility
+        strategy: 'random' or 'exec_first' (from config)
+        seed: Random seed for reproducibility (from config)
 
     Returns:
         Selected candidates
@@ -148,95 +130,93 @@ def uniform_select(
 def softmax_sampling(
     candidates: List[Dict],
     num_groups: int,
-    M: int = 4,
-    iteration: int = 1,
-    T: int = 4,
-    seed: int = 42,
-    consistency_bonuses: Optional[Dict[str, float]] = None,
-    use_decay: bool = True,
+    M: int,
+    iteration: int,
+    T: int,
+    seed: int,
+    use_linear_decay: bool,
+    temperature_start: float,
+    temperature_end: float,
+    temperature_default: float,
+    score_offset: float,
 ) -> List[List[Dict]]:
     """
-    Sample candidates into groups using softmax sampling.
+    Eq. 10: Sample candidates into groups using softmax over UCB scores.
 
-    Strategy:
-    1. Filter: exclude candidates without next_target
-    2. Softmax with optional linear decay: early rounds more uniform (explore), later rounds sharper (exploit)
-    3. Sample: draw M candidates per group (without replacement across groups)
+    P_a = exp(UCB_t(c) / T_b) / Σ exp(UCB_t(c') / T_b)
 
-    Linear decay formula (when use_decay=True, T=4 means 3 mutation rounds at iteration 1,2,3):
-    - decay = 10 at early (uniform exploration)
-    - decay = 2.5 at late (sharp exploitation)
-    - Linear interpolation: decay = 10 - 7.5 * (iteration - 1) / (T - 2)
+    After sampling, selection_count is incremented on each unique
+    candidate that was selected.
 
     Args:
-        candidates: All scored candidates from pool
+        candidates: All scored candidates from pool (with ucb_score already computed)
         num_groups: Number of mutation groups (K // M)
         M: Candidates per group
         iteration: Current iteration (0-indexed, mutation rounds are 1 to T-1)
         T: Total number of iterations
         seed: Random seed for reproducibility
-        consistency_bonuses: Optional dict mapping result_hash -> bonus value
-        use_decay: Whether to use linear decay (default True)
+        use_linear_decay: Whether to use linear temperature decay
+        temperature_start: Starting temperature for early rounds
+        temperature_end: Ending temperature for late rounds
+        temperature_default: Default temperature when linear decay disabled
+        score_offset: Score offset for numerical stability
 
     Returns:
         List of groups, each group is list of M candidates
     """
     # Filter candidates for mutation sampling:
     # - Exclude candidates with next_target=None (no SQL generated)
-    # - Include conf=0 candidates if they have a target (syntax error/empty result)
     eligible = []
+    candidate_targets = {}
     for cand in candidates:
-        next_target = cand.get('next_target')
+        next_target = cand.next_target
         if next_target is None:
             continue
 
-        targets = cand.get('targets', [])
+        targets = cand.targets
         if not targets:
             if next_target and next_target != 'NONE':
                 targets = [next_target]
             elif next_target == 'NONE':
-                targets = ['GENERAL']  # NONE still needs mutation
+                targets = ['GENERAL']
 
         if targets:
-            cand['_targets'] = targets
+            candidate_targets[id(cand)] = targets
             eligible.append(cand)
 
     if not eligible:
         return []
 
-    # Compute decay factor
-    if use_decay:
-        # Linear decay: early rounds more uniform (explore), late rounds sharper (exploit)
+    # Compute temperature (decay factor)
+    if use_linear_decay:
         if T <= 2:
-            decay_factor = 10.0  # Edge case: only 1 mutation round
+            temperature = temperature_start
         else:
             position = (iteration - 1) / (T - 2)
-            decay_factor = 10.0 - 7.5 * position  # Linear: 10 → 2.5
+            temperature = temperature_start - (temperature_start - temperature_end) * position
     else:
-        decay_factor = 1.0  # No decay, sharpest softmax
+        temperature = temperature_default
 
-    # Compute softmax probabilities
-    if consistency_bonuses:
-        scores = []
-        for c in eligible:
-            base_conf = c.get('confidence', 0)
-            result_hash = c.get('exec_info', {}).get('result_hash')
-            bonus = consistency_bonuses.get(result_hash, 0.0) if result_hash else 0.0
-            scores.append(base_conf + bonus)
-        scores = np.array(scores, dtype=np.float64)
-    else:
-        scores = np.array([c.get('confidence', 0) for c in eligible], dtype=np.float64)
-
-    scores = (scores + 0.1) / decay_factor
-    scores = scores - scores.max()  # Numerical stability
-    probs = np.exp(scores)
+    # Compute softmax over UCB scores (Eq. 10)
+    ucb_scores = np.array([c.ucb_score for c in eligible], dtype=np.float64)
+    ucb_scores = (ucb_scores + score_offset) / temperature
+    ucb_scores = ucb_scores - ucb_scores.max()  # Numerical stability
+    probs = np.exp(ucb_scores)
     probs = probs / probs.sum()
 
-    # Sample K candidates with replacement, then split into bins of M
+    # Sample K candidates with replacement
     K = num_groups * M
     rng = np.random.RandomState(seed + iteration)
     indices = rng.choice(len(eligible), size=K, replace=True, p=probs)
     sampled = [eligible[i] for i in indices]
+
+    # Update selection_count on each unique candidate that was selected
+    selected_set = set()
+    for cand in sampled:
+        cand_id = id(cand)
+        if cand_id not in selected_set:
+            selected_set.add(cand_id)
+            cand.selection_count += 1
 
     # Split into groups of M
     groups = [sampled[i:i + M] for i in range(0, K, M)]

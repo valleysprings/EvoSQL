@@ -1,31 +1,35 @@
 """
-Base utilities and abstract base class for Self-Evolve.
+Base utilities for Self-Evolve.
 
-Core:
-- BaseSelfEvolve: Abstract base class for all self-evolve variants
-- ProblemState: Unified per-problem state with candidate pool
+Data Structures:
+- Candidate: SQL candidate with complete metadata
+- Problem: Problem instance with state management
+
+Policies:
 - EarlyStopPolicy: Three-level early stop policy
 
-Key Design Principles:
-1. EARLIEST TIMESTAMP: When duplicate SQL is found, keep the earliest created_iter
-2. DEDUPLICATION: By normalized SQL text AND equivalent execution results
-3. COUNT TRACKING: Duplicate SQLs increment count for consistency analysis
-4. CHECKPOINT/RESUME: Built into ProblemState (to_dict/from_dict, save/load_checkpoint)
-5. CONSISTENCY BONUS: Reward candidates whose results agree with others
+Operators (import directly from base.critic / base.generator):
+- critic: LLM-based scoring
+- generator: SQL generation (candidates + experience)
+
+Memory (import from memory module):
+- Pool: Unified per-problem state with candidate pool
+- Router: Difficulty assessment and strategy routing (experience mode)
 
 Variant Architecture:
 - IterationEvolve: Markovian aggregation, no LLM scoring
-- LineageEvolve: Critic-based scoring, target-directed mutation
+- LineageEvolve: Critic-based scoring, target-directed mutation (with optional experience mode)
 """
 
-from memory.pool import ProblemState
-from .base_evolve import BaseSelfEvolve
-from .early_stop import EarlyStopPolicy, compute_consistency_score, compute_all_consistency_scores
+from .early_stop import EarlyStopPolicy
+from .structures import (
+    Candidate,
+    Problem,
+)
 
 __all__ = [
-    'BaseSelfEvolve',
-    'ProblemState',
     'EarlyStopPolicy',
-    'compute_consistency_score',
-    'compute_all_consistency_scores',
+    # Data structures
+    'Candidate',
+    'Problem',
 ]

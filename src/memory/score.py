@@ -1,257 +1,225 @@
 """
-Candidate Score Management - Confidence computation with temporal decay and consistency.
+Candidate Score Management — Paper-aligned formulas (Eq. 6–9).
 
 Key concepts:
-- score_history: List of (confidence, timestamp) tuples
-- Temporal decay: score * gamma^(current_iter - timestamp)
-- Consistency bonus: Reward candidates with results matching others
-- Stability bonus: Reward stable scores across iterations
+- Raw score: LLM verifier score (avg of 4 rubrics), set once by critic.py
+- Confidence (Eq. 6): -1 for invalid, 0 for empty/TLE, raw_score otherwise
+- Utility (Eq. 7): u_t(c) = γ^(t - t(c)) · Conf(c) + λ_cons · Const(c)
+- Consistency (Eq. 8): Const(c) = log(1 + |{c' ∈ Pt : Exec(c')=Exec(c), Conf(c') ≥ s0}|)
+- UCB (Eq. 9): UCB_t(c) = u_t(c) + κ · sqrt(log(1+t) / (1+χ_t(c)))
+
+Design: Each candidate is scored exactly once by the critic. raw_score and
+verifier_scores are set directly on the Candidate object by critic.py.
+This module only computes the dynamic scores (confidence → utility → ucb)
+which change each round due to temporal decay and consistency updates.
 """
 
-from typing import List, Dict, Tuple
+import math
+from typing import List, Dict
 from collections import Counter
 
+from base.structures import Candidate
 
-def compute_decayed_confidence(
-    score_history: List[Tuple[float, int]],
+
+# =============================================================================
+# Eq. 6: Confidence
+# =============================================================================
+
+def compute_confidence(exec_info: Dict, raw_score: float = 0.0) -> float:
+    """
+    Eq. 6: Conf(c) based on execution status.
+
+        Conf(c) = -1,        if e ∈ E_invalid (syntax/schema errors)
+                   0,         if e ∈ {∅, TLE}
+                   s_raw(c),  otherwise
+
+    Args:
+        exec_info: Candidate execution info dict
+        raw_score: s_raw(c) from LLM verifier (used when execution is valid)
+
+    Returns:
+        Conf(c)
+    """
+    is_syntax_valid = exec_info.get('syntax_valid', False)
+    has_result = exec_info.get('has_result', False)
+    is_timeout = exec_info.get('timeout', False)
+
+    if not is_syntax_valid:
+        return -1.0  # syntax/schema error
+    if is_timeout or not has_result:
+        return 0.0   # TLE or empty result
+    return raw_score  # valid execution → use LLM score
+
+
+# =============================================================================
+# Eq. 7: Utility
+# =============================================================================
+
+def compute_utility(
+    conf: float,
+    created_iter: int,
     current_iter: int,
-    gamma: float = 0.9,
-    consistency_bonus: float = 0.0,
+    gamma: float,
+    consistency_bonus: float,
+    lambda_cons: float = 1.0,
 ) -> float:
     """
-    Compute confidence with temporal decay and consistency bonus.
-
-    Formula:
-    - For each (score, timestamp): decayed = score * gamma^(current_iter - timestamp)
-    - base_confidence = mean(all decayed scores)
-    - final_confidence = base_confidence + consistency_bonus
+    Eq. 7: u_t(c) = γ^(t - t(c)) · Conf(c) + λ_cons · Const(c)
 
     Args:
-        score_history: List of (confidence, timestamp) tuples
-        current_iter: Current iteration for decay calculation
-        gamma: Decay factor (0 < gamma <= 1)
-        consistency_bonus: Bonus from result consistency
+        conf: Conf(c) from Eq. 6
+        created_iter: t(c) — iteration when candidate was first generated
+        current_iter: t — current iteration
+        gamma: γ — temporal decay factor
+        consistency_bonus: Const(c) — consistency score from Eq. 8
+        lambda_cons: λ_cons — weight for consistency term
 
     Returns:
-        Final confidence score
+        u_t(c)
     """
-    if not score_history:
-        return 0.0
-
-    decayed_scores = []
-    for conf, timestamp in score_history:
-        time_diff = current_iter - timestamp
-        decayed = conf * (gamma ** time_diff)
-        decayed_scores.append(decayed)
-
-    base_confidence = sum(decayed_scores) / len(decayed_scores)
-    return base_confidence + consistency_bonus
+    time_diff = max(current_iter - created_iter, 0)
+    decayed_conf = (gamma ** time_diff) * conf
+    return decayed_conf + lambda_cons * consistency_bonus
 
 
-def compute_decayed_verifier_scores(
-    verifier_history: List[Tuple[Dict, int]],
-    current_iter: int,
-    gamma: float = 0.9
-) -> Dict[str, float]:
-    """
-    Compute decayed verifier scores for all dimensions.
-
-    Args:
-        verifier_history: List of (verifier_scores_dict, timestamp) tuples
-        current_iter: Current iteration for decay calculation
-        gamma: Decay factor
-
-    Returns:
-        Dict with decayed average for each dimension
-    """
-    if not verifier_history:
-        return {'syntax': 0, 'schema': 0, 'logic': 0, 'completeness': 0, 'confidence': 0}
-
-    keys = ['syntax', 'schema', 'logic', 'completeness']
-    result = {k: 0.0 for k in keys}
-
-    for scores, timestamp in verifier_history:
-        time_diff = current_iter - timestamp
-        decay = gamma ** time_diff
-        for k in keys:
-            result[k] += scores.get(k, 0) * decay
-
-    n = len(verifier_history)
-    for k in keys:
-        result[k] /= n
-
-    return result
-
+# =============================================================================
+# Eq. 8: Consistency Score
+# =============================================================================
 
 def compute_consistency_bonuses(
-    candidates: List[Dict],
-    weight: float = 0.5,
-    max_score: float = 10.0,
+    candidates: List["Candidate"],
+    conf_threshold: float = 5.0,
 ) -> Dict[str, float]:
     """
-    Compute consistency bonus for candidates based on result agreement.
+    Eq. 8: Const(c) = log(1 + |{c' ∈ Pt : Exec(c')=Exec(c), Conf(c') ≥ s0}|)
 
-    Formula:
-        consistency_ratio = count(same_result) / count(all_valid)
-        bonus = weight * max_score * consistency_ratio
+    Counts how many candidates share the same execution result AND have
+    confidence ≥ conf_threshold (s0). Returns a dict mapping result_hash
+    to the log-bonus.
 
     Args:
-        candidates: List of candidate dicts
-        weight: Bonus weight (default 0.5)
-        max_score: Maximum confidence score (default 10)
+        candidates: All candidates in the pool
+        conf_threshold: s0 — minimum confidence to count toward consistency
 
     Returns:
-        Dict mapping result_hash -> consistency_bonus
+        Dict mapping result_hash -> Const(c)
     """
-    valid_candidates = [c for c in candidates if c.get('valid', False)]
-    n_valid = len(valid_candidates)
-
-    if n_valid == 0:
-        return {}
-
-    hash_counts = Counter(
-        c.get('exec_info', {}).get('result_hash')
-        for c in valid_candidates
-        if c.get('exec_info', {}).get('result_hash') is not None
-    )
+    hash_counts: Counter = Counter()
+    for c in candidates:
+        if not c.valid:
+            continue
+        result_hash = c.exec_info.get('result_hash')
+        if result_hash is None:
+            continue
+        if c.confidence >= conf_threshold:
+            hash_counts[result_hash] += 1
 
     return {
-        h: weight * max_score * (count / n_valid)
+        h: math.log(1 + count)
         for h, count in hash_counts.items()
     }
 
+# =============================================================================
+# Eq. 9: UCB Score
+# =============================================================================
 
-# def compute_stability_bonus(
-#     score_history: List[Tuple[float, int]],
-#     stability_weight: float = 0.2,
-#     max_score: float = 10.0,
-# ) -> float:
-#     """
-#     Compute stability bonus for consistent scores across iterations.
+def compute_ucb_score(
+    utility: float,
+    selection_count: int,
+    current_iter: int,
+    kappa: float = 1.0,
+) -> float:
+    """
+    Eq. 9: UCB_t(c) = u_t(c) + κ · sqrt(log(1+t) / (1+χ_t(c)))
 
-#     If scores are stable (low variance), the candidate is more reliable.
+    Args:
+        utility: u_t(c) from Eq. 7
+        selection_count: χ_t(c) — times this candidate was selected for mutation
+        current_iter: t — current iteration
+        kappa: κ — exploration coefficient
 
-#     Args:
-#         score_history: List of (confidence, timestamp) tuples
-#         stability_weight: Bonus weight (default 0.2)
-#         max_score: Maximum score (default 10)
+    Returns:
+        UCB_t(c)
+    """
+    exploration = kappa * math.sqrt(
+        math.log(1 + current_iter) / (1 + selection_count)
+    )
+    return utility + exploration
 
-#     Returns:
-#         Stability bonus (0 to weight * max_score)
-#     """
-#     if len(score_history) < 2:
-#         return 0.0
 
-#     scores = [s for s, _ in score_history]
-#     mean_score = sum(scores) / len(scores)
-
-#     if mean_score == 0:
-#         return 0.0
-
-#     # Coefficient of variation (lower = more stable)
-#     variance = sum((s - mean_score) ** 2 for s in scores) / len(scores)
-#     std_dev = variance ** 0.5
-#     cv = std_dev / mean_score if mean_score > 0 else 1.0
-
-#     # Convert to bonus: lower CV = higher bonus
-#     # CV=0 -> full bonus, CV>=1 -> no bonus
-#     stability_ratio = max(0, 1 - cv)
-#     return stability_weight * max_score * stability_ratio
-
+# =============================================================================
+# Main update entry point: Full UCB pipeline (Eq. 6→8→7→9)
+# =============================================================================
 
 def update_candidate_scores(
-    candidates: List[Dict],
-    scored_candidates: List[Dict],
+    candidates: List["Candidate"],
+    scored_candidates: List["Candidate"],
     current_iter: int,
     normalize_sql_fn,
     gamma: float = 0.9,
     consistency_weight: float = 0.5,
+    ucb_kappa: float = 1.0,
+    conf_threshold: float = 5.0,
 ):
     """
-    Update confidence scores with temporal decay and consistency bonus.
+    Compute UCB scores for all candidates (Eq. 6→8→7→9).
+
+    scored_candidates are the newly scored candidates from this round
+    (same objects as in pool.candidates, with raw_score/verifier_scores
+    already set by critic.py). We just mark them as scored.
+
+    Then recompute dynamic scores for ALL scored candidates:
+    - Eq. 6: Conf(c) from raw_score + exec_info
+    - Eq. 8: Consistency bonus across pool
+    - Eq. 7: Utility with temporal decay
+    - Eq. 9: UCB with exploration term
 
     Args:
-        candidates: Pool candidates to update
-        scored_candidates: List of candidates with new scores
+        candidates: All pool candidates
+        scored_candidates: Newly scored candidates (subset of candidates)
         current_iter: Current iteration
-        normalize_sql_fn: Function to normalize SQL
-        gamma: Decay factor
-        consistency_weight: Weight for consistency bonus
+        normalize_sql_fn: SQL normalization function (unused, kept for API compat)
+        gamma: γ decay factor
+        consistency_weight: λ_cons for Eq. 7
+        ucb_kappa: κ exploration coefficient for Eq. 9
+        conf_threshold: s0 minimum confidence for consistency count (Eq. 8)
     """
-    score_map = {}
-    for c in scored_candidates:
-        norm_sql = normalize_sql_fn(c.get('sql', ''))
-        if norm_sql:
-            score_map[norm_sql] = c
+    # === Pass 1: Mark newly scored candidates ===
+    for cand in scored_candidates:
+        if cand.raw_score > 0 or cand.verifier_scores:
+            cand.score_count = 1
 
-    # First pass: update score_history
+    # === Pass 2: Eq. 6 — Confidence for all scored candidates ===
     for cand in candidates:
-        norm_sql = normalize_sql_fn(cand.get('sql', ''))
-        if norm_sql and norm_sql in score_map:
-            scored = score_map[norm_sql]
-            new_conf = scored.get('confidence', 0)
-            new_scores = scored.get('verifier_scores', {})
+        if cand.score_count == 0:
+            continue
+        cand.confidence = compute_confidence(cand.exec_info, raw_score=cand.raw_score)
 
-            if 'score_history' not in cand:
-                cand['score_history'] = []
-            if 'verifier_history' not in cand:
-                cand['verifier_history'] = []
+    # === Pass 3: Eq. 8 — Consistency bonuses ===
+    consistency_bonuses = compute_consistency_bonuses(candidates, conf_threshold)
 
-            cand['score_history'].append((new_conf, current_iter))
-            cand['verifier_history'].append((new_scores.copy(), current_iter))
-            cand['score_count'] = len(cand['score_history'])
-
-            # Targets
-            existing_targets = cand.get('targets', [])
-            new_target = scored.get('next_target')
-            if new_target and new_target not in existing_targets:
-                existing_targets.append(new_target)
-            cand['targets'] = existing_targets
-            cand['next_target'] = new_target
-
-            # Text fields
-            for field in ['issues', 'reasoning']:
-                if scored.get(field):
-                    old_val = cand.get(field, '')
-                    new_val = scored[field]
-                    if old_val and new_val not in old_val:
-                        cand[field] = f"{old_val} | {new_val}"
-                    else:
-                        cand[field] = new_val
-
-            if 'verifier_raw_response' in scored:
-                cand['verifier_raw_response'] = scored['verifier_raw_response']
-
-    # Second pass: compute consistency bonuses
-    consistency_bonuses = compute_consistency_bonuses(candidates, consistency_weight)
-
-    # Third pass: compute final confidence
+    # === Pass 4: Eq. 7 + Eq. 9 — Utility and UCB ===
     for cand in candidates:
-        if 'score_history' not in cand or not cand['score_history']:
+        if cand.score_count == 0:
             continue
 
-        result_hash = cand.get('exec_info', {}).get('result_hash')
-        bonus = consistency_bonuses.get(result_hash, 0.0) if result_hash else 0.0
-        cand['consistency_bonus'] = bonus
+        result_hash = cand.exec_info.get('result_hash')
+        cons_bonus = consistency_bonuses.get(result_hash, 0.0) if result_hash else 0.0
+        cand.consistency_bonus = cons_bonus
 
-        cand['confidence'] = compute_decayed_confidence(
-            cand['score_history'], current_iter, gamma, bonus
+        cand.utility = compute_utility(
+            conf=cand.confidence,
+            created_iter=cand.created_iter,
+            current_iter=current_iter,
+            gamma=gamma,
+            consistency_bonus=cons_bonus,
+            lambda_cons=consistency_weight,
         )
 
-        decayed_verifier = compute_decayed_verifier_scores(
-            cand.get('verifier_history', []), current_iter, gamma
+        cand.ucb_score = compute_ucb_score(
+            utility=cand.utility,
+            selection_count=cand.selection_count,
+            current_iter=current_iter,
+            kappa=ucb_kappa,
         )
-        decayed_verifier['confidence'] = cand['confidence']
-        decayed_verifier['consistency_bonus'] = bonus
-        cand['verifier_scores'] = decayed_verifier
 
-
-def mark_invalid_zero(candidates: List[Dict]):
-    """Mark all invalid candidates with confidence=0."""
-    for cand in candidates:
-        if not cand.get('valid', False) and 'confidence' not in cand:
-            cand['confidence'] = 0
-            cand['verifier_scores'] = {
-                'syntax': 0, 'schema': 0, 'logic': 0,
-                'completeness': 0, 'confidence': 0
-            }

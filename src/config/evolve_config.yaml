@@ -24,8 +24,8 @@ model:
 
 # Self-evolve hyperparameters
 evolve:
-  method: lineage               # single, iteration, lineage, adaptive
-  K: 8                          # Rollouts per iteration
+  method: lineage               # single, iteration, lineage
+  K: 16                          # Rollouts per iteration
   M: 4                          # Samples for aggregation
   M_list: "1,2,4"               # e.g., "1,2,4" for batch runs
   T: 5                          # Number of iterations
@@ -49,31 +49,42 @@ iteration:
 # Lineage-evolve specific
 lineage:
   use_verifier: true            # LLM verifier for scoring
-  no_skip_consistent: false     # Don't skip consistent problems
+  no_skip_consistent: false     # Don't skip consistent problems (CHANGED: false = skip consistent problems)
   force_evolve: false           # Force evolution even when NONE
-  rollout_multiplier: 1         # Over-generate when valid <= K//2
   gamma: 0.9                    # Temporal score decay
+  consistency_weight: 0.0       # λ_cons: Bonus for result consistency (Eq. 7)
   min_active_ratio: 0.2         # Skip if active ratio < threshold
-
-# Verification SQL (multi-hop reasoning) - for lineage
-verification:
-  enabled: false
-  top_k: 4
-
-# Adaptive-evolve specific (critic-guided auxiliary SQL)
-adaptive:
-  use_verifier: true            # LLM verifier for scoring
-  rollout_multiplier: 1         # Over-generate when valid <= K//2
-  gamma: 0.9                    # Temporal score decay
-  consistency_weight: 0.6       # Bonus for result consistency
-  min_active_ratio: 0.2         # Skip if active ratio < threshold
-  # Auxiliary SQL settings
-  max_auxiliary_groups: 2       # Max groups generating auxiliary SQL per round
-  auxiliary_temperature: 0.3    # Temperature for auxiliary SQL generation
-  experience_top_k: 10          # Max experience entries in aggregation prompt
+  none_supplement_ratio: 0.5    # Supplement ratio when target is NONE
+  max_candidates_per_target: 4  # Max candidates per mutation target
+  ucb_kappa: 1.0                # κ: UCB exploration coefficient (Eq. 9)
+  consistency_conf_threshold: 5.0  # s0: min confidence for consistency count (Eq. 8)
   # Critic settings
   verifier_temperature: 0.3     # Temperature for scoring
   verifier_max_tokens: 2048     # Max tokens for scoring response
+
+# Experience mode (lineage with adaptive routing and auxiliary SQL)
+experience:
+  use_experience: false         # Enable experience accumulation
+  experience_top_k: 3           # Max experience entries in aggregation prompt
+
+# Candidate selection settings
+selection:
+  # Greedy selection
+  greedy_valid_only: true           # Only consider valid candidates in greedy selection
+
+  # Uniform selection (iteration-evolve)
+  uniform_strategy: random          # 'random' or 'exec_first'
+  uniform_seed: null                # Random seed (null = use global seed)
+
+  # Softmax group selection (lineage-evolve)
+  # Temperature controls exploration-exploitation tradeoff:
+  # - High temperature (10.0) → uniform sampling (exploration)
+  # - Low temperature (1.0) → greedy sampling (exploitation)
+  softmax_use_linear_decay: true    # Enable linear temperature decay across iterations
+  softmax_temperature_start: 10.0   # Starting temperature (early rounds, exploration)
+  softmax_temperature_end: 2.5      # Ending temperature (late rounds, exploitation)
+  softmax_temperature_default: 1.0  # Default temperature when linear decay disabled
+  softmax_score_offset: 0.1         # Score offset for numerical stability
 
 # Evaluation settings
 evaluation:

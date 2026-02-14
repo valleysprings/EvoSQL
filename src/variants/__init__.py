@@ -1,7 +1,7 @@
 """
 Self-Evolve Variants.
 
-Three main approaches:
+Two main approaches:
 
 1. IterationEvolve:
    - Markovian per-round aggregation
@@ -13,14 +13,12 @@ Three main approaches:
    - Target-directed mutation (SELECT, WHERE, JOIN, etc.)
    - Full candidate lineage tracking with scores
    - Early stopping for high-confidence consistent results
+   - Optional experience mode (use_experience=True):
+     * Critic-guided adaptive generation (auxiliary vs solution per group)
+     * Experience accumulation across rounds
+     * Router-based difficulty assessment and strategy routing
 
-3. LineageEvolveAdaptive:
-   - Critic-guided adaptive generation (auxiliary vs solution per group)
-   - Experience accumulation across rounds
-   - Experience and candidates both deduplicated and scored
-   - Group-level strategy: each group generates one type only
-
-ProblemState Integration:
+Pool Integration:
 - All candidates tracked with created_iter (earliest timestamp)
 - Deduplication preserves earliest timestamp
 - Evaluation at time t only sees candidates with created_iter <= t
@@ -28,10 +26,8 @@ ProblemState Integration:
 
 from .iteration_evolve import IterationEvolve
 from .lineage_evolve import LineageEvolve
-from .lineage_evolve_adaptive import LineageEvolveAdaptive
 
 __all__ = [
     'IterationEvolve',
     'LineageEvolve',
-    'LineageEvolveAdaptive',
 ]

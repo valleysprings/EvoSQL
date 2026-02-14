@@ -8,23 +8,26 @@ Handles:
 """
 
 from collections import defaultdict
+from datetime import datetime
 from typing import List, Dict, Any, Callable
+
+from base.structures import Candidate
+from utils.parser.llm import extract_sql_from_response
+from utils.eval.sql_execution import execute_sql_check
 
 
 def execute_to_pool(
-    problems: List[Dict],
+    problems,
     responses_or_outputs,
     metadata: List[Dict] = None,
     source: str = "elicit",
     iteration: int = 0,
-    extract_sql_fn: Callable = None,
-    execute_batch_fn: Callable = None,
     sql_timeout: float = 30.0,
-    num_workers: int = 4,
+    num_workers: int = 32,
     exec_logger=None,
 ) -> int:
     """
-    Execute SQL and add to pool.
+    Extract SQL, execute, and add candidates to pool.
 
     Handles both:
     - Round 0 elicit responses: List[List[str]] (responses per problem)
@@ -34,10 +37,8 @@ def execute_to_pool(
         problems: List of problem dicts
         responses_or_outputs: Either List[List[str]] or vLLM outputs
         metadata: Metadata list for mutation outputs (prob_idx, target)
-        source: Source label ("elicit", "mutation", "overgen")
+        source: Source label ("elicit", "mutation")
         iteration: Current iteration number
-        extract_sql_fn: Function to extract SQL from raw response
-        execute_batch_fn: Function to batch execute SQL
         sql_timeout: Timeout for SQL execution
         num_workers: Number of parallel workers
         exec_logger: Logger for execution results
@@ -64,73 +65,40 @@ def execute_to_pool(
     if not grouped:
         return 0
 
-    # Collect (db_path, candidates) pairs
-    sorted_prob_idxs = sorted(grouped.keys())
-    batch_inputs = []
-    items_per_problem = []
-
-    for prob_idx in sorted_prob_idxs:
+    # Process each problem: extract SQL, execute, add to pool
+    total_added = 0
+    for prob_idx in sorted(grouped.keys()):
         items = grouped[prob_idx]
         problem = problems[prob_idx]
-        db_path = problem.get('db_path')
-        raw_texts = [item[0] for item in items]
+        db_path = problem.db_path
+        pool = problem.pool
 
-        if db_path:
-            batch_inputs.append((db_path, raw_texts))
-            items_per_problem.append((prob_idx, items))
-        else:
-            # No db_path, just extract SQL without execution
-            pool = problem['pool']
-            for raw_text, target in items:
-                sql = extract_sql_fn(raw_text) if extract_sql_fn else raw_text
-                cand = {
-                    'sql': sql,
-                    'raw_response': raw_text,
-                    'exec_info': {'sql': sql},
-                    'mutation_target': target,
-                    'source': source,
-                    'created_iter': iteration,
-                }
-                pool.add(cand)
-                problem.setdefault('all_candidates', []).append(cand)
+        for raw_text, target in items:
+            sql = extract_sql_from_response(raw_text)
 
-    if not batch_inputs:
-        return 0
+            if db_path:
+                exec_info = execute_sql_check(db_path=db_path, sql=sql, timeout=sql_timeout)
+            else:
+                exec_info = {'sql': sql}
 
-    # Batch execute
-    batch_results = execute_batch_fn(
-        batch_inputs,
-        timeout=sql_timeout,
-        num_workers=num_workers
-    )
-
-    # Distribute results back to pools
-    total_added = 0
-    for (prob_idx, items), exec_infos in zip(items_per_problem, batch_results):
-        problem = problems[prob_idx]
-        pool = problem['pool']
-
-        for (raw_text, target), exec_info in zip(items, exec_infos):
-            sql = exec_info.get('sql', '')
-            cand = {
-                'sql': sql,
-                'raw_response': raw_text,
-                'exec_info': exec_info,
-                'mutation_target': target,
-                'source': source,
-                'created_iter': iteration,
-            }
+            cand = Candidate(
+                sql=sql,
+                raw_response=raw_text,
+                exec_info=exec_info,
+                source=source,
+                created_iter=iteration,
+                created_at=datetime.now().isoformat(),
+            )
 
             if pool.add(cand):
                 total_added += 1
-            problem.setdefault('all_candidates', []).append(cand)
 
             if exec_logger:
                 exec_logger.log_execution(
                     problem_idx=prob_idx,
                     sql=sql,
                     exec_info=exec_info,
-                    db_id=problem.get('db_id', ''),
+                    db_id=problem.db_id,
                     iteration=iteration,
                     source=source,
                 )

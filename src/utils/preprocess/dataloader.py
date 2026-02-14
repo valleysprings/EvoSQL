@@ -203,7 +203,7 @@ def load_spider(
 
     data = []
     for example in tqdm(raw_data, desc=f"Processing Spider {split}"):
-        input_seq = get_input_seq(
+        input_seq_dict = get_input_seq(
             data=example,
             database_path=database_path,
             dataset_name=f'spider-{split}',
@@ -215,7 +215,8 @@ def load_spider(
         db_path = os.path.join(database_path, db_id, f'{db_id}.sqlite')
 
         data.append({
-            'prompt': input_seq,
+            'prompt': input_seq_dict['input_seq'],
+            'schema': input_seq_dict['schema'],
             'ground_truth': {
                 'db_id': example['db_id'],
                 'sql': example['query'],
@@ -275,7 +276,7 @@ def load_bird(
 
     data = []
     for example in tqdm(raw_data, desc=f"Processing BIRD {split}"):
-        input_seq = get_input_seq(
+        input_seq_dict = get_input_seq(
             data=example,
             database_path=database_path,
             dataset_name='bird',
@@ -287,7 +288,8 @@ def load_bird(
         db_path = os.path.join(database_path, db_id, f'{db_id}.sqlite')
 
         data.append({
-            'prompt': input_seq,
+            'prompt': input_seq_dict['input_seq'],
+            'schema': input_seq_dict['schema'],
             'ground_truth': {
                 'db_id': example['db_id'],
                 'sql': example['SQL'],

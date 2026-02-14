@@ -33,11 +33,11 @@ Usage:
 
     # Check each level
     if policy.should_stop_candidate(candidate):
-        candidate['mutation_stopped'] = True
+        candidate.stopped = True
 
     should_stop, reason = policy.should_stop_problem(pool, K)
     if should_stop:
-        problem['early_stop'] = True
+        problem.early_stop = True
 
     if policy.should_terminate_global(problems, iteration):
         break  # Stop evolution
@@ -46,6 +46,8 @@ Usage:
 from typing import List, Dict, Any, Tuple, Optional
 from collections import Counter
 from dataclasses import dataclass, field
+
+from base.structures import Candidate
 
 
 @dataclass
@@ -96,7 +98,7 @@ class EarlyStopPolicy:
     # Level 1: Candidate-level checks
     # =========================================================================
 
-    def should_stop_candidate(self, candidate: Dict) -> Tuple[bool, str]:
+    def should_stop_candidate(self, candidate: Candidate) -> Tuple[bool, str]:
         """
         Check if a candidate should stop being mutated.
 
@@ -104,25 +106,25 @@ class EarlyStopPolicy:
         in the pool for final selection.
 
         Args:
-            candidate: Candidate dict with confidence, next_target, etc.
+            candidate: Candidate dataclass with confidence, next_target, etc.
 
         Returns:
             (should_stop, reason)
         """
         # Check 1: NONE target (verifier thinks it's correct)
         if self.candidate_stop_on_none:
-            next_target = candidate.get('next_target')
+            next_target = candidate.next_target
             if next_target == 'NONE':
                 return True, "verifier_none"
 
         # Check 2: High confidence
-        conf = candidate.get('confidence', 0)
+        conf = candidate.confidence
         if conf >= self.candidate_conf_threshold:
             return True, f"high_conf_{conf}"
 
         return False, ""
 
-    def mark_stopped_candidates(self, candidates: List[Dict]) -> int:
+    def mark_stopped_candidates(self, candidates: List[Candidate]) -> int:
         """
         Mark candidates that should stop mutation.
 
@@ -134,13 +136,13 @@ class EarlyStopPolicy:
         """
         count = 0
         for cand in candidates:
-            if cand.get('mutation_stopped', False):
+            if cand.stopped:
                 continue  # Already stopped
 
             should_stop, reason = self.should_stop_candidate(cand)
             if should_stop:
-                cand['mutation_stopped'] = True
-                cand['stop_reason'] = reason
+                cand.stopped = True
+                cand.stop_reason = reason
                 count += 1
 
         return count
@@ -151,7 +153,7 @@ class EarlyStopPolicy:
 
     def should_stop_problem(
         self,
-        pool,  # ProblemState
+        pool,  # Pool
         K: int,
         prob_idx: int = -1,
     ) -> Tuple[bool, str]:
@@ -164,7 +166,7 @@ class EarlyStopPolicy:
         - Added: no improvement detection
 
         Args:
-            pool: ProblemState with candidates
+            pool: Pool with candidates
             K: Target number of candidates
             prob_idx: Problem index for history tracking
 
@@ -184,8 +186,8 @@ class EarlyStopPolicy:
         # Condition 2: High confidence candidates
         high_conf_cands = [
             c for c in valid_cands
-            if c.get('confidence', 0) >= self.problem_conf_threshold
-            and c.get('exec_info', {}).get('has_result', False)
+            if c.confidence >= self.problem_conf_threshold
+            and c.exec_info.get('has_result', False)
         ]
 
         min_high_conf = int(K * self.problem_consistency_ratio)
@@ -194,9 +196,9 @@ class EarlyStopPolicy:
 
         # Condition 3: Result consistency among high-confidence candidates
         result_hashes = [
-            c.get('exec_info', {}).get('result_hash')
+            c.exec_info.get('result_hash')
             for c in high_conf_cands
-            if c.get('exec_info', {}).get('result_hash') is not None
+            if c.exec_info.get('result_hash') is not None
         ]
 
         if not result_hashes:
@@ -269,7 +271,7 @@ class EarlyStopPolicy:
         """
         # Check 1: Active ratio
         n_total = len(problems)
-        n_stopped = sum(1 for p in problems if p.get('early_stop', False))
+        n_stopped = sum(1 for p in problems if p.early_stop)
         n_active = n_total - n_stopped
         active_ratio = n_active / n_total if n_total > 0 else 0
 
@@ -311,142 +313,3 @@ class EarlyStopPolicy:
         """Reset all history tracking (for new run)."""
         self._problem_history.clear()
         self._global_history.clear()
-
-    # =========================================================================
-    # Finalize: Select top-K and final candidates
-    # =========================================================================
-
-    def finalize_problems(
-        self,
-        problems: List[Dict],
-        K: int,
-        M: int,
-        iteration: int,
-        gamma: float = 0.9,
-        consistency_weight: float = 0.5,
-        seed: int = 42,
-    ):
-        """
-        Finalize all problems: select top-K and final candidates.
-
-        Called at:
-        - Last iteration (T-1)
-        - Global early termination
-        - Problem-level early stop
-
-        Args:
-            problems: List of problem dicts
-            K: Number of top candidates to select
-            M: Number of final candidates for output
-            iteration: Current iteration
-            gamma: Decay factor for confidence
-            consistency_weight: Weight for consistency bonus
-            seed: Random seed for softmax selection
-        """
-        for problem in problems:
-            pool = problem.get('pool')
-            if pool is None:
-                continue
-
-            # Mark invalid candidates
-            pool.mark_invalid_zero()
-
-            # Get top-K from entire lineage
-            top_k = pool.get_top_k(
-                K, t=iteration,
-                valid_only=True,
-                gamma=gamma,
-                consistency_weight=consistency_weight
-            )
-            problem['top_k_candidates'] = top_k
-            problem['n_valid'] = pool.valid_size
-
-            # Select top M candidates (greedy)
-            problem['selected_candidates'] = top_k[:M] if top_k else []
-
-
-# ============================================================================
-# Consistency computation utilities
-# ============================================================================
-
-def compute_consistency_score(
-    candidate: Dict,
-    all_candidates: List[Dict],
-    weight: float = 0.5,
-) -> float:
-    """
-    Compute consistency bonus for a candidate based on result agreement.
-
-    Consistency = (count of candidates with same result_hash) / (total valid candidates)
-
-    This helps identify candidates that are likely correct because multiple
-    independent generations arrived at the same answer.
-
-    Args:
-        candidate: The candidate to score
-        all_candidates: All candidates in the pool
-        weight: Weight for consistency bonus (default 0.5)
-
-    Returns:
-        Consistency bonus score (0 to weight)
-    """
-    cand_hash = candidate.get('exec_info', {}).get('result_hash')
-    if cand_hash is None:
-        return 0.0
-
-    # Count candidates with same result
-    valid_candidates = [c for c in all_candidates if c.get('valid', False)]
-    if not valid_candidates:
-        return 0.0
-
-    same_result_count = sum(
-        1 for c in valid_candidates
-        if c.get('exec_info', {}).get('result_hash') == cand_hash
-    )
-
-    consistency_ratio = same_result_count / len(valid_candidates)
-    return weight * consistency_ratio
-
-
-def compute_all_consistency_scores(
-    candidates: List[Dict],
-    weight: float = 0.5,
-    max_score: float = 10.0,
-) -> Dict[str, float]:
-    """
-    Compute consistency scores for all candidates efficiently.
-
-    Formula:
-        consistency_ratio = count(same_result) / count(all_valid)
-        bonus = weight * max_score * consistency_ratio
-
-    Example (weight=0.5, max_score=10):
-        - If 100% of candidates have same result: bonus = 5
-        - If 60% of candidates have same result: bonus = 3
-
-    Args:
-        candidates: List of all candidates
-        weight: Weight for consistency bonus (default 0.5)
-        max_score: Maximum confidence score (default 10)
-
-    Returns:
-        Dict mapping result_hash -> consistency_bonus
-    """
-    # Count occurrences of each result_hash
-    valid_candidates = [c for c in candidates if c.get('valid', False)]
-    n_valid = len(valid_candidates)
-
-    if n_valid == 0:
-        return {}
-
-    hash_counts = Counter(
-        c.get('exec_info', {}).get('result_hash')
-        for c in valid_candidates
-        if c.get('exec_info', {}).get('result_hash') is not None
-    )
-
-    # Compute bonus: weight * max_score * consistency_ratio
-    return {
-        h: weight * max_score * (count / n_valid)
-        for h, count in hash_counts.items()
-    }

@@ -53,25 +53,46 @@ def extract_checkpoint(checkpoint_file: str, output_file: str, original_file: st
         # Get metadata from original file
         orig = original[prob_idx]
 
-        # Get candidates from pool (new format)
-        pool = problem.get('pool')
-        if pool is None:
-            # Fallback: try direct candidates field
-            candidates = problem.get('candidates', [])
-        else:
-            # CandidatePool: get top candidates
-            candidates = pool.get_top_candidates(max_candidates) if hasattr(pool, 'get_top_candidates') else pool.candidates[:max_candidates]
+        # Always extract from pool (has ALL candidates with scores).
+        # selected_candidates only has M entries at the final iteration,
+        # which would cripple pass@K for K > M.
+        candidates = []
+        pool = problem.pool
+        if pool is not None:
+            if hasattr(pool, 'get_top_k'):
+                current_iter = getattr(pool, 'current_iter', None)
+                try:
+                    candidates = pool.get_top_k(max_candidates, t=current_iter)
+                except TypeError:
+                    candidates = pool.get_top_k(max_candidates)
+                except Exception:
+                    candidates = []
+
+            if not candidates and hasattr(pool, 'get_top_candidates'):
+                try:
+                    candidates = pool.get_top_candidates(max_candidates)
+                except Exception:
+                    candidates = []
+
+            if not candidates and hasattr(pool, 'candidates'):
+                candidates = list(pool.candidates[:max_candidates])
+
+        # Fallback: top_k_candidates > selected_candidates > direct candidates
+        if not candidates:
+            top_k_candidates = problem.top_k_candidates or []
+            if top_k_candidates:
+                candidates = top_k_candidates[:max_candidates]
+            elif problem.selected_candidates:
+                candidates = problem.selected_candidates[:max_candidates]
+            else:
+                candidates = (problem.candidates or [])[:max_candidates]
 
         # Extract SQL and exec_info
         extracted_sqls = []
         exec_infos = []
         for cand in candidates:
-            if isinstance(cand, dict):
-                text = cand.get('raw_response', cand.get('sql', ''))
-                exec_info = cand.get('exec_info', {})
-            else:
-                text = str(cand)
-                exec_info = {}
+            text = cand.raw_response or cand.sql
+            exec_info = cand.exec_info
             sql = extract_sql_from_response(text)
             extracted_sqls.append(sql)
             exec_infos.append(exec_info)
@@ -79,8 +100,8 @@ def extract_checkpoint(checkpoint_file: str, output_file: str, original_file: st
         query = next((sql for sql in extracted_sqls if sql), "")
 
         results.append({
-            'db_id': orig.get('db_id', problem.get('db_id', '')),
-            'question': orig.get('question', problem.get('question', '')),
+            'db_id': orig.get('db_id', problem.db_id),
+            'question': orig.get('question', problem.question),
             'query': query,
             'pred_sqls': extracted_sqls,
             'exec_infos': exec_infos,
@@ -233,7 +254,7 @@ def run_grid_search_evaluation(
         # Find the last available checkpoint
         last_available_iter = -1
         for t in range(T):
-            checkpoint_file = os.path.join(checkpoint_dir, f'iter_{t}.pkl')
+            checkpoint_file = os.path.join(checkpoint_dir, f'problems_iter_{t}.pkl')
             if os.path.exists(checkpoint_file):
                 last_available_iter = t
 
@@ -244,7 +265,7 @@ def run_grid_search_evaluation(
 
         # Extract all iterations
         for t in range(T):
-            checkpoint_file = os.path.join(checkpoint_dir, f'iter_{t}.pkl')
+            checkpoint_file = os.path.join(checkpoint_dir, f'problems_iter_{t}.pkl')
             output_file = os.path.join(exp_dir, f'{dataset}_T{t+1}_results.json')
 
             if not os.path.exists(checkpoint_file):

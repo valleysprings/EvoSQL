@@ -39,8 +39,7 @@ import pickle
 # Import self-evolve modules
 from variants.iteration_evolve import IterationEvolve
 from variants.lineage_evolve import LineageEvolve
-from variants.lineage_evolve_adaptive import LineageEvolveAdaptive
-from base.base_evolve import load_latest_checkpoint, save_checkpoint
+from memory.pool import Pool
 
 # Import dataset loaders
 from utils.preprocess.dataloader import load_spider, load_bird, load_synsql
@@ -53,6 +52,7 @@ from config import create_llm, get_vllm_config
 
 # Import loggers
 from utils.logger import TimeLogger, ProgressLogger, set_global_time_logger
+from utils.logger.result_logger import export_results
 
 # Import grid search evaluation
 from utils.eval.grid_eval import run_grid_search_evaluation
@@ -77,14 +77,22 @@ def run_grid_eval(
         logger.subsection(f"M={M} Experiment")
         logger.info(f"Output: {output_dir}")
 
-        problems = evolve.initialize_problems(dataset)
+        # Fresh debug logs per M
+        m_suffix = f'_M{M}' if len(M_values) > 1 else ''
+        if hasattr(evolve, 'critic_logger'):
+            evolve.critic_logger.reset(m_suffix)
+        if hasattr(evolve, 'llm_logger'):
+            evolve.llm_logger.reset(m_suffix)
+
+        # Fresh state for each M (initialize_problems resets evolution keys)
+        problems = Pool.initialize_problems(dataset)
         os.makedirs(output_dir, exist_ok=True)
         checkpoint_dir = os.path.join(output_dir, 'checkpoints')
         os.makedirs(checkpoint_dir, exist_ok=True)
 
         start_iter = 0
         if args.resume:
-            loaded, last_iter = load_latest_checkpoint(checkpoint_dir)
+            loaded, last_iter = Pool.load_latest(checkpoint_dir)
             if loaded is not None:
                 problems = loaded
                 start_iter = last_iter + 1
@@ -103,15 +111,26 @@ def run_grid_eval(
                 T=args.T,
                 seed=args.seed,
             )
-            save_checkpoint(problems, checkpoint_dir, iteration)
+            Pool.save_all(problems, checkpoint_dir, iteration)
 
             # Check for early termination (set when active_ratio < min_active_ratio)
-            if problems and problems[0].get('_evolve_terminated', False):
+            if problems and problems[0]._evolve_terminated:
                 logger.info(f"Evolution terminated early at iteration {iteration}")
                 break
 
         output_json = os.path.join(output_dir, f'{args.dataset}_self_evolve_results.json')
-        evolve.export_results(problems, output_json, args.dataset)
+        export_results(
+            problems=problems,
+            output_file=output_json,
+            data_source=args.dataset,
+            method_tag=evolve.method_tag,
+            limit_prefix=evolve.limit_prefix,
+            dataset=evolve.dataset,
+            variant=evolve.variant,
+            model_tag=evolve.model_tag,
+            debug=args.debug,
+            m_suffix=m_suffix,
+        )
         logger.info(f"M={M} completed, results saved to: {output_dir}")
 
     # Print and save timing summary
@@ -253,10 +272,11 @@ def main():
             dtype=args.dtype,
             seed=args.seed,
             debug=args.debug,
+            logger=logger,
             verbose=args.verbose,
             eval_base="eval_tmp",
             limit_prefix=limit_prefix,
-            method_tag="single",
+            method_tag="single_turn",
             dataset=args.dataset,
             variant=variant,
             model_tag=model_tag,
@@ -299,6 +319,7 @@ def main():
             dtype=args.dtype,
             seed=args.seed,
             debug=args.debug,
+            logger=logger,
             verbose=args.verbose,
             eval_base="eval_tmp",
             limit_prefix=limit_prefix,
@@ -321,58 +342,15 @@ def main():
 
         run_grid_eval(args, evolve, dataset, M_values, time_logger, logger)
 
-    elif args.method == "adaptive":
-        time_logger.set_method('adaptive')
-
-        logger.section("Lineage-Evolve Adaptive (Critic-guided with Experience)")
-        if args.critic_model and args.critic_model != args.model:
-            logger.info(f"Dual model mode: generator={args.model}, critic={args.critic_model}")
-        if len(M_values) > 1:
-            logger.info(f"Multi-M mode: M = {M_values}")
-
-        evolve = LineageEvolveAdaptive(
-            model_name=args.model,
-            critic_model_name=args.critic_model,
-            critic_tp_size=1,
-            use_verifier=args.use_verifier,
-            consistency_threshold=args.consistency_threshold,
-            skip_evolve_if_consistent=not args.no_skip_consistent,
-            force_evolve=args.force_evolve,
-            rollout_multiplier=args.rollout_multiplier,
-            gamma=args.gamma,
-            min_active_ratio=args.min_active_ratio,
-            debug=args.debug,
-            verbose=args.verbose,
-            eval_base="eval_tmp",
-            limit_prefix=limit_prefix,
-            method_tag="adaptive",
-            dataset=args.dataset,
-            variant=variant,
-            model_tag=model_tag,
-            tp_size=args.tp_size,
-            dtype=args.dtype,
-            seed=args.seed,
-            time_logger=time_logger,
-            num_workers=args.num_workers,
-            sql_timeout=args.sql_timeout,
-        )
-
-        with time_logger.time('model_load'):
-            evolve.setup()
-
-        logger.info("Loading dataset...")
-        with time_logger.time('dataset_load'):
-            dataset = dataset_loader(**dataset_kwargs)
-            dataset = apply_sharding(dataset, args.shard_id, args.num_shards, logger)
-
-        run_grid_eval(args, evolve, dataset, M_values, time_logger, logger)
-
     elif args.method == "lineage":
         time_logger.set_method('lineage')
 
-        logger.section("Lineage-Evolve (Critic-guided)")
+        mode_label = "Lineage-Evolve + Experience" if args.use_experience else "Lineage-Evolve"
+        logger.section(f"{mode_label} (Critic-guided)")
         if args.critic_model and args.critic_model != args.model:
             logger.info(f"Dual model mode: generator={args.model}, critic={args.critic_model}")
+        if args.use_experience:
+            logger.info(f"Experience mode enabled (top_k={args.experience_top_k})")
         if len(M_values) > 1:
             logger.info(f"Multi-M mode: M = {M_values}")
 
@@ -381,17 +359,33 @@ def main():
             critic_model_name=args.critic_model,
             critic_tp_size=1,
             use_verifier=args.use_verifier,
+            verifier_temperature=args.verifier_temperature,
+            verifier_max_tokens=args.verifier_max_tokens,
             consistency_threshold=args.consistency_threshold,
+            valid_ratio_threshold=args.valid_ratio_threshold,
             skip_evolve_if_consistent=not args.no_skip_consistent,
             force_evolve=args.force_evolve,
-            rollout_multiplier=args.rollout_multiplier,
+            none_supplement_ratio=args.none_supplement_ratio,
+            max_candidates_per_target=args.max_candidates_per_target,
             gamma=args.gamma,
+            consistency_weight=args.consistency_weight,
+            ucb_kappa=args.ucb_kappa,
+            consistency_conf_threshold=args.consistency_conf_threshold,
             min_active_ratio=args.min_active_ratio,
+            use_linear_decay=args.use_linear_decay,
+            temperature_start=args.temperature_start,
+            temperature_end=args.temperature_end,
+            temperature_default=args.temperature_default,
+            score_offset=args.score_offset,
+            # Experience mode
+            use_experience=args.use_experience,
+            experience_top_k=args.experience_top_k,
             # Verification SQL for multi-hop reasoning
             use_verification=args.use_verification,
             verification_top_k=args.verification_top_k,
             verification_temperature=args.verification_temperature,
             debug=args.debug,
+            logger=logger,
             verbose=args.verbose,
             eval_base="eval_tmp",
             limit_prefix=limit_prefix,

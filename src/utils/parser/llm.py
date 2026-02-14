@@ -10,15 +10,7 @@ This module handles:
 import re
 from typing import Dict, Any, Optional, List
 
-
-# =============================================================================
-# MUTATION TARGETS (shared constant)
-# =============================================================================
-
-MUTATION_TARGETS = [
-    "SELECT", "FROM", "JOIN", "WHERE", "GROUP_BY", "HAVING",
-    "ORDER_BY", "LIMIT", "AGGREGATION", "DISTINCT", "SUBQUERY", "NONE"
-]
+from prompt.critic import MUTATION_TARGETS
 
 
 # =============================================================================
@@ -109,7 +101,7 @@ def _try_parse_json_format(response: str) -> Optional[Dict[str, Any]]:
 
     Expected JSON format:
     {
-        "scores": {"syntax": 10, "schema": 10, "logic": 4, "completeness": 6, "confidence": 4},
+        "scores": {"alignment": 10, "schema": 10, "logic": 4, "completeness": 6, "confidence": 4},
         "target": "WHERE",
         "reasoning": "..."
     }
@@ -163,13 +155,15 @@ def _parse_json_data(data: Dict) -> Optional[Dict[str, Any]]:
     Expected JSON format:
     {
         "reasoning": "<step-by-step analysis>",
-        "scores": {"syntax": 0-10, "schema": 0-10, "logic": 0-10, "completeness": 0-10},
+        "scores": {"alignment": 0-10, "schema": 0-10, "logic": 0-10, "completeness": 0-10},
         "issues": "<specific issues found>",
         "target": "<mutation target>" or ["TARGET1", "TARGET2"] (supports multiple),
         "verification_sqls": [{"purpose": "...", "sql": "..."}] or null
     }
 
-    CONFIDENCE = weighted average of scores
+    CONFIDENCE = avg(alignment, schema, logic, completeness)
+
+    Returns result with confidence=-1 if parsing fails (for training data collection).
     """
     if not isinstance(data, dict):
         return None
@@ -179,67 +173,104 @@ def _parse_json_data(data: Dict) -> Optional[Dict[str, Any]]:
         return None
 
     result = {
-        'syntax': 5,
-        'schema': 5,
-        'logic': 5,
-        'completeness': 5,
-        'confidence': 5,
         'issues': '',
-        'reasoning': '',  # Store detector's reasoning chain
+        'reasoning': '',
         'target': None,
-        'targets': [],  # Support multiple targets
-        'verification_sqls': [],  # Verification SQLs from critic
+        'targets': [],
+        'verification_sqls': [],
     }
 
-    # Extract scores
-    scores = data.get('scores', {})
-    if scores and isinstance(scores, dict):
-        result['syntax'] = min(10, max(0, int(scores.get('syntax', 5))))
-        result['schema'] = min(10, max(0, int(scores.get('schema', 5))))
-        result['logic'] = min(10, max(0, int(scores.get('logic', 5))))
-        result['completeness'] = min(10, max(0, int(scores.get('completeness', 5))))
+    try:
+        # Extract scores - all required
+        scores = data.get('scores')
+        if scores is None:
+            raise ValueError("Missing 'scores' field")
+        if not isinstance(scores, dict):
+            raise ValueError(f"'scores' must be dict, got {type(scores)}")
 
-        # CONFIDENCE = min(syntax, avg(schema, logic, completeness))
-        # Syntax is the foundation - if syntax is wrong, nothing else matters
-        other_avg = (result['schema'] + result['logic'] + result['completeness']) / 3
-        result['confidence'] = int(round(min(result['syntax'], other_avg)))
+        # Extract each score - all required (accept 'alignment' or legacy 'syntax')
+        if 'alignment' not in scores and 'syntax' not in scores:
+            raise ValueError("Missing 'alignment' score")
+        if 'schema' not in scores:
+            raise ValueError("Missing 'schema' score")
+        if 'logic' not in scores:
+            raise ValueError("Missing 'logic' score")
+        if 'completeness' not in scores:
+            raise ValueError("Missing 'completeness' score")
 
-    # Extract target(s) - support both single string and list
-    raw_target = data.get('target', data.get('targets', ''))
-    targets = []
+        result['alignment'] = min(10, max(0, float(scores.get('alignment', scores.get('syntax', 0)))))
+        result['schema'] = min(10, max(0, float(scores['schema'])))
+        result['logic'] = min(10, max(0, float(scores['logic'])))
+        result['completeness'] = min(10, max(0, float(scores['completeness'])))
 
-    if isinstance(raw_target, list):
-        # Multiple targets provided as list
-        for t in raw_target:
-            t = _normalize_target(str(t).upper())
-            if t and t in MUTATION_TARGETS:
-                targets.append(t)
-    elif isinstance(raw_target, str):
-        # Single target or comma-separated
-        for t in raw_target.replace(',', ' ').split():
-            t = _normalize_target(t.upper())
-            if t and t in MUTATION_TARGETS:
-                targets.append(t)
+        # CONFIDENCE = avg(alignment, schema, logic, completeness)
+        # Equal weight — no single dimension dominates
+        result['confidence'] = (result['alignment'] + result['schema'] + result['logic'] + result['completeness']) / 4.0
 
-    # Remove duplicates while preserving order
-    seen = set()
-    unique_targets = []
-    for t in targets:
-        if t not in seen:
-            seen.add(t)
-            unique_targets.append(t)
+    except (ValueError, KeyError, TypeError) as e:
+        # Parse failed - mark with confidence=-1 for training data collection
+        result['confidence'] = -1.0
+        result['alignment'] = -1.0
+        result['schema'] = -1.0
+        result['logic'] = -1.0
+        result['completeness'] = -1.0
+        result['parse_error'] = str(e)
 
-    result['targets'] = unique_targets
-    # For backward compatibility, set 'target' to first target or None
-    result['target'] = unique_targets[0] if unique_targets else None
+    # Extract target(s) - required field
+    try:
+        raw_target = data.get('target') or data.get('targets')
+        if raw_target is None:
+            raise ValueError("Missing 'target' or 'targets' field")
 
-    # Extract issues (specific problems found)
-    issues = data.get('issues', '')
+        targets = []
+        if isinstance(raw_target, list):
+            # Multiple targets provided as list
+            for t in raw_target:
+                t = _normalize_target(str(t).upper())
+                if t and t in MUTATION_TARGETS:
+                    targets.append(t)
+        elif isinstance(raw_target, str):
+            # Single target or comma-separated
+            for t in raw_target.replace(',', ' ').split():
+                t = _normalize_target(t.upper())
+                if t and t in MUTATION_TARGETS:
+                    targets.append(t)
+
+        # Remove duplicates while preserving order
+        seen = set()
+        unique_targets = []
+        for t in targets:
+            if t not in seen:
+                seen.add(t)
+                unique_targets.append(t)
+
+        if len(unique_targets) == 0:
+            raise ValueError(f"No valid mutation targets found in: {raw_target}")
+
+        result['targets'] = unique_targets
+        result['target'] = unique_targets[0]  # First target for backward compatibility
+
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        # Target parsing failed - mark with confidence=-1
+        result['confidence'] = -1.0
+        result['parse_error'] = result.get('parse_error', '') + f"; Target error: {str(e)}"
+        result['targets'] = []
+        result['target'] = None
+
+    # Enforce consistency: NONE target requires all scores >= 8 (matches prompt rule)
+    if (result['target'] == 'NONE' and
+        result['confidence'] >= 0 and
+        not all(result[k] >= 8 for k in ['alignment', 'schema', 'logic', 'completeness'])):
+        result['target'] = 'GENERAL'
+        result['targets'] = ['GENERAL']
+
+    # Extract issues (optional)
+    issues = data.get('issues')
     if issues and str(issues).lower() != 'none':
         result['issues'] = str(issues)
 
-    # Extract reasoning (detector's analysis chain) - important for aggregation prompt
-    reasoning = data.get('reasoning', '')
+    # Extract reasoning (optional)
+    reasoning = data.get('reasoning')
     if reasoning:
         result['reasoning'] = str(reasoning)[:2000]  # Keep more for aggregation
 
@@ -277,27 +308,27 @@ def parse_score_and_target(response: str) -> Dict[str, Any]:
     Expected JSON format:
     {
         "reasoning": "<step-by-step analysis>",
-        "scores": {"syntax": 0-10, "schema": 0-10, "logic": 0-10, "completeness": 0-10},
+        "scores": {"alignment": 0-10, "schema": 0-10, "logic": 0-10, "completeness": 0-10},
         "issues": "<specific issues found>",
         "target": "<mutation target>"
     }
 
-    CONFIDENCE = min(syntax, schema, logic, completeness)
+    CONFIDENCE = avg(alignment, schema, logic, completeness)
 
     Args:
         response: Raw detector response text (should contain JSON)
 
     Returns:
         Dict with keys:
-            - syntax, schema, logic, completeness: int (0-10)
-            - confidence: int (computed = min of 4 scores)
+            - alignment, schema, logic, completeness: int (0-10)
+            - confidence: int (computed = avg of 4 scores)
             - issues: str
             - reasoning: str (detector's analysis chain)
             - target: str or None (None means parse failed)
     """
     # Default result for parse failures
     result = {
-        'syntax': 0,
+        'alignment': 0,
         'schema': 0,
         'logic': 0,
         'completeness': 0,
@@ -544,7 +575,7 @@ def parse_adaptive_score_response(response: str) -> Dict[str, Any]:
     Expected JSON format:
     {
         "candidate_scores": [
-            {"id": 1, "syntax": 8, "schema": 7, "logic": 6, "completeness": 7, "issues": "...", "target": "WHERE"},
+            {"id": 1, "alignment": 8, "schema": 7, "logic": 6, "completeness": 7, "issues": "...", "target": "WHERE"},
             ...
         ],
         "experience_scores": [
@@ -579,8 +610,31 @@ def parse_adaptive_score_response(response: str) -> Dict[str, Any]:
         try:
             parsed = json_module.loads(json_str)
             # Handle both 'candidate_scores' and legacy 'scores' key
-            result['candidate_scores'] = parsed.get('candidate_scores', parsed.get('scores', []))
-            result['experience_scores'] = parsed.get('experience_scores', [])
+            candidate_scores = parsed.get('candidate_scores', parsed.get('scores', []))
+            experience_scores = parsed.get('experience_scores', [])
+
+            # Normalize data types
+            def normalize_score_entry(entry, int_keys, numeric_keys, text_keys):
+                """Convert numeric fields to int/float and list fields to strings."""
+                for key in int_keys:
+                    if key in entry and entry[key] is not None:
+                        entry[key] = int(entry[key])
+                for key in numeric_keys:
+                    if key in entry and entry[key] is not None:
+                        entry[key] = float(entry[key])
+                for key in text_keys:
+                    if key in entry and isinstance(entry[key], list):
+                        entry[key] = '; '.join(str(v) for v in entry[key] if v)
+                return entry
+
+            result['candidate_scores'] = [
+                normalize_score_entry(s, ['id'], ['alignment', 'schema', 'logic', 'completeness'], ['issues', 'reasoning'])
+                for s in candidate_scores
+            ]
+            result['experience_scores'] = [
+                normalize_score_entry(s, ['id'], ['usefulness'], ['reason'])
+                for s in experience_scores
+            ]
         except (json_module.JSONDecodeError, ValueError, TypeError):
             pass
 
@@ -631,10 +685,22 @@ def parse_decide_response(response: str, num_groups: int, max_auxiliary: int = 2
             result['analysis'] = parsed.get('analysis', '')
             result['suggestions'] = parsed.get('suggestions', [])
 
-            # Parse auxiliary groups
+            # Parse auxiliary groups with position-based allocation
             aux_count = parsed.get('num_auxiliary_groups', 0)
             aux_count = min(aux_count, max_auxiliary, num_groups)
-            result['auxiliary_groups'] = list(range(aux_count))
+
+            # Parse auxiliary position (A/B/C/D -> 0%/25%/50%/75%)
+            aux_position = parsed.get('auxiliary_position', 'A').upper()
+            position_map = {'A': 0.0, 'B': 0.25, 'C': 0.5, 'D': 0.75}
+            position_ratio = position_map.get(aux_position, 0.0)
+
+            # Calculate start index based on position
+            start_idx = int(num_groups * position_ratio)
+            # Generate consecutive indices from start position
+            result['auxiliary_groups'] = [
+                min(start_idx + i, num_groups - 1)
+                for i in range(aux_count)
+            ]
 
             # Parse auxiliary type
             aux_type = parsed.get('auxiliary_type', 'value_check')

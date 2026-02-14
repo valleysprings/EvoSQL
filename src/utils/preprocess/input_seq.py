@@ -380,7 +380,7 @@ def prepare_input_output_pairs(data, ek_key, db_id2relevant_hits, sampled_db_val
             db_details = db_details,
             question = question
         )
-        return {"input_seq": input_seq, "output_seq": data[output_key]}
+        return {"input_seq": input_seq, "output_seq": data[output_key], "schema": db_details}
     else:
         input_seq = prompt.format(
             schema = db_details,
@@ -388,7 +388,7 @@ def prepare_input_output_pairs(data, ek_key, db_id2relevant_hits, sampled_db_val
             sql_complexity=data['sql_complexity'],
             question = data["c;h'duestion"]
         )
-        return {"input_seq": input_seq, "output_seq": data[output_key]}
+        return {"input_seq": input_seq, "output_seq": data[output_key], "schema": db_details}
 
 def get_input_seq(data, database_path, dataset_name, table_value_cache_path, table_info_cache_path, input_prompt=None):
 
@@ -416,20 +416,18 @@ def get_input_seq(data, database_path, dataset_name, table_value_cache_path, tab
     data["db_id"] = data["db_id"].replace('\n', '')
 
     input_seq_dict = prepare_input_output_pairs(
-                    data=data, 
-                    ek_key=ek_key, 
-                    db_id2relevant_hits=None, 
-                    sampled_db_values_dict=db_id2sampled_db_values[data["db_id"]], 
-                    db_info=db_id2db_info[data["db_id"]], 
-                    source=dataset_name, 
-                    output_key=output_key, 
+                    data=data,
+                    ek_key=ek_key,
+                    db_id2relevant_hits=None,
+                    sampled_db_values_dict=db_id2sampled_db_values[data["db_id"]],
+                    db_info=db_id2db_info[data["db_id"]],
+                    source=dataset_name,
+                    output_key=output_key,
                     mode='dev',
                     prompt=prompt if dataset_name == 'synsql' else None
                 )
-    
-    input_seq = input_seq_dict['input_seq']
 
-    return input_seq
+    return input_seq_dict  # Return full dict with input_seq and schema
 
 
 # ==============================================================================

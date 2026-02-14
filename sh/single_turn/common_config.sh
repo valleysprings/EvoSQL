@@ -17,6 +17,16 @@ export TEMPERATURE=${TEMPERATURE:-0.8}
 export TP_SIZE=${TP_SIZE:-1}         # Tensor parallel size
 export DEBUG=${DEBUG:-0}
 
+# Disable flashinfer to avoid CUDA version compatibility issues
+export VLLM_USE_FLASHINFER=0
+
+# Disable tokenizers parallelism warning after fork
+export TOKENIZERS_PARALLELISM=false
+
+# Force offline mode to avoid HuggingFace connection attempts
+export HF_HUB_OFFLINE=1
+export TRANSFORMERS_OFFLINE=1
+
 # Set PYTHONPATH for src module imports
 export PYTHONPATH="$PWD/src:$PYTHONPATH"
 
@@ -36,13 +46,13 @@ get_model_path() {
 
     case "${model}-${algo}" in
         # Origin models
-        qwen3-4b-origin)   echo "models/qwen3-4b" ;;
-        qwen3b-origin)     echo "models/Qwen2.5-Coder-3B-Instruct" ;;
-        qwen7b-origin)     echo "models/Qwen2.5-Coder-7B-Instruct" ;;
-        qwen3-30b-origin)  echo "models/qwen3-30b" ;;
-        sql3b-origin)      echo "models/SQL3B" ;;
-        sql7b-origin)      echo "models/SQL7B" ;;
-        omni7b-origin)     echo "models/OmniSQL7B" ;;
+        qwen3-4b-origin)   echo "models/qwen3-4b-thinking" ;;
+        qwen3b-origin)     echo "models/qwen2.5-coder-3b" ;;
+        qwen7b-origin)     echo "models/qwen2.5-coder-7b" ;;
+        qwen3-30b-origin)  echo "models/qwen3-30b-thinking" ;;
+        sql-r1-3b-origin)  echo "models/sql-r1-3b" ;;
+        sql-r1-7b-origin)  echo "models/sql-r1-7b" ;;
+        omni7b-origin)     echo "models/omnisql-7b" ;;
         gptoss20b-origin)  echo "models/gpt-oss-20b" ;;
 
         # GRPO models (step 15)

@@ -17,7 +17,7 @@ Design principle:
 - Optional: precise comparison (column permutation) via permute_columns=True
 
 Logger support:
-- ExecLogger: Optional logging for SQL execution results
+- CriticLogger: Optional logging for SQL execution results
 - Use set_exec_logger() to enable logging
 """
 
@@ -37,9 +37,9 @@ from func_timeout import func_timeout, FunctionTimedOut
 # Import from centralized parsing module
 from utils.parser.llm import extract_sql_from_response
 
-# Type hint for ExecLogger (avoid circular import)
+# Type hint for CriticLogger (avoid circular import)
 if TYPE_CHECKING:
-    from utils.logger import ExecLogger
+    from utils.logger import CriticLogger
 
 random.seed(42)
 
@@ -52,18 +52,18 @@ DEFAULT_TIMEOUT = 30          # Default timeout per SQL query (seconds)
 # Global for multiprocessing callback
 _execution_results = None
 
-# Global ExecLogger instance (optional)
-_exec_logger: Optional["ExecLogger"] = None
+# Global CriticLogger instance (optional)
+_exec_logger: Optional["CriticLogger"] = None
 
 
-def set_exec_logger(logger: "ExecLogger"):
-    """Set global ExecLogger for SQL execution logging."""
+def set_exec_logger(logger: "CriticLogger"):
+    """Set global CriticLogger for SQL execution logging."""
     global _exec_logger
     _exec_logger = logger
 
 
-def get_exec_logger() -> Optional["ExecLogger"]:
-    """Get global ExecLogger instance."""
+def get_exec_logger() -> Optional["CriticLogger"]:
+    """Get global CriticLogger instance."""
     return _exec_logger
 
 
@@ -82,7 +82,7 @@ def _log_execution(
     if logger is None:
         return
 
-    # Convert result dict to exec_info format expected by ExecLogger
+    # Convert result dict to exec_info format expected by CriticLogger
     exec_info = {
         'syntax_valid': result.get('syntax_valid', False),
         'has_result': result.get('has_result', False),
@@ -598,11 +598,6 @@ def execute_sql_check(
         result['result'] = original_rows
         # Hash preserving order (for ORDER BY sensitive comparison)
         result['result_hash'] = hash(str(original_rows)) if rows else 0
-        # Also compute order-independent hash for set-based comparison
-        def sort_key(row):
-            return tuple((0, v) if v is not None else (1, '') for v in row)
-        sorted_rows = sorted(original_rows, key=sort_key) if rows else []
-        result['result_hash_unordered'] = hash(str(sorted_rows)) if rows else 0
     except FunctionTimedOut:
         result['timeout'] = True
         result['error_msg'] = 'Execution timeout'

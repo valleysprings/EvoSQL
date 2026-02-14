@@ -205,15 +205,15 @@ class ConfidenceAnalyzer:
         target_distribution = Counter()
 
         for problem in self.problems:
-            pool = problem.get('pool')
+            pool = problem.pool if hasattr(problem, 'pool') else None
             if not pool:
                 continue
 
             candidates = pool.candidates if hasattr(pool, 'candidates') else []
 
             for cand in candidates:
-                conf = cand.get('confidence', 0)
-                next_target = cand.get('next_target', 'UNKNOWN')
+                conf = cand.confidence
+                next_target = cand.next_target or 'UNKNOWN'
 
                 all_confidences.append(conf)
                 target_distribution[next_target] += 1
@@ -261,7 +261,7 @@ class ConfidenceAnalyzer:
         }
 
         for prob_idx, problem in enumerate(self.problems):
-            pool = problem.get('pool')
+            pool = problem.pool if hasattr(problem, 'pool') else None
             if not pool:
                 continue
 
@@ -269,8 +269,8 @@ class ConfidenceAnalyzer:
             if not candidates:
                 continue
 
-            confidences = [c.get('confidence', 0) for c in candidates]
-            targets = [c.get('next_target') for c in candidates]
+            confidences = [c.confidence for c in candidates]
+            targets = [c.next_target for c in candidates]
 
             # Check for all-zero confidence
             if all(c == 0 for c in confidences):

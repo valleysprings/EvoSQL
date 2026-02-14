@@ -45,7 +45,7 @@ wheels/
 *.swp
 *.swo
 
-# 环境和依赖
+# env
 venv/
 env/
 .env
@@ -55,7 +55,7 @@ env.bak/
 venv.bak/
 .python-version
 
-# 日志和缓存
+# log
 *.log
 *.claude/
 logs/
@@ -64,7 +64,7 @@ logs/
 .coverage
 htmlcov/
 
-# 数据和模型文件
+# data / model
 data/
 example_data/
 db_info/
@@ -77,21 +77,22 @@ db_info/
 *.model
 results/
 
-# 系统文件
+# sys
 .DS_Store
 Thumbs.db
 
-# 配置文件
+# config
 config.ini
 secrets.json
 credentials.json
 *.config
 
-# 临时文件
+# temp
 tmp/
 temp/
 .temp/
 *.tmp
+*.whl
 verl*/
 !configs/verl/
 **/checkpoints/
@@ -104,3 +105,4 @@ sh/eval/spider*/
 sh/eval/log/
 backup/
 analysis*/
+*.pdf

@@ -18,8 +18,9 @@ from .llm import (
     extract_sql_from_response,
     get_exec_status_string,
     parse_score_and_target,
-    MUTATION_TARGETS,
 )
+
+from prompt.critic import MUTATION_TARGETS
 
 from .args import parse_args, create_parser
 

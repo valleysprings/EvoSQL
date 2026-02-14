@@ -9,29 +9,29 @@
 
 **TTS²** (Test-Time Scaling for Text2SQL) is a framework for improving SQL generation quality through iterative self-evolution at inference time. It combines RL-trained models with multi-round self-refinement strategies to achieve state-of-the-art results on Spider and BIRD benchmarks.
 
-## Scaling Comparison
-
-From simple majority voting and self-refinement to adaptive recursive self-aggregation with experience accumulation:
+## Paradigm for current Inference-time Text2SQL
 
 <div align="center">
-<img src="images/comp.png" alt="Scaling Methods Comparison" width="800"/>
+<img src="images/paradigm.png" alt="Scaling Methods Comparison" width="800"/>
+<p><em>(A) CoT: one-shot reasoning and SQL. (B) Self-Consistency: sample many candidates and select by majority/critic. (C) Self-Refine: iteratively critique and revise a single candidate. (D) Recursive Self-Aggregation: evolve a population by aggregating candidates across generations, then vote. (E) Self-Evolve (ours): multi-round population evolution with contextualized memory (store/load), where a critic provides reusable diagnoses and an aggregator performs targeted updates, followed by best-of-$N$ selection.</em></p>
 </div>
 
 ## Pipeline Architecture
 
-The adaptive lineage-based pipeline with experience pool and difficulty-based routing:
+The adaptive lineage-based pipeline:
 
 <div align="center">
-<img src="images/pipeline.png" alt="Adaptive Lineage Pipeline" width="800"/>
+<img src="images/pipeline-lineage.png" alt="Adaptive Lineage Pipeline" width="800"/>
+<p><em>Given the question and schema, TTS² initializes the system with multiple role-based groups to generate SQL in parallel, followed by a two-stage verifier (execution signals + LLM judging) that outputs scores, diagnoses, and a clause-level mutation target. Candidates are stored in a candidate pool and retrieved based on a time-aware group-specific softmax for the next round, and the final answer is selected via best-of-$N$ from the scored pool.</em></p>
 </div>
 
-## Key Features
+Key Features: 
 
-- **Test-Time Scaling**: Iteratively improve SQL quality through K rollouts, M-sample aggregation, and T iterations
+- **Test-Time Scaling**: Iteratively improve SQL quality through $K$ rollouts, $M$ candiates aggregation, and maximal $T$ iterations
 - **Adaptive Recursive Self-Aggregation**: From simple majority voting to experience-guided mutation
-- **Multiple Evolution Strategies**: Iteration (Markovian), Lineage (Critic-guided), and Lineage Adaptive (Recommended)
-- **RL-Trained Detection Module**: Train mutation target detector using SFT + STaR + GRPO
-- **Production Ready**: Comprehensive shell scripts, checkpointing, and multi-GPU support
+- **Multiple Evolution Strategies**: Iteration (Markovian), Lineage (Critic-guided)
+- **RL-driven Co-FT**: Alternating tuning generator and critic to stablize and contribute performance gain in Text2SQL task.
+
 
 ## Installation
 
@@ -65,25 +65,34 @@ pip install verl==0.6.0
 # Environment setup
 export PYTHONPATH="$PWD/src:$PYTHONPATH"
 
-# Lineage Adaptive (Recommended)
-VERSION=adaptive bash sh/multi_turn/standard/bird/origin/qwen3-4b.sh
-
-# Lineage (Standard)
+# Lineage (Recommended)
 VERSION=lineage bash sh/multi_turn/standard/bird/origin/qwen3-4b.sh
 
+# Lineage with experience mode (adaptive routing + auxiliary SQL)
+VERSION=adaptive bash sh/multi_turn/standard/bird/origin/qwen3-4b.sh
+
 # With sample limit (for quick testing)
-VERSION=adaptive LIMIT=100 bash sh/multi_turn/standard/bird/origin/qwen3-4b.sh
+VERSION=lineage LIMIT=100 bash sh/multi_turn/standard/bird/origin/qwen3-4b.sh
 ```
 
 ### Direct Python Usage
 
 ```bash
-# Lineage Adaptive method (recommended)
+# Lineage method (recommended)
 python src/run.py \
     --model models/qwen3-4b \
     --dataset bird \
     --output results/test \
     --method lineage \
+    --K 16 --M 4 --T 4
+
+# Lineage with experience mode
+python src/run.py \
+    --model models/qwen3-4b \
+    --dataset bird \
+    --output results/test \
+    --method lineage \
+    --use-experience \
     --K 16 --M 4 --T 4
 
 # Iteration method
@@ -102,32 +111,27 @@ TTS2/
 ├── src/
 │   ├── run.py                    # Main entry point
 │   ├── base/                     # Base components
-│   │   ├── base_evolve.py            # BaseSelfEvolve class
+│   │   ├── structures.py             # Candidate/Problem dataclasses
 │   │   ├── early_stop.py             # Early stopping policy (3-level)
-│   │   └── batched_evolve_pipeline.py # Mini-batch pipeline
+│   │   ├── critic.py                 # Critic operator (scoring + target)
+│   │   └── generator.py              # Generator operator (SQL generation)
 │   ├── memory/                   # Candidate management
-│   │   ├── pool.py                   # ProblemState, candidate + experience pool
+│   │   ├── pool.py                   # Pool, candidate + experience pool
+│   │   ├── router.py                 # Router (experience mode routing)
 │   │   ├── score.py                  # Temporal decay + consistency bonus
 │   │   ├── selection.py              # Softmax sampling with annealing
 │   │   └── executor.py               # SQL execution
-│   ├── op/                       # Operators
-│   │   ├── critic_operator.py        # Critic calls
-│   │   ├── critic_adaptive_operator.py # Adaptive critic (parallel score+decide)
-│   │   └── generator_operator.py     # Generator calls
 │   ├── variants/                 # Method implementations
 │   │   ├── iteration_evolve.py       # Markovian aggregation
-│   │   ├── lineage_evolve.py         # LLM critic-guided
-│   │   └── lineage_evolve_adaptive.py # Adaptive critic-guided (recommended)
+│   │   └── lineage_evolve.py         # LLM critic-guided (with optional experience mode)
 │   ├── prompt/                   # Prompt templates
 │   ├── config/                   # LLM configuration
-│   ├── rewards/                  # Reward functions
 │   ├── trainer/                  # Detector + Repairer training
 │   └── utils/                    # Utilities
 │       ├── eval/                     # Evaluation (sql_execution, grid_eval)
 │       ├── parser/                   # Parsing (llm, args)
 │       ├── preprocess/               # Data loading
 │       └── logger/                   # Logging utilities
-│
 ├── sh/
 │   ├── multi_turn/               # Multi-turn experiments
 │   │   ├── standard/                 # Standard experiments
@@ -136,162 +140,38 @@ TTS2/
 │   │   ├── critic-data/              # Data generation
 │   │   └── critic-train/             # Critic training (star/, rl/)
 │   └── single_turn/              # Single-turn experiments
-│
 ├── data/
 │   ├── Spider/                   # Spider dataset
 │   └── BIRD/                     # BIRD dataset
-│
 └── models/                       # Model checkpoints (symlink)
 ```
 
 ## Self-Evolution Methods
 
-| Feature | Iteration | Lineage | Lineage Adaptive (Recommended) |
+| Feature | Iteration | Lineage (Recommended) | Lineage + Experience |
 |---------|-----------|---------|-------------------------------|
-| Selection | Random / Execution-based | Execution + LLM Verifier | Execution + LLM Verifier |
-| Aggregation | Markovian (per-round) | Lineage-aware | Lineage + Experience |
-| Verifier | SQL Execution | Execution + LLM Scoring | Parallel Score + Decide |
+| Aggregation | Markovian (per-round) | Lineage | Lineage + Experience |
+| Verifier | SQL Execution | Execution + LLM Scoring | Execution + LLM Scoring |
 | Skip Easy | No | Yes (Consistency) | Yes (Consistency) |
 | Auxiliary SQL | No | No | Yes (Experience accumulation) |
 | Difficulty-based Routing | No | No | Yes (Pre-evaluate + Adaptive) |
+| Flag | `--method iteration` | `--method lineage` | `--method lineage --use-experience` |
 
-### Lineage Algorithm
-
-```
-Round 0: Generate K candidates with decomposition prompt
-         Extract skeleton from majority consensus
-         Check consistency → Route decision
-
-Router:  if consistent → Skip mutation
-         else → Enter mutation loop
-
-Round 1+: Detector identifies mutation target (SELECT/JOIN/WHERE/GROUP/...)
-          Controlled mutation based on target
-          LLM verifier scoring (0-10)
-          Select by confidence using softmax (linear annealing)
-
-Final: Majority voting on final candidates
-```
-
-### Lineage Adaptive Algorithm (Recommended)
-
-```
-Round 0: Pre-evaluate difficulty → Decide auxiliary groups
-         Generate K candidates (some groups generate auxiliary SQL)
-         Execute all SQLs
-         Store: Solutions → pool.candidates, Auxiliary → pool.experience
-
-Round 1+: Parallel Score + Decide (single vLLM call)
-          - Score all candidates + experience (usefulness)
-          - Decide next round strategy (which groups generate auxiliary)
-          Softmax sampling (candidates) + Top-K (experience)
-          Mutation with accumulated experience context
-
-Final: Greedy top-M selection (Best-of-N to be implemented)
-
-Key Features:
-- Critic FIRST evaluates difficulty and decides generation strategy
-- Experience accumulates across rounds and distributes to all groups
-- Parallel Score + Decide reduces vLLM calls
-- Temporal decay (gamma^Δt) + Consistency bonus for scoring
-- Linear annealing for exploration-exploitation tradeoff
-```
-
-## Score Computation
-
-The confidence score combines multiple components:
-
-```python
-# 1. Temporal Decay
-decayed_score = score × gamma^(current_iter - timestamp)
-
-# 2. Consistency Bonus
-bonus = weight × 10 × (count_same_result / total_valid)
-# Max bonus = 0.6 × 10 × 1.0 = +5 points
-
-# 3. Final Confidence
-final_confidence = mean(decayed_scores) + consistency_bonus
-
-# 4. Softmax Annealing (Exploration → Exploitation)
-decay_factor = 10.0 → 2.5  (linear)
-prob_i = exp((conf_i + 0.1) / decay_factor) / Σ exp(...)
-```
-
-## Early Stopping (3-Level)
-
-| Level | Trigger | Action |
-|-------|---------|--------|
-| **Level 1: Candidate** | confidence ≥ 10 or target=NONE | Stop mutation (keep in pool) |
-| **Level 2: Problem** | High-conf ≥ 50% and consistent ≥ 50% | Stop this problem |
-| **Level 3: Global** | Active problems < 10% | Terminate evolution |
-
-## Parameters
-
-### Core Parameters
-
-| Parameter | Description | Default |
-|-----------|-------------|---------|
-| `--model` | Generator model path | (required) |
-| `--critic-model` | Separate critic model | None |
-| `--dataset` | spider-dev / spider-test / bird / synsql | spider-dev |
-| `--method` | iteration / lineage | lineage |
-| `--output` | Output directory | (required) |
-
-### Self-Evolve Parameters
-
-| Parameter | Description | Default |
-|-----------|-------------|---------|
-| `--K` | Rollouts per iteration | 8 |
-| `--M` | Samples for aggregation | 4 |
-| `--M-list` | Multi-M mode ("1,2,4") | None |
-| `--T` | Total iterations | 5 |
-| `--temperature` | Sampling temperature | 1.0 |
-| `--gamma` | Temporal decay factor | 0.9 |
-| `--consistency-weight` | Consistency bonus weight | 0.6 |
-
-### Shell Script Parameters
-
-Use `VERSION=lineage` or `VERSION=adaptive` to switch methods:
-
-```bash
-# Standard Lineage
-VERSION=lineage bash sh/multi_turn/standard/bird/origin/qwen3-4b.sh
-
-# Lineage Adaptive (Recommended)
-VERSION=adaptive bash sh/multi_turn/standard/bird/origin/qwen3-4b.sh
-```
-
-## Training Detection Module
-
-The detection module identifies which SQL clause needs mutation. Training uses: **Data Preparation → STaR → RL (GRPO)**.
-
-```bash
-# Stage 1: Generate critic training data
-MODEL=qwen3-4b bash sh/multi_turn/critic-data/critic_data_gen.sh
-
-# Stage 2: STaR Training
-bash sh/multi_turn/critic-train/star/qwen3-4b.sh
-
-# Stage 3: RL Training (optional)
-bash sh/multi_turn/critic-train/rl/qwen3-4b.sh
-
-# Use trained critic
-VERSION=lineage CRITIC_MODEL=models/critic/qwen3-4b-merged \
-    bash sh/multi_turn/standard/bird/origin/qwen3-4b.sh
-```
+See `src/variants/README.md` for detailed analyses of the proposed methods.
 
 ## Datasets
 
-- **Spider**: Cross-domain text-to-SQL benchmark (dev/test splits)
-- **BIRD**: Large-scale benchmark with complex queries
+- **Spider**: Cross-domain text-to-SQL benchmark (dev/test splits).
+- **BIRD**: Large-scale benchmark with complex queries.
+- **Syn-SQL**: 2.5M large synthetic SQL queries generated to train both generator and queries.
 
 ## Citation
 
 ```bibtex
 @misc{zhou2025tts2_repo,
   title={TTS²: Test-Time Scaling Text2SQL Generation through RL-Guided Self-Evolution},
-  author={Jiawei Zhou},
-  year={2025},
+  author={Jiawei Zhou, Chaojian Shi},
+  year={2026},
   howpublished={\url{https://github.com/valleysprings/TTS2}}
 }
 ```
