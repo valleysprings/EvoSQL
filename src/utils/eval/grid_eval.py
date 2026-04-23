@@ -24,88 +24,245 @@ from utils.eval.sql_execution import (
     DEFAULT_NUM_WORKERS,
     DEFAULT_TIMEOUT,
 )
+from memory.pool import Pool
 
 
-def extract_checkpoint(checkpoint_file: str, output_file: str, original_file: str, max_candidates: int = 16):
+def _run_evolve_on_data(
+    args, evolve, data, M, output_dir, m_suffix,
+    time_logger, logger, print_config=True,
+):
+    """Run evolution loop on a (possibly chunked) subset of data for a single M value."""
+    evolve.m_suffix = m_suffix
+
+    problems = Pool.initialize_problems(data)
+    os.makedirs(output_dir, exist_ok=True)
+    checkpoint_dir = os.path.join(output_dir, 'checkpoints')
+    os.makedirs(checkpoint_dir, exist_ok=True)
+
+    start_iter = 0
+    if args.resume:
+        loaded, last_iter = Pool.load_latest(checkpoint_dir)
+        if loaded is not None:
+            problems = loaded
+            start_iter = last_iter + 1
+            logger.info(f"Resuming from iteration {start_iter}")
+
+    if print_config:
+        evolve.print_config(args.K, M, args.T, args.temperature, args.max_tokens)
+
+    for iteration in range(start_iter, args.T):
+        problems = evolve.run_iteration(
+            problems=problems,
+            K=args.K,
+            M=M,
+            temperature=args.temperature,
+            max_tokens=args.max_tokens,
+            iteration=iteration,
+            T=args.T,
+            seed=args.seed,
+        )
+        Pool.save_all(problems, checkpoint_dir, iteration)
+
+        if problems and problems[0]._evolve_terminated:
+            logger.info(f"Evolution terminated early at iteration {iteration}")
+            break
+
+    # Save pool candidates to JSONL if debug mode
+    if args.debug:
+        if evolve.method_tag == "single_turn":
+            log_dir = os.path.join('logs', 'single_turn', evolve.limit_prefix, evolve.dataset, evolve.model_tag)
+        else:
+            log_dir = os.path.join('logs', 'multi_turn', evolve.limit_prefix, evolve.method_tag, evolve.dataset, evolve.model_tag)
+
+        candidate_dir = os.path.join(log_dir, 'candidate')
+        jsonl_file = os.path.join(candidate_dir, f'{evolve.model_tag}{m_suffix}_candidates.jsonl')
+        Pool.save_all_to_jsonl(problems, jsonl_file)
+        logger.info(f"Saved candidates to: {jsonl_file}")
+
+    return output_dir
+
+
+def run_grid_eval(
+    args,
+    evolve,
+    dataset,
+    M_values: list,
+    time_logger,
+    logger,
+):
     """
-    Extract candidates from checkpoint to JSON (for new lineage/iteration format).
+    Run evolution experiments for multiple M values.
+    Supports --chunk-size for memory-efficient processing (model loaded once).
+    """
+    chunk_size = getattr(args, 'chunk_size', None)
+
+    if not args.eval_only:
+        for M in M_values:
+            output_dir = args.output if len(M_values) == 1 else os.path.join(args.output, f'M{M}')
+            m_suffix = f'_M{M}' if len(M_values) > 1 else ''
+
+            if chunk_size and len(dataset) > chunk_size:
+                num_chunks = (len(dataset) + chunk_size - 1) // chunk_size
+                logger.subsection(f"M={M} Chunked ({num_chunks} chunks × {chunk_size})")
+                logger.info(f"Output: {output_dir}")
+
+                chunk_results = []
+                for ci in range(num_chunks):
+                    start = ci * chunk_size
+                    end = min(start + chunk_size, len(dataset))
+                    chunk = dataset[start:end]
+                    chunk_dir = os.path.join(output_dir, f'chunk_{ci}')
+
+                    logger.info(f"── Chunk {ci+1}/{num_chunks}: problems [{start}, {end}) ({len(chunk)} items)")
+                    result_file = _run_evolve_on_data(
+                        args, evolve, chunk, M, chunk_dir, m_suffix,
+                        time_logger, logger, print_config=(ci == 0),
+                    )
+                    chunk_results.append(result_file)
+                    logger.info(f"── Chunk {ci+1}/{num_chunks} done")
+
+                # Merge checkpoints for all iterations
+                checkpoint_dir = os.path.join(output_dir, 'checkpoints')
+                os.makedirs(checkpoint_dir, exist_ok=True)
+                for t in range(args.T):
+                    merged_problems = []
+                    all_found = True
+                    for ci in range(num_chunks):
+                        chunk_ckpt = os.path.join(output_dir, f'chunk_{ci}', 'checkpoints', f'problems_iter_{t}.pkl')
+                        if os.path.exists(chunk_ckpt):
+                            with open(chunk_ckpt, 'rb') as fh:
+                                merged_problems.extend(pickle.load(fh))
+                        else:
+                            all_found = False
+                            break
+                    if all_found and merged_problems:
+                        merged_ckpt = os.path.join(checkpoint_dir, f'problems_iter_{t}.pkl')
+                        with open(merged_ckpt, 'wb') as fh:
+                            pickle.dump(merged_problems, fh)
+                        logger.info(f"  Merged checkpoint iter_{t}: {len(merged_problems)} problems")
+
+                        # Extract results for this iteration
+                        result_file = os.path.join(output_dir, f'{args.dataset}_T{t+1}_results.json')
+                        extract_checkpoint(merged_ckpt, result_file, max_candidates=args.K)
+                        logger.info(f"  Extracted T{t+1} results: {result_file}")
+            else:
+                logger.subsection(f"M={M} Experiment")
+                logger.info(f"Output: {output_dir}")
+                _run_evolve_on_data(
+                    args, evolve, dataset, M, output_dir, m_suffix,
+                    time_logger, logger,
+                )
+                logger.info(f"M={M} completed, results saved to: {output_dir}")
+    else:
+        logger.info("Eval-only mode: skipping inference")
+
+    time_logger.print_summary()
+    time_logger.save_summary()
+
+    if getattr(args, 'inference_only', False):
+        logger.info("Inference-only mode: skipping evaluation")
+        logger.section("COMPLETED")
+        return
+
+    if args.T == 1 and M_values == [1]:
+        logger.subsection("Single-Turn Evaluation")
+        pred_file = os.path.join(args.output, f'{args.dataset}_self_evolve_results.json')
+
+        with time_logger.time('evaluation'):
+            if args.dataset == 'bird':
+                from utils.eval.evaluation_bird import run_eval
+                run_eval(
+                    gold_file=os.path.join(args.data_dir, 'dev.json'),
+                    pred_file=pred_file,
+                    db_path=args.database_path or os.path.join(args.data_dir, 'database'),
+                    mode='all_metrics',
+                    save_dir=args.output,
+                    sampling_num=args.K,
+                    limit=args.limit,
+                )
+            elif args.dataset in ['spider-dev', 'spider-test']:
+                from utils.eval.evaluation_spider import run_spider_eval
+                gold_file = os.path.join(args.data_dir, 'dev_gold.sql' if args.dataset == 'spider-dev' else 'test_gold.sql')
+                table_file = os.path.join(args.data_dir, 'tables.json')
+                run_spider_eval(
+                    gold_file=gold_file,
+                    pred_file=pred_file,
+                    db_path=args.database_path or os.path.join(args.data_dir, 'test_database'),
+                    table=table_file,
+                    mode='all_metrics',
+                    save_dir=args.output,
+                    sampling_num=args.K,
+                    limit=args.limit,
+                )
+    else:
+        eval_K_values = [int(k.strip()) for k in args.eval_K_values.split(',')]
+        run_grid_search_evaluation(
+            base_dir=args.output,
+            dataset=args.dataset,
+            data_dir=args.data_dir,
+            database_path=args.database_path,
+            M_values=M_values,
+            T=args.T,
+            K_values=eval_K_values,
+            logger=logger,
+            limit=args.limit,
+        )
+
+    logger.section("COMPLETED")
+
+
+def extract_checkpoint(checkpoint_file: str, output_file: str, max_candidates: int = 16):
+    """
+    Extract candidates from checkpoint to JSON (for evaluation).
 
     Args:
         checkpoint_file: Path to checkpoint pickle file
         output_file: Path to output JSON file
-        original_file: Path to original dataset JSON file
         max_candidates: Maximum number of candidates to extract (should be max(K_values))
     """
     with open(checkpoint_file, 'rb') as f:
         problems = pickle.load(f)
 
-    with open(original_file, 'r') as f:
-        original = json.load(f)
-
-    # Sanity check: checkpoint and original should have same number of problems
-    assert len(problems) <= len(original), (
-        f"Checkpoint has {len(problems)} problems but original file has {len(original)}. "
-        f"Checkpoint: {checkpoint_file}, Original: {original_file}"
-    )
-
     results = []
-    for prob_idx, problem in enumerate(problems):
-        # Get metadata from original file
-        orig = original[prob_idx]
-
-        # Always extract from pool (has ALL candidates with scores).
-        # selected_candidates only has M entries at the final iteration,
-        # which would cripple pass@K for K > M.
-        candidates = []
+    for problem in problems:
         pool = problem.pool
-        if pool is not None:
-            if hasattr(pool, 'get_top_k'):
-                current_iter = getattr(pool, 'current_iter', None)
-                try:
-                    candidates = pool.get_top_k(max_candidates, t=current_iter)
-                except TypeError:
-                    candidates = pool.get_top_k(max_candidates)
-                except Exception:
-                    candidates = []
+        if pool is None:
+            continue
 
-            if not candidates and hasattr(pool, 'get_top_candidates'):
-                try:
-                    candidates = pool.get_top_candidates(max_candidates)
-                except Exception:
-                    candidates = []
+        # Get metadata from pool
+        db_id = pool.problem_meta.get('db_id', problem.db_id)
+        question = pool.problem_meta.get('question', problem.question)
+        gold_sql = pool.problem_meta.get('gold_sql', problem.gold_sql)
 
-            if not candidates and hasattr(pool, 'candidates'):
-                candidates = list(pool.candidates[:max_candidates])
+        # Extract top-K candidates from pool
+        candidates = []
+        if hasattr(pool, 'get_top_k'):
+            current_iter = getattr(pool, 'current_iter', None)
+            try:
+                candidates = pool.get_top_k(max_candidates, t=current_iter)
+            except:
+                candidates = []
 
-        # Fallback: top_k_candidates > selected_candidates > direct candidates
-        if not candidates:
-            top_k_candidates = problem.top_k_candidates or []
-            if top_k_candidates:
-                candidates = top_k_candidates[:max_candidates]
-            elif problem.selected_candidates:
-                candidates = problem.selected_candidates[:max_candidates]
-            else:
-                candidates = (problem.candidates or [])[:max_candidates]
+        if not candidates and hasattr(pool, 'candidates'):
+            candidates = list(pool.candidates[:max_candidates])
 
         # Extract SQL and exec_info
         extracted_sqls = []
         exec_infos = []
         for cand in candidates:
-            text = cand.raw_response or cand.sql
-            exec_info = cand.exec_info
-            sql = extract_sql_from_response(text)
+            sql = cand.sql or extract_sql_from_response(cand.raw_response or '')
             extracted_sqls.append(sql)
-            exec_infos.append(exec_info)
+            exec_infos.append(cand.exec_info or {})
 
         query = next((sql for sql in extracted_sqls if sql), "")
 
         results.append({
-            'db_id': orig.get('db_id', problem.db_id),
-            'question': orig.get('question', problem.question),
+            'db_id': db_id,
+            'question': question,
             'query': query,
             'pred_sqls': extracted_sqls,
             'exec_infos': exec_infos,
-            'gold_sql': orig.get('SQL', orig.get('gold_sql', ''))
+            'gold_sql': gold_sql,
         })
 
     with open(output_file, 'w', encoding='utf-8') as f:
@@ -243,13 +400,7 @@ def run_grid_search_evaluation(
 
     for M in M_values:
         exp_dir = base_dir if len(M_values) == 1 else os.path.join(base_dir, f'M{M}')
-        original_file = os.path.join(exp_dir, f'{dataset}_self_evolve_results.json')
         checkpoint_dir = os.path.join(exp_dir, 'checkpoints')
-
-        if not os.path.exists(original_file):
-            if logger:
-                logger.warning(f"M={M}: Original file not found: {original_file}")
-            continue
 
         # Find the last available checkpoint
         last_available_iter = -1
@@ -270,14 +421,14 @@ def run_grid_search_evaluation(
 
             if not os.path.exists(checkpoint_file):
                 if t > last_available_iter:
-                    checkpoint_file = os.path.join(checkpoint_dir, f'iter_{last_available_iter}.pkl')
+                    checkpoint_file = os.path.join(checkpoint_dir, f'problems_iter_{last_available_iter}.pkl')
                     if logger:
                         logger.info(f"  M={M}, T={t+1}: Using iter_{last_available_iter}.pkl (early stopped)")
                 else:
                     continue
 
             try:
-                extract_checkpoint(checkpoint_file, output_file, original_file, max_candidates=max_K)
+                extract_checkpoint(checkpoint_file, output_file, max_candidates=max_K)
                 if logger and t <= last_available_iter:
                     logger.info(f"  M={M}, T={t+1}: Extracted from iter_{t}.pkl")
             except Exception as e:

@@ -3,8 +3,8 @@ Candidate Selection Strategies for Self-Evolve.
 
 Selection Methods:
 1. Greedy: Top-K by UCB score (Eq. 9)
-2. Uniform: Random / exec-first sampling (for iteration-evolve)
-3. Softmax: Softmax over UCB scores (Eq. 10, for lineage-evolve)
+2. Uniform: Random / exec-first sampling (for self-evolve)
+3. Softmax: Softmax over UCB scores (Eq. 10, for co-evolve)
 """
 
 import random
@@ -38,7 +38,7 @@ def greedy_select(
 
 
 # =============================================================================
-# Uniform Selection (for Iteration-Evolve)
+# Uniform Selection (for Self-Evolve)
 # =============================================================================
 
 def random_select(
@@ -164,25 +164,9 @@ def softmax_sampling(
     Returns:
         List of groups, each group is list of M candidates
     """
-    # Filter candidates for mutation sampling:
-    # - Exclude candidates with next_target=None (no SQL generated)
-    eligible = []
-    candidate_targets = {}
-    for cand in candidates:
-        next_target = cand.next_target
-        if next_target is None:
-            continue
-
-        targets = cand.targets
-        if not targets:
-            if next_target and next_target != 'NONE':
-                targets = [next_target]
-            elif next_target == 'NONE':
-                targets = ['GENERAL']
-
-        if targets:
-            candidate_targets[id(cand)] = targets
-            eligible.append(cand)
+    # All pool candidates are eligible for selection.
+    # UCB scores determine probability (unscored candidates get ucb_score=0 → low prob).
+    eligible = list(candidates)
 
     if not eligible:
         return []
@@ -204,20 +188,24 @@ def softmax_sampling(
     probs = np.exp(ucb_scores)
     probs = probs / probs.sum()
 
-    # Sample K candidates with replacement
-    K = num_groups * M
+    # Sample per group: within each group no replacement, across groups may repeat
     rng = np.random.RandomState(seed + iteration)
-    indices = rng.choice(len(eligible), size=K, replace=True, p=probs)
-    sampled = [eligible[i] for i in indices]
-
-    # Update selection_count on each unique candidate that was selected
+    groups = []
     selected_set = set()
-    for cand in sampled:
-        cand_id = id(cand)
-        if cand_id not in selected_set:
-            selected_set.add(cand_id)
-            cand.selection_count += 1
 
-    # Split into groups of M
-    groups = [sampled[i:i + M] for i in range(0, K, M)]
+    for g in range(num_groups):
+        if len(eligible) <= M:
+            group = list(eligible)
+        else:
+            indices = rng.choice(len(eligible), size=M, replace=False, p=probs)
+            group = [eligible[i] for i in indices]
+        groups.append(group)
+
+        # Update selection_count on each unique candidate
+        for cand in group:
+            cand_id = id(cand)
+            if cand_id not in selected_set:
+                selected_set.add(cand_id)
+                cand.selection_count += 1
+
     return groups

@@ -17,7 +17,7 @@ Design principle:
 - Optional: precise comparison (column permutation) via permute_columns=True
 
 Logger support:
-- CriticLogger: Optional logging for SQL execution results
+- ExecutionLogger: Optional logging for SQL execution results
 - Use set_exec_logger() to enable logging
 """
 
@@ -32,14 +32,24 @@ import multiprocessing as mp
 from typing import Tuple, Any, List, Set, Optional, Dict, TYPE_CHECKING
 from itertools import product
 from collections import defaultdict
-from func_timeout import func_timeout, FunctionTimedOut
+
+try:
+    from func_timeout import func_timeout, FunctionTimedOut
+except ImportError:  # pragma: no cover - dependency may be absent in lightweight envs
+    FunctionTimedOut = TimeoutError
+
+    def func_timeout(timeout: float, func, args=(), kwargs=None):
+        del timeout
+        if kwargs is None:
+            kwargs = {}
+        return func(*args, **kwargs)
 
 # Import from centralized parsing module
 from utils.parser.llm import extract_sql_from_response
 
-# Type hint for CriticLogger (avoid circular import)
+# Type hint for ExecutionLogger (avoid circular import)
 if TYPE_CHECKING:
-    from utils.logger import CriticLogger
+    from utils.logger import ExecutionLogger
 
 random.seed(42)
 
@@ -52,18 +62,18 @@ DEFAULT_TIMEOUT = 30          # Default timeout per SQL query (seconds)
 # Global for multiprocessing callback
 _execution_results = None
 
-# Global CriticLogger instance (optional)
-_exec_logger: Optional["CriticLogger"] = None
+# Global ExecutionLogger instance (optional)
+_exec_logger: Optional["ExecutionLogger"] = None
 
 
-def set_exec_logger(logger: "CriticLogger"):
-    """Set global CriticLogger for SQL execution logging."""
+def set_exec_logger(logger: "ExecutionLogger"):
+    """Set global ExecutionLogger for SQL execution logging."""
     global _exec_logger
     _exec_logger = logger
 
 
-def get_exec_logger() -> Optional["CriticLogger"]:
-    """Get global CriticLogger instance."""
+def get_exec_logger() -> Optional["ExecutionLogger"]:
+    """Get global ExecutionLogger instance."""
     return _exec_logger
 
 
@@ -855,28 +865,8 @@ def run_all_metrics(
 
     # Check if we can use cached execution results
     use_cache = False
-    if cached_exec_results is not None:
-        # Validate cache: check if all questions have exec_infos with 'result' key
+    if cached_exec_results is not None and len(cached_exec_results) == num_questions:
         use_cache = True
-        for q_idx, exec_infos in enumerate(cached_exec_results):
-            if exec_infos is None:
-                use_cache = False
-                break
-            # Check that we have enough cached results for sampling_num
-            n_cached = len(exec_infos)
-            n_needed = per_question_counts[q_idx]
-            if n_cached < n_needed:
-                use_cache = False
-                break
-            # Check that results are actually present (not None placeholders)
-            has_valid_cache = any(
-                info.get('result') is not None or info.get('has_result', False)
-                for info in exec_infos[:n_needed]
-            )
-            if not has_valid_cache and n_needed > 0:
-                # All results are None - might be legacy format without exec results
-                use_cache = False
-                break
 
     if use_cache:
         print(f"[Eval] Using cached execution results (skipping {sum(per_question_counts)} SQL re-executions)")

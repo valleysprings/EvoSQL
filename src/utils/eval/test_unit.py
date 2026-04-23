@@ -3,7 +3,7 @@ Unit Tests.
 
 Covers four main modules:
 1. prompt - Prompt templates (critic, generator, system)
-2. multi_turn - Evolution framework (base, iteration, lineage)
+2. multi_turn - Evolution framework (base, self-evolve, co-evolve)
 3. single_turn - Single-pass inference and evaluation
 4. early_stop - Three-level early stopping policy
 
@@ -32,7 +32,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../multi_turn'))
 # ============================================================================
 
 class TestIterationPrompts(unittest.TestCase):
-    """Test Iteration-Evolve prompt templates."""
+    """Test self-evolve prompt templates."""
 
     def setUp(self):
         self.test_question = """Database Schema:
@@ -673,22 +673,22 @@ class TestArgumentParsing(unittest.TestCase):
         import argparse
 
         parser = argparse.ArgumentParser()
-        parser.add_argument("--method", type=str, default="lineage",
-                           choices=["iteration", "lineage"])
+        parser.add_argument("--method", type=str, default="co-evolve",
+                           choices=["self-evolve", "co-evolve"])
         parser.add_argument("--K", type=int, default=8)
         parser.add_argument("--M", type=int, default=4)
         parser.add_argument("--T", type=int, default=5)
         parser.add_argument("--temperature", type=float, default=1.0)
         parser.add_argument("--use-experience", action="store_true", default=False)
 
-        args = parser.parse_args(['--method', 'lineage', '--K', '16', '--M', '4'])
-        self.assertEqual(args.method, 'lineage')
+        args = parser.parse_args(['--method', 'co-evolve', '--K', '16', '--M', '4'])
+        self.assertEqual(args.method, 'co-evolve')
         self.assertEqual(args.K, 16)
         self.assertEqual(args.M, 4)
         self.assertEqual(args.T, 5)  # default
         self.assertFalse(args.use_experience)
 
-        args2 = parser.parse_args(['--method', 'lineage', '--K', '8', '--use-experience'])
+        args2 = parser.parse_args(['--method', 'co-evolve', '--K', '8', '--use-experience'])
         self.assertTrue(args2.use_experience)
 
     def test_single_turn_args(self):

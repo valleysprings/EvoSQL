@@ -9,31 +9,31 @@ Prompt building functions are in base/generator.py.
 # AGGREGATION PROMPT TEMPLATES
 # ==============================================================================
 
-# Lineage: Aggregated mutation with critic analysis
+# Co-evolve: aggregated mutation with critic diagnosis
 AGGREGATED_MUTATION_TEMPLATE = """{question}
 
-## {num_candidates} Candidates with Critic Analysis:
+## {num_candidates} Candidate Cards
+Each card summarizes the current SQL, its evidence, the main discrepancy, and the next repair focus.
 
 {candidates_section}
 
-Think all the adjustments TODO. Fix the issues above. Output A SINGLE Refined SQL in ```sql``` tags like this:
+Synthesize the strongest ideas across the cards. Fix the diagnosed issues and output exactly ONE refined SQL in ```sql``` tags:
 
 ```sql
 SELECT column FROM table WHERE condition;
 ```
 """
 
-# Adaptive: Aggregated mutation with experience
+# Adaptive: aggregated mutation with experience
 AGGREGATED_MUTATION_ADAPTIVE_TEMPLATE = """{question}
 
 ## Accumulated Experience (Auxiliary SQL Results)
 {experience_section}
 
-## {num_candidates} Candidates with Scores:
+## {num_candidates} Candidate Cards
 {candidates_section}
 
-Based on the experience above and candidate analysis, generate the best SQL.
-Output A SINGLE SQL in ```sql``` tags:
+Use the experience and candidate diagnosis to produce exactly ONE improved SQL in ```sql``` tags:
 
 ```sql
 SELECT column FROM table WHERE condition;
@@ -44,14 +44,15 @@ SELECT column FROM table WHERE condition;
 # ITERATION PROMPTS
 # ==============================================================================
 
-# Non-exec aggregation (simple)
-NONE_EXEC_TASK = '''Analyze these candidate SQL queries and generate a correct, improved version.'''
+# Non-exec aggregation
+NONE_EXEC_TASK = '''Compare these candidate SQL queries and generate the best improved version.'''
 
 NONE_EXEC_INSTRUCTIONS = """
-Compare the candidates:
-- Identify which approaches are correct vs incorrect
+Guide:
+- Use only the question, schema, and candidate SQLs
+- Compare approaches and identify likely semantic mistakes
 - Combine the best ideas from multiple candidates
-- Fix any errors found
+- Output one corrected SQL
 
 Output your improved SQL in ```sql``` tags like this:
 
@@ -60,14 +61,15 @@ SELECT column FROM table WHERE condition;
 ```"""
 
 # Exec-based aggregation
-EXEC_TASK = "Analyze these SQL candidates (with execution results) and generate an improved query."
+EXEC_TASK = "Compare these SQL candidates with execution evidence and generate one improved query."
 
 EXEC_INSTRUCTIONS = """
 Guide:
-- [HAS RESULT] = likely correct, prefer these
-- [EMPTY RESULT] = wrong filter/join
-- [SYNTAX ERROR] = fix the mistakes
-- [TIMEOUT] = inefficient query
+- Prefer candidates whose execution evidence matches the question better
+- [HAS RESULT] suggests the query is executable, but semantics may still be wrong
+- [EMPTY RESULT] often indicates a wrong filter or join path
+- [SYNTAX ERROR] means the structure must be repaired
+- [TIMEOUT] suggests an inefficient or pathological query
 
 Output your improved SQL in ```sql``` tags like this:
 

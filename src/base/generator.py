@@ -10,7 +10,6 @@ All prompt building logic is integrated here - no external wrappers.
 
 from typing import List, Dict, Callable
 
-from vllm import SamplingParams
 from utils.parser.llm import (
     parse_auxiliary_sql_response,
 )
@@ -29,6 +28,8 @@ from prompt.generator import (
 # =============================================================================
 # Prompt Building Functions - Lineage
 # =============================================================================
+
+MAX_RESULT_PREVIEW_CHARS = 2000
 
 def format_exec_status(exec_info: dict, result_preview_rows: int = 10) -> str:
     """
@@ -58,7 +59,10 @@ def format_exec_status(exec_info: dict, result_preview_rows: int = 10) -> str:
             result = exec_info.get('result', [])
             if result and len(result) > 0:
                 preview = result[:result_preview_rows]
-                status = f"OK: {num_rows} rows\nResult preview:\n{preview}"
+                preview_str = str(preview)
+                if len(preview_str) > MAX_RESULT_PREVIEW_CHARS:
+                    preview_str = preview_str[:MAX_RESULT_PREVIEW_CHARS] + "... (truncated)"
+                status = f"OK: {num_rows} rows\nResult preview:\n{preview_str}"
                 if isinstance(num_rows, int) and num_rows > result_preview_rows:
                     status += f"\n... ({num_rows - result_preview_rows} more rows)"
                 return status
@@ -74,14 +78,7 @@ def build_aggregated_mutation_prompt(
     result_preview_rows: int = 10,
 ) -> str:
     """
-    Build mutation prompt that combines M candidates with critic analysis.
-
-    Each candidate shows:
-    - SQL query
-    - Execution result
-    - Targets: which clauses need fixing (from critic)
-    - Analysis: why it's wrong (from critic's reasoning)
-    - Action: what to fix (from critic's issues)
+    Build mutation prompt that combines M candidates with critic diagnosis.
 
     Args:
         question: Original problem with schema.
@@ -119,7 +116,9 @@ def build_aggregated_mutation_prompt(
         if verifier_scores:
             scores_str = f"[A:{verifier_scores.get('alignment', '?')}, Sc:{verifier_scores.get('schema', '?')}, L:{verifier_scores.get('logic', '?')}, C:{verifier_scores.get('completeness', '?')}]"
 
-        # Build candidate section with critic analysis
+        discrepancy_summary = getattr(cand, 'discrepancy_summary', '') or ''
+        root_causes = getattr(cand, 'root_causes', []) or []
+
         candidates_section += f"""### Candidate {i} (confidence: {conf}/10) {scores_str}
 **SQL:**
 ```sql
@@ -127,18 +126,26 @@ def build_aggregated_mutation_prompt(
 ```
 **Execution:** {exec_status}
 """
-        # Show targets (what clauses need fixing)
         if targets:
             targets_str = ", ".join(targets)
-            candidates_section += f"**What clauses need fixing:** {targets_str}\n"
+            candidates_section += f"**Suggested focus:** {targets_str}\n"
 
-        # Show analysis (why it's wrong) - from critic's reasoning
+        if discrepancy_summary:
+            candidates_section += f"**Discrepancy:** {discrepancy_summary}\n"
+
+        if root_causes:
+            causes_str = "; ".join(
+                f"{rc.get('clause', 'GENERAL')}: {rc.get('cause', '')}"
+                for rc in root_causes if rc.get('cause')
+            )
+            if causes_str:
+                candidates_section += f"**Root causes:** {causes_str}\n"
+
         if reasoning:
-            candidates_section += f"**Analysis:** {reasoning}\n"
+            candidates_section += f"**Diagnosis:** {reasoning}\n"
 
-        # Show action (what to fix) - from critic's issues
         if issues:
-            candidates_section += f"**Action:** {issues}\n"
+            candidates_section += f"**Repair direction:** {issues}\n"
 
         candidates_section += "\n"
 
@@ -197,13 +204,15 @@ def build_aggregated_mutation_adaptive_prompt(
     else:
         experience_section = "No auxiliary SQL results available.\n"
 
-    # Build candidates section (same detail level as lineage)
+    # Build candidates section with the same detail level as co-evolve diagnosis
     candidates_section = ""
     for i, cand in enumerate(candidates, 1):
         sql = cand.sql
         conf = cand.confidence
         issues = cand.issues or ''
         reasoning = cand.reasoning or ''
+        discrepancy_summary = getattr(cand, 'discrepancy_summary', '') or ''
+        root_causes = getattr(cand, 'root_causes', []) or []
         exec_info = cand.exec_info
         verifier_scores = cand.verifier_scores or {}
         targets = cand.targets if hasattr(cand, 'targets') else []
@@ -219,17 +228,28 @@ def build_aggregated_mutation_adaptive_prompt(
 ```sql
 {sql}
 ```
-**Execution:** {exec_status}
+        **Execution:** {exec_status}
 """
         if targets:
             targets_str = ", ".join(targets)
-            candidates_section += f"**What clauses need fixing:** {targets_str}\n"
+            candidates_section += f"**Suggested focus:** {targets_str}\n"
+
+        if discrepancy_summary:
+            candidates_section += f"**Discrepancy:** {discrepancy_summary}\n"
+
+        if root_causes:
+            causes_str = "; ".join(
+                f"{rc.get('clause', 'GENERAL')}: {rc.get('cause', '')}"
+                for rc in root_causes if rc.get('cause')
+            )
+            if causes_str:
+                candidates_section += f"**Root causes:** {causes_str}\n"
 
         if reasoning:
-            candidates_section += f"**Analysis:** {reasoning}\n"
+            candidates_section += f"**Diagnosis:** {reasoning}\n"
 
         if issues:
-            candidates_section += f"**Action:** {issues}\n"
+            candidates_section += f"**Repair direction:** {issues}\n"
 
         candidates_section += "\n"
 
@@ -321,7 +341,10 @@ def build_exec_aggregate_prompt(
             status = f"[HAS RESULT: {num_rows} rows]"
             if result:
                 preview_rows = result[:result_preview_rows]
-                result_preview = f"\nResult preview:\n{preview_rows}"
+                preview_str = str(preview_rows)
+                if len(preview_str) > MAX_RESULT_PREVIEW_CHARS:
+                    preview_str = preview_str[:MAX_RESULT_PREVIEW_CHARS] + "... (truncated)"
+                result_preview = f"\nResult preview:\n{preview_str}"
                 if isinstance(num_rows, int) and num_rows > result_preview_rows:
                     result_preview += f"\n... ({num_rows - result_preview_rows} more rows)"
             else:
@@ -391,7 +414,7 @@ def build_aggregated_prompt(
     problem,
     candidates: List[Dict],
     render_prompt_fn: Callable,
-    method: str = "lineage",
+    method: str = "co-evolve",
     experience: list = None,
 ) -> str:
     """
@@ -403,7 +426,7 @@ def build_aggregated_prompt(
         problem: Problem dataclass with 'prompt'
         candidates: List of candidates with targets/reasoning/issues
         render_prompt_fn: Function to render with chat template
-        method: Method type ("lineage", "adaptive", "iteration_exec", "iteration_none")
+        method: Method type ("co-evolve", "adaptive", "self-evolve_exec", "self-evolve_no_exec")
         experience: Experience list (for adaptive method)
 
     Returns:
@@ -417,18 +440,18 @@ def build_aggregated_prompt(
             candidates=candidates,
             experience=experience or []
         )
-    elif method == "iteration_exec":
+    elif method == "self-evolve_exec":
         prompt = build_exec_aggregate_prompt(
             question=question,
             candidates_with_exec_info=candidates
         )
-    elif method == "iteration_none":
+    elif method == "self-evolve_no_exec":
         candidate_sqls = [c.sql for c in candidates]
         prompt = build_none_exec_aggregate_prompt(
             question=question,
             candidate_answers=candidate_sqls
         )
-    else:  # lineage
+    else:  # co-evolve
         prompt = build_aggregated_mutation_prompt(
             question=question,
             candidates=candidates
@@ -483,8 +506,10 @@ def generate_auxiliary_sqls(
     prompt = build_auxiliary_sql_prompt(schema, question, aux_type, suggestions, n_aux)
     rendered = render_prompt_fn(prompt)
 
-    sampling_params = SamplingParams(n=1, temperature=temperature, max_tokens=max_tokens)
-    outputs = llm.generate([rendered], sampling_params)
+    from base.llm_exec import execute_with_generation_config
+    outputs = execute_with_generation_config(
+        llm, [rendered], n=1, temperature=temperature, max_tokens=max_tokens
+    )
 
     response = outputs[0].outputs[0].text
     aux_sqls = parse_auxiliary_sql_response(response)

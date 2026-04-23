@@ -13,7 +13,6 @@
 # Environment defaults
 export LIMIT=${LIMIT:-0}
 export K=${K:-16}                    # Number of candidates (was N)
-export TEMPERATURE=${TEMPERATURE:-0.8}
 export TP_SIZE=${TP_SIZE:-1}         # Tensor parallel size
 export DEBUG=${DEBUG:-0}
 
@@ -46,10 +45,12 @@ get_model_path() {
 
     case "${model}-${algo}" in
         # Origin models
-        qwen3-4b-origin)   echo "models/qwen3-4b-thinking" ;;
+        qwen3-4b-origin)   echo "models/qwen3-4b" ;;
         qwen3b-origin)     echo "models/qwen2.5-coder-3b" ;;
         qwen7b-origin)     echo "models/qwen2.5-coder-7b" ;;
-        qwen3-30b-origin)  echo "models/qwen3-30b-thinking" ;;
+        qwen3-30b-origin)  echo "models/qwen3-30b" ;;
+        qwen3.5-27b-origin) echo "models/qwen3.5-27b" ;;
+        qwen3.5-122a10-origin) echo "models/qwen3.5-122a10" ;;
         sql-r1-3b-origin)  echo "models/sql-r1-3b" ;;
         sql-r1-7b-origin)  echo "models/sql-r1-7b" ;;
         omni7b-origin)     echo "models/omnisql-7b" ;;
@@ -104,7 +105,7 @@ run_single_turn() {
     fi
 
     # Set output directory (LIMIT_PREFIX already has trailing slash)
-    local OUTPUT_DIR="eval_tmp/inference/single_turn/${LIMIT_PREFIX}${MODEL}/${ALGO}/${DATASET}"
+    local OUTPUT_DIR="eval_tmp/single_turn/${LIMIT_PREFIX}${MODEL}/${ALGO}/${DATASET}"
 
     echo "============================================================"
     echo "Single-Turn Pipeline (via unified run.py)"
@@ -126,6 +127,18 @@ run_single_turn() {
     if [ "$DEBUG" = "1" ]; then
         EXTRA_ARGS="$EXTRA_ARGS --debug"
     fi
+    if [ -n "$CHUNK_SIZE" ] && [ "$CHUNK_SIZE" -gt 0 ] 2>/dev/null; then
+        EXTRA_ARGS="$EXTRA_ARGS --chunk-size $CHUNK_SIZE"
+    fi
+    if [ "$EVAL_ONLY" = "1" ]; then
+        EXTRA_ARGS="$EXTRA_ARGS --eval-only"
+    fi
+    if [ -n "$LOG_SUFFIX" ]; then
+        EXTRA_ARGS="$EXTRA_ARGS --log-suffix $LOG_SUFFIX"
+    fi
+    if [ -n "$ENABLE_THINKING" ]; then
+        EXTRA_ARGS="$EXTRA_ARGS --enable-thinking $ENABLE_THINKING"
+    fi
 
     # Run unified pipeline with --method single
     python src/run.py \
@@ -134,7 +147,6 @@ run_single_turn() {
         --dataset "$DATASET" \
         --output "$OUTPUT_DIR" \
         --K "$K" \
-        --temperature "$TEMPERATURE" \
         --tp-size "$TP_SIZE" \
         $EXTRA_ARGS
 

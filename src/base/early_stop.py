@@ -1,204 +1,91 @@
 """
-Three-Level Early Stop Policy for Self-Evolve.
+Two-Level Early Stop Policy for Self-Evolve.
 
-Provides a unified abstraction for stopping evolution at different granularities:
+Mechanism 1 — Per-problem consistency:
+    Check if the current round's candidates have consistent execution results.
+    If the most common result_hash ratio >= consistency_ratio → early stop.
 
-Level 1 (Candidate): Stop mutating a specific candidate
-    - Verifier returns NONE (model thinks SQL is correct)
-    - Candidate confidence >= threshold
-
-Level 2 (Problem): Stop evolving a specific problem
-    - High-confidence + consistent results
-    - No improvement over N rounds
-    - All candidates stopped (no mutation targets)
-
-Level 3 (Global): Terminate entire evolution
-    - Active problems ratio below threshold
-    - Global iteration limit reached
-    - Global improvement plateau
+Mechanism 2 — Global stop:
+    If >= (1 - global_active_ratio) of problems have early stopped → terminate.
 
 Usage:
     policy = EarlyStopPolicy(
-        # Level 1: Candidate
-        candidate_conf_threshold=9,
-
-        # Level 2: Problem
-        problem_conf_threshold=8,
-        problem_consistency_ratio=0.5,
-        problem_no_improve_rounds=2,
-
-        # Level 3: Global
+        consistency_ratio=0.75,
         global_active_ratio=0.1,
     )
-
-    # Check each level
-    if policy.should_stop_candidate(candidate):
-        candidate.stopped = True
 
     should_stop, reason = policy.should_stop_problem(pool, K)
     if should_stop:
         problem.early_stop = True
 
-    if policy.should_terminate_global(problems, iteration):
-        break  # Stop evolution
+    should_terminate, reason = policy.should_terminate_global(problems, iteration, T)
+    if should_terminate:
+        break
 """
 
-from typing import List, Dict, Any, Tuple, Optional
+from typing import List, Tuple
 from collections import Counter
-from dataclasses import dataclass, field
-
-from base.structures import Candidate
+from dataclasses import dataclass
 
 
 @dataclass
 class EarlyStopPolicy:
     """
-    Unified early stop policy with three levels.
-
-    Each level can be independently configured and disabled.
+    Simplified early stop policy with two mechanisms:
+    1. Per-problem consistency-based stopping
+    2. Global active ratio termination
     """
 
-    # =========================================================================
-    # Level 1: Candidate-level stopping
-    # =========================================================================
-    candidate_conf_threshold: float = 10.0  # Stop if confidence >= this
-    candidate_stop_on_none: bool = True     # Stop if verifier returns NONE
+    # Per-problem: consistency-based
+    consistency_ratio: float = 0.75   # Most common result_hash ratio threshold
+    min_rounds: int = 2               # Minimum rounds before early stop kicks in
 
-    # =========================================================================
-    # Level 2: Problem-level stopping
-    # =========================================================================
-    problem_enabled: bool = True
-    problem_conf_threshold: float = 8.0     # High confidence threshold (relaxed from 10)
-    problem_consistency_ratio: float = 0.5  # Ratio of consistent results needed (relaxed from 0.75)
-    problem_min_valid_ratio: float = 0.5    # Min ratio of valid candidates (K/2)
-    problem_no_improve_rounds: int = 0      # Stop if no improvement for N rounds (0 = disabled)
-
-    # =========================================================================
-    # Level 3: Global-level termination
-    # =========================================================================
-    global_active_ratio: float = 0.1        # Terminate if active < this ratio
-    global_no_improve_rounds: int = 0       # Terminate if global greedy no improve (0 = disabled)
-
-    # =========================================================================
-    # Internal state tracking
-    # =========================================================================
-    _problem_history: Dict[int, List[float]] = field(default_factory=dict)  # prob_idx -> greedy history
-    _global_history: List[float] = field(default_factory=list)  # global greedy history
+    # Global: active ratio
+    global_active_ratio: float = 0.1  # < 10% active → terminate
 
     def __post_init__(self):
         """Print configuration summary on initialization."""
         from utils.logger import get_progress_logger
         logger = get_progress_logger()
         logger.info("EarlyStopPolicy Configuration:")
-        logger.info(f"  Level 1 (Candidate): stop_on_none={self.candidate_stop_on_none}, conf_threshold={self.candidate_conf_threshold}")
-        logger.info(f"  Level 2 (Problem): enabled={self.problem_enabled}, conf={self.problem_conf_threshold}, consistency={self.problem_consistency_ratio}")
-        logger.info(f"  Level 3 (Global): active_ratio={self.global_active_ratio}, no_improve={self.global_no_improve_rounds}")
+        logger.info(f"  Per-problem: consistency_ratio={self.consistency_ratio}, min_rounds={self.min_rounds}")
+        logger.info(f"  Global: active_ratio={self.global_active_ratio}")
 
     # =========================================================================
-    # Level 1: Candidate-level checks
-    # =========================================================================
-
-    def should_stop_candidate(self, candidate: Candidate) -> Tuple[bool, str]:
-        """
-        Check if a candidate should stop being mutated.
-
-        A stopped candidate won't be selected as mutation base, but remains
-        in the pool for final selection.
-
-        Args:
-            candidate: Candidate dataclass with confidence, next_target, etc.
-
-        Returns:
-            (should_stop, reason)
-        """
-        # Check 1: NONE target (verifier thinks it's correct)
-        if self.candidate_stop_on_none:
-            next_target = candidate.next_target
-            if next_target == 'NONE':
-                return True, "verifier_none"
-
-        # Check 2: High confidence
-        conf = candidate.confidence
-        if conf >= self.candidate_conf_threshold:
-            return True, f"high_conf_{conf}"
-
-        return False, ""
-
-    def mark_stopped_candidates(self, candidates: List[Candidate]) -> int:
-        """
-        Mark candidates that should stop mutation.
-
-        Args:
-            candidates: List of candidates to check
-
-        Returns:
-            Number of candidates marked as stopped
-        """
-        count = 0
-        for cand in candidates:
-            if cand.stopped:
-                continue  # Already stopped
-
-            should_stop, reason = self.should_stop_candidate(cand)
-            if should_stop:
-                cand.stopped = True
-                cand.stop_reason = reason
-                count += 1
-
-        return count
-
-    # =========================================================================
-    # Level 2: Problem-level checks
+    # Mechanism 1: Per-problem consistency
     # =========================================================================
 
     def should_stop_problem(
         self,
         pool,  # Pool
         K: int,
-        prob_idx: int = -1,
     ) -> Tuple[bool, str]:
         """
-        Check if a problem should stop evolution.
+        Check if a problem should stop evolution based on result consistency.
 
-        More relaxed than the original strict conditions:
-        - High confidence threshold: 10 -> 8
-        - Consistency ratio: 75% -> 50%
-        - Added: no improvement detection
+        Looks at all candidates with a non-None result_hash (ignoring empty/error
+        candidates). If the most common hash accounts for >= consistency_ratio
+        of those candidates, the problem is considered converged.
+
+        Only triggers after min_rounds iterations (so candidates have been
+        mutated at least once).
 
         Args:
             pool: Pool with candidates
-            K: Target number of candidates
-            prob_idx: Problem index for history tracking
+            K: Target number of candidates per round
 
         Returns:
             (should_stop, reason)
         """
-        if not self.problem_enabled:
-            return False, "disabled"
+        # Need at least min_rounds of evolution
+        if pool.current_iter < self.min_rounds:
+            return False, f"iter={pool.current_iter} < min_rounds={self.min_rounds}"
 
-        valid_cands = pool.get_valid()
-
-        # Condition 1: Need enough valid candidates
-        min_valid = int(K * self.problem_min_valid_ratio)
-        if len(valid_cands) < min_valid:
-            return False, f"valid={len(valid_cands)} < min={min_valid}"
-
-        # Condition 2: High confidence candidates
-        high_conf_cands = [
-            c for c in valid_cands
-            if c.confidence >= self.problem_conf_threshold
-            and c.exec_info.get('has_result', False)
-        ]
-
-        min_high_conf = int(K * self.problem_consistency_ratio)
-        if len(high_conf_cands) < min_high_conf:
-            return False, f"high_conf={len(high_conf_cands)} < min={min_high_conf}"
-
-        # Condition 3: Result consistency among high-confidence candidates
+        # Collect result_hashes from candidates that have one
         result_hashes = [
             c.exec_info.get('result_hash')
-            for c in high_conf_cands
-            if c.exec_info.get('result_hash') is not None
+            for c in pool.candidates
+            if c.exec_info and c.exec_info.get('result_hash') is not None
         ]
 
         if not result_hashes:
@@ -206,70 +93,37 @@ class EarlyStopPolicy:
 
         counter = Counter(result_hashes)
         most_common_hash, consistent_count = counter.most_common(1)[0]
+        ratio = consistent_count / len(result_hashes)
 
-        min_consistent = int(K * self.problem_consistency_ratio)
-        if consistent_count < min_consistent:
-            return False, f"consistent={consistent_count} < min={min_consistent}"
+        if ratio >= self.consistency_ratio:
+            return True, f"consistency={ratio:.1%} (count={consistent_count}/{len(result_hashes)})"
 
-        # All conditions met
-        return True, f"conf>={self.problem_conf_threshold}:{len(high_conf_cands)}, consistent:{consistent_count}"
-
-    def check_problem_no_improvement(
-        self,
-        prob_idx: int,
-        current_greedy: float,
-    ) -> Tuple[bool, str]:
-        """
-        Check if problem has no improvement for N rounds.
-
-        Args:
-            prob_idx: Problem index
-            current_greedy: Current round's greedy accuracy
-
-        Returns:
-            (should_stop, reason)
-        """
-        if self.problem_no_improve_rounds <= 0:
-            return False, "disabled"
-
-        # Initialize history
-        if prob_idx not in self._problem_history:
-            self._problem_history[prob_idx] = []
-
-        history = self._problem_history[prob_idx]
-        history.append(current_greedy)
-
-        # Check if no improvement for N rounds
-        if len(history) > self.problem_no_improve_rounds:
-            recent = history[-self.problem_no_improve_rounds:]
-            if all(recent[i] >= recent[i+1] for i in range(len(recent)-1)):
-                # Non-increasing for N rounds
-                return True, f"no_improve_{self.problem_no_improve_rounds}_rounds"
-
-        return False, ""
+        return False, f"consistency={ratio:.1%} < {self.consistency_ratio:.1%}"
 
     # =========================================================================
-    # Level 3: Global-level checks
+    # Mechanism 2: Global termination
     # =========================================================================
 
     def should_terminate_global(
         self,
-        problems: List[Dict],
+        problems: List,
         iteration: int,
         T: int,
     ) -> Tuple[bool, str]:
         """
         Check if entire evolution should terminate.
 
+        Terminates when the fraction of active (non-stopped) problems
+        drops below global_active_ratio.
+
         Args:
-            problems: List of all problem dicts
+            problems: List of all Problem instances
             iteration: Current iteration
             T: Total iterations
 
         Returns:
             (should_terminate, reason)
         """
-        # Check 1: Active ratio
         n_total = len(problems)
         n_stopped = sum(1 for p in problems if p.early_stop)
         n_active = n_total - n_stopped
@@ -279,37 +133,3 @@ class EarlyStopPolicy:
             return True, f"active_ratio={active_ratio:.1%} < {self.global_active_ratio:.1%}"
 
         return False, ""
-
-    def check_global_no_improvement(
-        self,
-        current_greedy: float,
-    ) -> Tuple[bool, str]:
-        """
-        Check if global greedy accuracy has no improvement.
-
-        Args:
-            current_greedy: Current round's global greedy accuracy
-
-        Returns:
-            (should_terminate, reason)
-        """
-        if self.global_no_improve_rounds <= 0:
-            return False, "disabled"
-
-        self._global_history.append(current_greedy)
-
-        if len(self._global_history) > self.global_no_improve_rounds:
-            recent = self._global_history[-self.global_no_improve_rounds:]
-            if all(recent[i] >= recent[i+1] for i in range(len(recent)-1)):
-                return True, f"global_no_improve_{self.global_no_improve_rounds}_rounds"
-
-        return False, ""
-
-    # =========================================================================
-    # History management
-    # =========================================================================
-
-    def reset_history(self):
-        """Reset all history tracking (for new run)."""
-        self._problem_history.clear()
-        self._global_history.clear()

@@ -156,14 +156,16 @@ def _parse_json_data(data: Dict) -> Optional[Dict[str, Any]]:
     {
         "reasoning": "<step-by-step analysis>",
         "scores": {"alignment": 0-10, "schema": 0-10, "logic": 0-10, "completeness": 0-10},
+        "requirement_checklist": [{"requirement": "...", "status": "met|partial|missing", "evidence": "..."}],
+        "discrepancy_summary": "<semantic gap or 'none'>",
+        "root_causes": [{"clause": "WHERE", "cause": "..."}],
         "issues": "<specific issues found>",
-        "target": "<mutation target>" or ["TARGET1", "TARGET2"] (supports multiple),
-        "verification_sqls": [{"purpose": "...", "sql": "..."}] or null
+        "matches_reference_semantics": true,
+        "used_reference_signal": false,
+        "target": ["TARGET1", "TARGET2"]
     }
 
     CONFIDENCE = avg(alignment, schema, logic, completeness)
-
-    Returns result with confidence=-1 if parsing fails (for training data collection).
     """
     if not isinstance(data, dict):
         return None
@@ -178,6 +180,11 @@ def _parse_json_data(data: Dict) -> Optional[Dict[str, Any]]:
         'target': None,
         'targets': [],
         'verification_sqls': [],
+        'requirement_checklist': [],
+        'discrepancy_summary': '',
+        'root_causes': [],
+        'matches_reference_semantics': None,
+        'used_reference_signal': None,
     }
 
     try:
@@ -257,13 +264,6 @@ def _parse_json_data(data: Dict) -> Optional[Dict[str, Any]]:
         result['targets'] = []
         result['target'] = None
 
-    # Enforce consistency: NONE target requires all scores >= 8 (matches prompt rule)
-    if (result['target'] == 'NONE' and
-        result['confidence'] >= 0 and
-        not all(result[k] >= 8 for k in ['alignment', 'schema', 'logic', 'completeness'])):
-        result['target'] = 'GENERAL'
-        result['targets'] = ['GENERAL']
-
     # Extract issues (optional)
     issues = data.get('issues')
     if issues and str(issues).lower() != 'none':
@@ -273,6 +273,40 @@ def _parse_json_data(data: Dict) -> Optional[Dict[str, Any]]:
     reasoning = data.get('reasoning')
     if reasoning:
         result['reasoning'] = str(reasoning)[:2000]  # Keep more for aggregation
+
+    # Extract richer diagnosis fields
+    discrepancy_summary = data.get('discrepancy_summary')
+    if discrepancy_summary and str(discrepancy_summary).strip().lower() != 'none':
+        result['discrepancy_summary'] = str(discrepancy_summary).strip()[:1000]
+
+    result['root_causes'] = _normalize_root_causes(data.get('root_causes'))
+    result['requirement_checklist'] = _normalize_requirement_checklist(data.get('requirement_checklist'))
+    result['matches_reference_semantics'] = _normalize_bool(data.get('matches_reference_semantics'))
+    result['used_reference_signal'] = _normalize_bool(data.get('used_reference_signal'))
+
+    # Conservative fallback: if discrepancy/root causes were omitted, infer mismatch from scores.
+    if result['matches_reference_semantics'] is None:
+        result['matches_reference_semantics'] = all(
+            result.get(k, 0) >= 8 for k in ['alignment', 'schema', 'logic', 'completeness']
+        )
+
+    # Enforce consistency: NONE target is allowed only when semantics match.
+    if result['target'] == 'NONE' and not result['matches_reference_semantics']:
+        result['target'] = 'GENERAL'
+        result['targets'] = ['GENERAL']
+
+    # If semantics are wrong but target is NONE or missing, force a general repair target.
+    if not result['matches_reference_semantics'] and (result['target'] is None or result['target'] == 'NONE'):
+        result['target'] = 'GENERAL'
+        result['targets'] = ['GENERAL']
+
+    # If mismatch exists but no structured diagnosis was provided, mark parse failure conservatively.
+    if (not result['matches_reference_semantics']
+        and not result['discrepancy_summary']
+        and not result['root_causes']):
+        result['confidence'] = -1.0
+        result['parse_error'] = result.get('parse_error', '') + "; Missing discrepancy/root_causes for mismatch"
+        result['issues'] = result['issues'] or 'Parse failed'
 
     # Extract verification SQLs (for multi-hop reasoning)
     verification_sqls = data.get('verification_sqls', None)
@@ -299,6 +333,62 @@ def _normalize_target(target: str) -> str:
     elif target in ("ORDER", "ORDERBY", "ORDER BY"):
         return "ORDER_BY"
     return target
+
+
+def _normalize_bool(value: Any) -> Optional[bool]:
+    """Normalize JSON-ish bool values."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "yes", "1"}:
+            return True
+        if lowered in {"false", "no", "0"}:
+            return False
+    return None
+
+
+def _normalize_root_causes(value: Any) -> List[Dict[str, str]]:
+    """Normalize root_causes payload."""
+    if not isinstance(value, list):
+        return []
+
+    normalized = []
+    for item in value:
+        if isinstance(item, dict):
+            clause = _normalize_target(str(item.get('clause', '')).upper())
+            cause = str(item.get('cause', '')).strip()
+            if clause in MUTATION_TARGETS and clause != "NONE" and cause:
+                normalized.append({'clause': clause, 'cause': cause[:500]})
+        elif isinstance(item, str):
+            text = item.strip()
+            if text:
+                normalized.append({'clause': 'GENERAL', 'cause': text[:500]})
+    return normalized[:6]
+
+
+def _normalize_requirement_checklist(value: Any) -> List[Dict[str, str]]:
+    """Normalize requirement checklist payload."""
+    if not isinstance(value, list):
+        return []
+
+    normalized = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        requirement = str(item.get('requirement', '')).strip()
+        status = str(item.get('status', '')).strip().lower()
+        evidence = str(item.get('evidence', '')).strip()
+        if not requirement:
+            continue
+        if status not in {'met', 'partial', 'missing'}:
+            status = 'partial'
+        normalized.append({
+            'requirement': requirement[:300],
+            'status': status,
+            'evidence': evidence[:500],
+        })
+    return normalized[:12]
 
 
 def parse_score_and_target(response: str) -> Dict[str, Any]:
@@ -335,7 +425,13 @@ def parse_score_and_target(response: str) -> Dict[str, Any]:
         'confidence': 0,
         'issues': 'Parse failed',
         'reasoning': '',
-        'target': None
+        'target': None,
+        'targets': [],
+        'requirement_checklist': [],
+        'discrepancy_summary': '',
+        'root_causes': [],
+        'matches_reference_semantics': False,
+        'used_reference_signal': False,
     }
 
     # Try to parse JSON format
@@ -454,7 +550,7 @@ def get_exec_status_string(exec_info: Dict[str, Any]) -> str:
 
 
 # =============================================================================
-# ADAPTIVE PARSING (for LineageEvolveAdaptive)
+# ADAPTIVE PARSING (for co-evolve experience mode)
 # =============================================================================
 
 def parse_group_strategy(response: str, num_groups: int, max_auxiliary: int = 2) -> Dict[str, Any]:

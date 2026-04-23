@@ -11,13 +11,17 @@ Router functions are in memory/router.py.
 
 from typing import List, Dict, Any, Optional
 
-from vllm import SamplingParams
 from utils.parser.llm import (
     parse_score_and_target,
     get_exec_status_string,
 )
 
-from prompt.critic import SCORE_AND_TARGET_TEMPLATE, MUTATION_TARGETS, MUTATION_INSTRUCTIONS
+from prompt.critic import (
+    SCORE_AND_TARGET_TEMPLATE_NO_GT,
+    SCORE_AND_TARGET_TEMPLATE_WITH_GT,
+    MUTATION_TARGETS,
+    MUTATION_INSTRUCTIONS,
+)
 from prompt.inference import GENERATION_INSTRUCTIONS
 
 
@@ -29,7 +33,8 @@ def critic_prompt(
     question: str,
     sql: str,
     exec_status: str = "Not executed",
-    available_targets: list = None
+    available_targets: list = None,
+    gold_sql: Optional[str] = None,
 ) -> str:
     """
     Build combined prompt for scoring AND target selection (one vLLM call).
@@ -53,12 +58,20 @@ def critic_prompt(
         clean_question = clean_question[:-len(suffix)].rstrip()
 
     targets_list = "\n".join([f"- {t}: {MUTATION_INSTRUCTIONS.get(t, '')}" for t in available_targets])
+    if gold_sql:
+        return SCORE_AND_TARGET_TEMPLATE_WITH_GT.format(
+            question=clean_question,
+            sql=sql,
+            exec_status=exec_status,
+            targets_list=targets_list,
+            gold_sql=gold_sql,
+        )
 
-    return SCORE_AND_TARGET_TEMPLATE.format(
+    return SCORE_AND_TARGET_TEMPLATE_NO_GT.format(
         question=clean_question,
         sql=sql,
         exec_status=exec_status,
-        targets_list=targets_list
+        targets_list=targets_list,
     )
 
 # =============================================================================
@@ -84,6 +97,7 @@ def critic(
     critic_logger = None,
     llm_logger = None,
     iteration: int = 0,
+    use_gold_answer_for_teacher: bool = False,
 ) -> int:
     """
     Score ALL candidates and select mutation targets.
@@ -153,7 +167,8 @@ def critic(
             prompt = critic_prompt(
                 question=problem.prompt,
                 sql=sql,
-                exec_status=exec_status
+                exec_status=exec_status,
+                gold_sql=problem.gold_sql if use_gold_answer_for_teacher else None,
             )
             all_prompts.append(render_prompt_fn(prompt, phase="critic"))
             prompt_to_idx.append((prob_idx, cand_idx))
@@ -168,17 +183,11 @@ def critic(
         if logger:
             logger.detail(f"Scoring {total_unscored} candidates via critic...")
 
-        sampling_params = SamplingParams(
-            n=1,
-            temperature=verifier_temperature,
-            max_tokens=verifier_max_tokens
+        from base.llm_exec import execute_with_critic_config
+        outputs = execute_with_critic_config(
+            critic_llm, all_prompts, verifier_temperature, verifier_max_tokens,
+            time_logger=time_logger, phase='vllm_scoring'
         )
-
-        if time_logger:
-            time_logger.start('vllm_scoring')
-        outputs = critic_llm.generate(all_prompts, sampling_params)
-        if time_logger:
-            time_logger.stop('vllm_scoring', {'num_prompts': len(all_prompts)})
 
         # Log LLM call
         if llm_logger:
@@ -217,8 +226,14 @@ def critic(
             else:
                 cand.next_target = parsed['target']
 
+            cand.targets = parsed.get('targets', [])
             cand.issues = parsed.get('issues', '')
             cand.reasoning = parsed.get('reasoning', '')
+            cand.discrepancy_summary = parsed.get('discrepancy_summary', '')
+            cand.root_causes = parsed.get('root_causes', [])
+            cand.requirement_checklist = parsed.get('requirement_checklist', [])
+            cand.matches_reference_semantics = parsed.get('matches_reference_semantics')
+            cand.used_reference_signal = parsed.get('used_reference_signal')
             cand.verifier_raw_response = response
 
     else:

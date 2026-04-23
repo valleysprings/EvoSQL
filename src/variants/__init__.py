@@ -1,17 +1,17 @@
 """
-Self-Evolve Variants.
+Multi-turn Evolve Variants.
 
 Two main approaches:
 
-1. IterationEvolve:
+1. SelfEvolve:
    - Markovian per-round aggregation
    - Selection based on execution results (random or exec-first)
    - No LLM-based scoring
 
-2. LineageEvolve:
+2. CoEvolve:
    - LLM critic for confidence scoring (0-10 scale)
    - Target-directed mutation (SELECT, WHERE, JOIN, etc.)
-   - Full candidate lineage tracking with scores
+   - Full candidate history tracking with scores
    - Early stopping for high-confidence consistent results
    - Optional experience mode (use_experience=True):
      * Critic-guided adaptive generation (auxiliary vs solution per group)
@@ -24,10 +24,10 @@ Pool Integration:
 - Evaluation at time t only sees candidates with created_iter <= t
 """
 
-from .iteration_evolve import IterationEvolve
-from .lineage_evolve import LineageEvolve
+from .self_evolve import SelfEvolve
+from .co_evolve import CoEvolve
 
 __all__ = [
-    'IterationEvolve',
-    'LineageEvolve',
+    'SelfEvolve',
+    'CoEvolve',
 ]

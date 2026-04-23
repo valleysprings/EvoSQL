@@ -1,131 +1,83 @@
+# Variant Overview
 
-# Descriptions for iteration / lineage variants in $TTS^2$
+This directory contains the two canonical multi-turn variants:
 
-## Workflow
+- `self-evolve`
+- `co-evolve`
 
-### Iteration Algorithm
+Legacy names such as `iteration` and `lineage` are not supported.
 
-```
-Round 0: Generate K candidates with elicit prompt
-         Execute all SQL against database
-         Add to pool (deduplication by normalized SQL)
+## Self-Evolve
 
-Round 1+: Select M candidates from pool (exec_first or random)
-          Build aggregation prompt (with/without exec info)
-          Generate K new candidates
-          Execute and add to pool
+`self-evolve` is the generator-only refinement path.
 
-Final: Select best candidate from pool (by execution validity)
-```
+Workflow:
 
-Key Features:
-- Markovian aggregation (no LLM scoring)
-- Selection strategies: `exec_first` (prefer valid results) or `random`
-- Prompt styles: `exec` (with execution info) or `rsa` (SQL only)
-- Full history pool or Markovian (last round only)
+```text
+Round 0: generate K candidates
+         execute all SQL
+         add candidates to the pool
 
-### Lineage Algorithm
+Round 1+: select M pool candidates
+          build the next prompt
+          generate refined SQL
+          execute and add back to the pool
 
-```
-Round 0: Generate K candidates with decomposition prompt
-         Extract skeleton from majority consensus
-         Check consistency → Route decision
-
-Router:  if consistent → Skip mutation
-         else → Enter mutation loop
-
-Round 1+: Detector identifies mutation target (SELECT/JOIN/WHERE/GROUP/...)
-          Controlled mutation based on target
-          LLM verifier scoring (0-10)
-          Select by confidence using softmax (linear annealing)
-
-Final: Majority voting on final candidates
+Final: pick the best executable candidate
 ```
 
-### Lineage with Experience Mode (`--use-experience`)
+Key points:
 
-```
-Round 0: Pre-evaluate difficulty → Decide auxiliary groups
-         Generate K candidates (some groups generate auxiliary SQL)
-         Execute all SQLs
-         Store: Solutions → pool.candidates, Auxiliary → pool.experience
+- no LLM critic in the loop
+- selection strategy is `random` for `no_exec` and `exec_first` for `exec`
+- prompt styles are `no_exec` and `exec`
 
-Round 1+: Parallel Score + Decide (single vLLM call)
-          - Score all candidates + experience (usefulness)
-          - Decide next round strategy (which groups generate auxiliary)
-          Softmax sampling (candidates) + Top-K (experience)
-          Mutation with accumulated experience context
+## Co-Evolve
 
-Final: Greedy top-M selection (Best-of-N to be implemented)
+`co-evolve` is the critic-guided refinement path.
 
-Key Features:
-- Critic FIRST evaluates difficulty and decides generation strategy
-- Experience accumulates across rounds and distributes to all groups
-- Parallel Score + Decide reduces vLLM calls
-- Temporal decay (gamma^Δt) + Consistency bonus for scoring
-- Linear annealing for exploration-exploitation tradeoff
-```
+Workflow:
 
-## Selection Scheme
+```text
+Round 0: generate K candidates
+         run critic diagnosis and routing
 
+Round 1+: select mutation bases
+          build diagnosis-aware prompts
+          generate revised SQL
+          execute and score
 
-
-```python
-# 1. Temporal Decay
-decayed_score = score × gamma^(current_iter - timestamp)
-
-# 2. Consistency Bonus
-bonus = weight × 10 × (count_same_result / total_valid)
-# Max bonus = 0.6 × 10 × 1.0 = +5 points
-
-# 3. Final Confidence
-final_confidence = mean(decayed_scores) + consistency_bonus
-
-# 4. Softmax Annealing (Exploration → Exploitation)
-decay_factor = 10.0 → 2.5  (linear)
-prob_i = exp((conf_i + 0.1) / decay_factor) / Σ exp(...)
+Final: choose the strongest candidate after critic-guided refinement
 ```
 
-## Early Stopping (3-Level)
+Key points:
 
-| Level | Trigger | Action |
-|-------|---------|--------|
-| **Level 1: Candidate** | confidence ≥ 10 or target=NONE | Stop mutation (keep in pool) |
-| **Level 2: Problem** | High-conf ≥ 50% and consistent ≥ 50% | Stop this problem |
-| **Level 3: Global** | Active problems < 10% | Terminate evolution |
+- uses critic diagnosis and structured repair targets
+- can run with experience mode via `--use-experience`
+- training mode may use env-only or gold-assisted teacher context
 
-## Parameters
+## Core Arguments
 
-### Core Parameters
+| Argument | Meaning | Typical values |
+|----------|---------|----------------|
+| `--method` | Variant name | `self-evolve`, `co-evolve` |
+| `--prompt-style` | Self-evolve prompt style | `no_exec`, `exec` |
+| `--K` | Rollouts per round | `8`, `16` |
+| `--M` | Mutation bases / aggregate samples | `1`, `4`, `16` |
+| `--T` | Number of rounds | `5` |
 
-| Parameter | Description | Default |
-|-----------|-------------|---------|
-| `--model` | Generator model path | (required) |
-| `--critic-model` | Separate critic model | None |
-| `--dataset` | spider-dev / spider-test / bird / synsql | spider-dev |
-| `--method` | iteration / lineage | lineage |
-| `--output` | Output directory | (required) |
-
-### Self-Evolve Parameters
-
-| Parameter | Description | Default |
-|-----------|-------------|---------|
-| `--K` | Rollouts per iteration | 8 |
-| `--M` | Samples for aggregation | 4 |
-| `--M-list` | Multi-M mode ("1,2,4") | None |
-| `--T` | Total iterations | 5 |
-| `--temperature` | Sampling temperature | 1.0 |
-| `--gamma` | Temporal decay factor | 0.9 |
-| `--consistency-weight` | Consistency bonus weight | 0.6 |
-
-### Shell Script Parameters
-
-Use `VERSION=lineage` or `VERSION=adaptive` (maps to `--method lineage --use-experience`) to switch methods:
+## Shell Usage
 
 ```bash
-# Standard Lineage
-VERSION=lineage bash sh/multi_turn/standard/bird/origin/qwen3-4b.sh
+# self-evolve without execution evidence in the prompt
+VERSION=self-evolve PROMPT_STYLE=no_exec bash sh/multi_turn/self-evolve/bird_full.sh
 
-# Lineage with experience mode
-VERSION=adaptive bash sh/multi_turn/standard/bird/origin/qwen3-4b.sh
+# self-evolve with execution evidence
+VERSION=self-evolve PROMPT_STYLE=exec bash sh/multi_turn/self-evolve/bird_full.sh
+
+# co-evolve
+VERSION=co-evolve bash sh/multi_turn/co-evolve/bird_full.sh
+
+# co-evolve with experience mode
+VERSION=adaptive bash sh/multi_turn/co-evolve/bird_full.sh
 ```

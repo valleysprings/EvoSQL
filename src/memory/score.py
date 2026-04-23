@@ -223,3 +223,30 @@ def update_candidate_scores(
             kappa=ucb_kappa,
         )
 
+
+# =============================================================================
+# Experience Scoring (for adaptive mode)
+# =============================================================================
+
+def update_experience_scores(
+    experience_list: List[Dict],
+    score_results: List[Dict],
+) -> int:
+    """
+    Update experience scores from LLM scoring results.
+
+    Args:
+        experience_list: List of experience dicts to update
+        score_results: List of dicts with 'id' and 'usefulness' keys
+
+    Returns:
+        Number of experience items scored
+    """
+    total_scored = 0
+    for score_info in score_results:
+        exp_id = score_info.get('id', 0) - 1  # 1-indexed to 0-indexed
+        if 0 <= exp_id < len(experience_list):
+            experience_list[exp_id]['score'] = score_info.get('usefulness', 5)
+            total_scored += 1
+    return total_scored
+

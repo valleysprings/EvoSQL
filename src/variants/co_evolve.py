@@ -1,0 +1,715 @@
+"""
+Co-Evolve (Critic-Guided Evolution).
+
+Unified evolution approach with LLM-based scoring and target-directed mutation.
+Optionally enables experience accumulation and adaptive routing via use_experience flag.
+
+Key Architecture:
+- Two unified operators:
+  1. Execute: Generate → SQL extraction → Execute → Add to pool
+  2. Critic: LLM scoring + mutation target selection (one vLLM call)
+
+Flow (base co-evolve):
+- Round 0: Elicit → Execute → Critic
+- Round 1+: Mutate (using targets from previous round) → Execute → Critic
+
+Flow (with use_experience=True):
+- Round 0: Router (pre-eval) → Generate (solutions + auxiliary) → Execute → Critic → Score experience → Decide
+- Round 1+: Generate (mutations + auxiliary per strategy) → Execute → Critic → Score experience → Decide
+"""
+
+import os
+import sys
+import yaml
+import random
+from typing import List, Dict, Optional
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../..'))
+
+from prompt.inference import build_elicit_prompt
+from base import critic, generator
+from base.router import critic_router, critic_experience
+from memory.pool import Pool
+from memory.selection import softmax_sampling
+from base.code_exec import execute_to_pool
+from base.early_stop import EarlyStopPolicy
+from utils.parser.llm import extract_sql_from_response
+
+
+def _load_config():
+    """Load configuration from evolve_config.yaml."""
+    config_path = os.path.join(os.path.dirname(__file__), '../config/evolve_config.yaml')
+    if os.path.exists(config_path):
+        with open(config_path, 'r') as f:
+            return yaml.safe_load(f)
+    return {}
+
+
+_CONFIG = _load_config()
+
+
+class CoEvolve:
+    """
+    Critic-guided Co-Evolve with LLM teacher scoring.
+
+    When use_experience=True, enables adaptive features:
+    - Router-based difficulty assessment and strategy routing
+    - Auxiliary SQL generation for experience accumulation
+    - Experience scoring and distribution across rounds
+    """
+
+    def __init__(
+        self,
+        args,
+        logger,
+        time_logger,
+        limit_prefix: str = "",
+        model_tag: str = "",
+        method_tag: str = "co-evolve",
+    ):
+        """
+        Initialize CoEvolve from args object.
+
+        Args:
+            args: Parsed command-line arguments
+            logger: Progress logger
+            time_logger: Time logger
+            limit_prefix: Prefix for limit (e.g., "limit10")
+            model_tag: Model tag for logging
+            method_tag: Method tag (default "co-evolve")
+        """
+        # Model
+        self.model_name = args.model
+        self.tp_size = args.tp_size
+        self.dtype = args.dtype
+        self.seed = args.seed
+
+        # Dual model support
+        self.critic_model_name = getattr(args, 'critic_model', None)
+        self.critic_tp_size = 1
+        self.use_dual_model = self.critic_model_name is not None and self.critic_model_name != self.model_name
+        self.critic_llm = None
+
+        # Verifier settings
+        self.use_verifier = args.use_verifier
+        self.verifier_temperature = args.verifier_temperature
+        self.verifier_max_tokens = args.verifier_max_tokens
+
+        # Consistency check
+        self.consistency_threshold = getattr(args, 'consistency_threshold', 0.8)
+        self.valid_ratio_threshold = getattr(args, 'valid_ratio_threshold', 0.5)
+        self.skip_evolve_if_consistent = getattr(args, 'skip_evolve_if_consistent', False)
+
+        # Evolution strategy
+        self.force_evolve = args.force_evolve
+        self.none_supplement_ratio = args.none_supplement_ratio
+        self.max_candidates_per_target = args.max_candidates_per_target
+
+        # Score computation
+        self.gamma = args.gamma
+        self.consistency_weight = args.consistency_weight
+        self.ucb_kappa = args.ucb_kappa
+        self.consistency_conf_threshold = args.consistency_conf_threshold
+        self.min_active_ratio = args.min_active_ratio
+
+        # Selection (softmax sampling)
+        self.use_linear_decay = args.use_linear_decay
+        self.temperature_start = args.temperature_start
+        self.temperature_end = args.temperature_end
+        self.temperature_default = args.temperature_default
+        self.score_offset = args.score_offset
+
+        # Experience mode
+        self.use_experience = getattr(args, 'use_experience', False)
+        self.experience_top_k = getattr(args, 'experience_top_k', 3)
+        self.training = getattr(args, 'training', False)
+        self.use_gold_answer_for_teacher = getattr(args, 'use_gold_answer_for_teacher', False)
+
+        # Verification SQL
+        self.use_verification = getattr(args, 'use_verification', False)
+        self.verification_top_k = getattr(args, 'verification_top_k', 3)
+        self.verification_temperature = getattr(args, 'verification_temperature', 0.6)
+
+        # Logging
+        self.logger = logger
+        self.time_logger = time_logger
+
+        # Execution
+        self.num_workers = args.num_workers
+        self.sql_timeout = args.sql_timeout
+
+        # Output / metadata
+        self.verbose = args.verbose
+        self.eval_base = "eval_tmp"
+        self.limit_prefix = limit_prefix
+        self.method_tag = method_tag
+        self.dataset = args.dataset
+        self.model_tag = model_tag
+        self.variant = model_tag
+
+        # Debug
+        self.debug = args.debug
+        self.debug_config = {}
+        self.m_suffix = ""  # Will be set by grid_eval for multi-M experiments
+
+        # Early stop policy
+        self.early_stop_policy = EarlyStopPolicy(
+            consistency_ratio=0.75,
+            min_rounds=2,
+            global_active_ratio=self.min_active_ratio,
+        )
+
+    def setup(self):
+        """Initialize model(s) and tokenizer(s)."""
+        from transformers import AutoTokenizer
+        from config import create_llm
+
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            self.model_name,
+            trust_remote_code=True,
+            local_files_only=True
+        )
+
+        # Log directory for all debug loggers
+        if self.method_tag == "single_turn":
+            base_log_dir = os.path.join('logs', 'single_turn', self.limit_prefix, self.dataset, self.model_tag)
+        else:
+            base_log_dir = os.path.join('logs', 'multi_turn', self.limit_prefix, self.method_tag, self.dataset, self.model_tag)
+
+        from utils.logger.execution import ExecutionLogger
+        self.critic_logger = ExecutionLogger(
+            log_dir=os.path.join(base_log_dir, 'execution') if self.debug else None,
+            enabled=self.debug,
+            model_tag=self.model_tag,
+        )
+
+        from utils.logger.llm import LLMLogger
+        self.llm_logger = LLMLogger(
+            log_dir=os.path.join(base_log_dir, 'llm') if self.debug else None,
+            model_tag=self.model_tag,
+            enabled=self.debug,
+        )
+
+        self.logger.info(f"Loading generator model: {self.model_name}")
+        import torch
+        n_gpus = torch.cuda.device_count()
+        self.logger.info(f"Detected {n_gpus} GPUs")
+
+        if self.use_dual_model:
+            self.llm = create_llm(
+                model_name=self.model_name,
+                tp_size=self.tp_size,
+                dtype=self.dtype,
+                seed=self.seed,
+                gpu_memory_utilization=0.45,
+            )
+            self.logger.info(f"Loading critic model: {self.critic_model_name}")
+            self.critic_llm = create_llm(
+                model_name=self.critic_model_name,
+                tp_size=self.critic_tp_size,
+                dtype=self.dtype,
+                seed=self.seed,
+                gpu_memory_utilization=0.45,
+            )
+        else:
+            self.llm = create_llm(
+                model_name=self.model_name,
+                tp_size=self.tp_size,
+                dtype=self.dtype,
+                seed=self.seed
+            )
+            self.critic_llm = self.llm
+
+        # Create render_prompt function
+        from base.llm_exec import render_prompt as _render_prompt
+        self.render_prompt = lambda p, phase="aggregate": _render_prompt(p, phase)
+
+    def select_candidates(self, candidates: List[Dict], M: int, **kwargs) -> List[List[Dict]]:
+        """
+        Select candidates using softmax sampling over UCB scores (Eq. 10).
+
+        UCB scores already incorporate utility (Eq. 7) and exploration (Eq. 9),
+        so no separate consistency_bonuses are needed.
+
+        Returns:
+            List of groups, each containing M selected candidates
+        """
+        num_groups = kwargs.get('num_groups', 1)
+        iteration = kwargs.get('iteration', 0)
+        T = kwargs.get('T', 5)
+        seed = kwargs.get('seed', self.seed)
+
+        groups = softmax_sampling(
+            candidates,
+            num_groups=num_groups,
+            M=M,
+            iteration=iteration,
+            T=T,
+            seed=seed,
+            use_linear_decay=self.use_linear_decay,
+            temperature_start=self.temperature_start,
+            temperature_end=self.temperature_end,
+            temperature_default=self.temperature_default,
+            score_offset=self.score_offset,
+        )
+
+        return groups
+
+    # =========================================================================
+    # Experience Mode Methods (only active when use_experience=True)
+    # =========================================================================
+
+    def _execute_and_store_auxiliary(
+        self,
+        problem,
+        prob_idx: int,
+        aux_sqls: List[Dict],
+        iteration: int,
+    ):
+        """Execute auxiliary SQLs and store results in experience pool."""
+        from utils.eval.sql_execution import execute_sql_check
+
+        db_path = problem.db_path
+        if not db_path or not aux_sqls:
+            return
+
+        pool = problem.pool
+        for aux in aux_sqls:
+            sql = aux.get('sql', '')
+            if not sql:
+                continue
+
+            try:
+                exec_result = execute_sql_check(
+                    db_path=db_path,
+                    sql=sql,
+                    timeout=10,
+                    problem_idx=prob_idx,
+                    db_id=problem.db_id,
+                    iteration=iteration,
+                    source='auxiliary',
+                )
+                exp = {
+                    'purpose': aux.get('purpose', 'check'),
+                    'description': aux.get('description', ''),
+                    'sql': sql,
+                    'result': exec_result.get('result', []),
+                    'error': exec_result.get('error_msg', None),
+                }
+            except Exception as e:
+                exp = {
+                    'purpose': aux.get('purpose', 'check'),
+                    'description': aux.get('description', ''),
+                    'sql': sql,
+                    'result': None,
+                    'error': str(e),
+                }
+
+            pool.add_experience(exp, iteration, deduplicate=True)
+
+    def run_iteration(
+        self,
+        problems,
+        K: int,
+        M: int,
+        temperature: float,
+        max_tokens: int,
+        iteration: int,
+        **kwargs
+    ):
+        """Run single evolution iteration (handles both lineage and experience modes)."""
+        T = kwargs.get('T', 5)
+        seed = kwargs.get('seed', self.seed) + iteration
+        random.seed(seed)
+        num_groups = K // M
+
+        # Initialize pools
+        for problem in problems:
+            if problem.pool is None:
+                problem.pool = Pool()
+            if self.use_experience and problem._next_round_strategy is None:
+                pass  # Already None by default
+
+        # Reset execution logger for this iteration
+        if self.debug:
+            self.critic_logger.reset(suffix=f"{self.m_suffix}_round{iteration}")
+            self.llm_logger.reset(suffix=self.m_suffix)
+
+        n_stopped = sum(1 for p in problems if p.early_stop)
+        if n_stopped > 0 and iteration > 0:
+            self.logger.info(f"[Early Stop] {n_stopped}/{len(problems)} already stopped")
+
+        self.logger.section(f"Iteration {iteration}/{T-1}")
+
+        # ===== Generator Phase =====
+        if iteration == 0:
+            self.logger.info(f"=== Round 0: Elicit ===")
+
+            # Pre-evaluate for experience mode
+            if self.use_experience:
+                max_auxiliary = min(2, num_groups // 2) if num_groups > 1 else 0
+                strategies = critic_router(
+                    problems=problems, num_groups=num_groups, max_auxiliary=max_auxiliary,
+                    render_prompt_fn=self.render_prompt, critic_llm=self.critic_llm,
+                    temperature=self.verifier_temperature, iteration=None, logger=self.logger,
+                )
+
+            # Generate solutions
+            for prob_idx, problem in enumerate(problems):
+                if self.use_experience:
+                    strategy = strategies.get(prob_idx, {})
+                    aux_group_indices = strategy.get('auxiliary_groups', [])
+                    aux_types = strategy.get('auxiliary_types', {})
+                    suggestions = strategy.get('suggestions', [])
+                    n_aux_groups = len(aux_group_indices)
+                    n_sol_groups = num_groups - n_aux_groups
+                    n_solutions = n_sol_groups * M
+
+                    if n_solutions > 0:
+                        from base.llm_exec import render_prompt, execute_with_generation_config
+                        prompt = render_prompt(build_elicit_prompt(problem.prompt), phase="elicit")
+                        outputs = execute_with_generation_config(
+                            self.llm, [prompt], n=n_solutions, temperature=temperature, max_tokens=max_tokens,
+                            time_logger=self.time_logger, phase='vllm_elicit',
+                            extra_metadata={'n_solutions': n_solutions, 'iteration': iteration}
+                        )
+                        responses = [[o.text for o in outputs[0].outputs]]
+                        execute_to_pool(
+                            problems=[problem], responses_or_outputs=responses, source='elicit',
+                            iteration=iteration, sql_timeout=self.sql_timeout,
+                            num_workers=self.num_workers, exec_logger=self.critic_logger,
+                        )
+
+                    # Generate auxiliary SQLs
+                    for group_idx in aux_group_indices:
+                        aux_type = aux_types.get(group_idx, 'value_check')
+                        aux_sqls = generator.generate_auxiliary_sqls(
+                            problem=problem, n_aux=M, aux_type=aux_type, suggestions=suggestions,
+                            render_prompt_fn=self.render_prompt, llm=self.critic_llm,
+                            temperature=self.verifier_temperature, logger=self.logger,
+                        )
+                        self._execute_and_store_auxiliary(problem, prob_idx, aux_sqls, iteration)
+                else:
+                    # Base co-evolve: simple elicit
+                    pass  # Will be handled in batch below
+
+            # Batch generation for base co-evolve mode
+            if not self.use_experience:
+                prompts = [self.render_prompt(build_elicit_prompt(p.prompt), phase="elicit") for p in problems]
+
+                from base.llm_exec import execute_with_generation_config
+                outputs = execute_with_generation_config(
+                    self.llm, prompts, n=K, temperature=temperature, max_tokens=max_tokens,
+                    time_logger=self.time_logger, phase='vllm_elicit',
+                    extra_metadata={'K': K, 'iteration': iteration},
+                    llm_logger=self.llm_logger, llm_phase="elicit", iteration=iteration,
+                    problem_indices=list(range(len(problems)))
+                )
+                responses = [[o.text for o in out.outputs] for out in outputs]
+                execute_to_pool(
+                    problems=problems, responses_or_outputs=responses, source="elicit",
+                    iteration=iteration, sql_timeout=self.sql_timeout,
+                    num_workers=self.num_workers, exec_logger=self.critic_logger,
+                )
+        else:
+                self.logger.info(f"=== Round {iteration}: Mutation ===")
+
+                # Build mutation prompts (unified for base and experience modes)
+                prompts = []
+                metadata = []
+                auxiliary_tasks = [] if self.use_experience else None
+
+                for prob_idx, problem in enumerate(problems):
+                    if self.skip_evolve_if_consistent and problem.is_consistent:
+                        continue
+
+                    pool = problem.pool
+                    if pool.size == 0 or (self.use_experience and pool.early_stopped):
+                        continue
+
+                    # Early stop check
+                    should_skip, skip_reason = self.early_stop_policy.should_stop_problem(pool, K)
+                    if should_skip:
+                        problem.early_stop = True
+                        problem.early_stop_reason = skip_reason
+                        pool.mark_early_stop(iteration, skip_reason)
+                        continue
+
+                    if not [c for c in pool.candidates if c.score_count > 0]:
+                        continue
+
+                    # Get strategy for experience mode
+                    aux_groups = set()
+                    aux_types = {}
+                    suggestions = []
+                    if self.use_experience:
+                        strategy = problem._next_round_strategy or {}
+                        aux_groups = set(strategy.get('auxiliary_groups', []))
+                        aux_types = strategy.get('auxiliary_types', {})
+                        suggestions = strategy.get('suggestions', [])
+
+                    # Select candidate groups
+                    groups = self.select_candidates(
+                        pool.candidates, M=M, num_groups=num_groups,
+                        iteration=iteration, T=T, seed=self.seed,
+                    )
+
+                    # Get experience for adaptive mode
+                    experience = pool.get_distributed_experience(iteration, top_k=self.experience_top_k) if self.use_experience else None
+
+                    for group_idx, selected_cands in enumerate(groups):
+                        if not selected_cands:
+                            continue
+
+                        # Handle auxiliary groups in experience mode
+                        if self.use_experience and group_idx in aux_groups:
+                            auxiliary_tasks.append({
+                                'problem': problem, 'prob_idx': prob_idx, 'n_aux': M,
+                                'aux_type': aux_types.get(group_idx, 'value_check'),
+                                'suggestions': suggestions, 'iteration': iteration,
+                            })
+                        else:
+                            # Build mutation prompt
+                            method = "adaptive" if self.use_experience else "co-evolve"
+                            prompt = generator.build_aggregated_prompt(
+                                problem=problem, candidates=selected_cands,
+                                render_prompt_fn=self.render_prompt,
+                                method=method, experience=experience,
+                            )
+                            prompts.append(prompt)
+                            metadata.append({
+                                'prob_idx': prob_idx, 'base_cands': selected_cands,
+                                'group_idx': group_idx, 'n_candidates': len(selected_cands),
+                            })
+
+                # Generate auxiliary SQLs for experience mode
+                if auxiliary_tasks:
+                    self.logger.info(f"[Auxiliary] Generating {len(auxiliary_tasks)} auxiliary SQL batches")
+                    for task in auxiliary_tasks:
+                        aux_sqls = generator.generate_auxiliary_sqls(
+                            problem=task['problem'], n_aux=task['n_aux'],
+                            aux_type=task['aux_type'], suggestions=task['suggestions'],
+                            render_prompt_fn=self.render_prompt, llm=self.critic_llm,
+                            temperature=self.verifier_temperature, logger=self.logger,
+                        )
+                        self._execute_and_store_auxiliary(
+                            task['problem'], task['prob_idx'], aux_sqls, task['iteration']
+                        )
+                        prompts.append(prompt)
+                        metadata.append({
+                            'prob_idx': prob_idx,
+                            'base_cands': selected_cands,
+                            'group_idx': group_idx,
+                            'n_candidates': len(selected_cands),
+                        })
+
+                if not prompts:
+                    self.logger.info("[Skip] No candidates to mutate")
+                    return problems
+
+                from base.llm_exec import execute_with_generation_config
+                mut_prob_indices = [m['prob_idx'] for m in metadata]
+                outputs = execute_with_generation_config(
+                    self.llm, prompts, n=1, temperature=temperature, max_tokens=max_tokens,
+                    time_logger=self.time_logger, phase='vllm_mutation',
+                    extra_metadata={'iteration': iteration, 'M': 1},
+                    llm_logger=self.llm_logger, llm_phase="aggregate", iteration=iteration,
+                    problem_indices=mut_prob_indices
+                )
+
+                execute_to_pool(
+                    problems=problems,
+                    responses_or_outputs=outputs,
+                    metadata=metadata,
+                    source="mutation",
+                    iteration=iteration,
+                    sql_timeout=self.sql_timeout,
+                    num_workers=self.num_workers,
+                    exec_logger=self.critic_logger,
+                )
+
+        # ===== Critic Phase =====
+        if self.use_verifier:
+            self.logger.step(f"[vLLM] Critic: Scoring candidates...")
+            self.time_logger.start('critic')
+            total_candidates_scored = critic.critic(
+                problems=problems,
+                render_prompt_fn=self.render_prompt,
+                critic_llm=self.critic_llm,
+                verifier_temperature=self.verifier_temperature,
+                verifier_max_tokens=self.verifier_max_tokens,
+                gamma=self.gamma,
+                consistency_weight=self.consistency_weight,
+                ucb_kappa=self.ucb_kappa,
+                conf_threshold=self.consistency_conf_threshold,
+                logger=self.logger,
+                time_logger=self.time_logger,
+                critic_logger=self.critic_logger,
+                llm_logger=self.llm_logger,
+                iteration=iteration,
+                use_gold_answer_for_teacher=self.use_gold_answer_for_teacher,
+            )
+            self.time_logger.stop('critic', {'phase': 'critic', 'iteration': iteration})
+
+            # Experience mode: score experience + decide next round strategy
+            if self.use_experience:
+                self.logger.step(f"[vLLM] Critic: Scoring experience...")
+                score_results = critic_experience(
+                    problems=problems,
+                    iteration=iteration,
+                    render_prompt_fn=self.render_prompt,
+                    critic_llm=self.critic_llm,
+                    temperature=self.verifier_temperature,
+                    max_tokens=self.verifier_max_tokens,
+                    logger=self.logger,
+                )
+
+                # Update scores in memory layer
+                from memory.score import update_experience_scores
+                total_experience_scored = 0
+                for prob_idx, scores in score_results.items():
+                    pool = problems[prob_idx].pool
+                    exp = pool.get_experience(iteration)
+                    total_experience_scored += update_experience_scores(exp, scores)
+
+                max_auxiliary = min(2, num_groups // 2) if num_groups > 1 else 0
+                self.logger.step(f"[vLLM] Critic: Deciding next round strategy...")
+                next_strategies = critic_router(
+                    problems=problems,
+                    num_groups=num_groups,
+                    max_auxiliary=max_auxiliary,
+                    render_prompt_fn=self.render_prompt,
+                    critic_llm=self.critic_llm,
+                    temperature=self.verifier_temperature,
+                    max_tokens=1024,
+                    iteration=iteration,
+                    logger=self.logger,
+                )
+                for prob_idx, strategy in next_strategies.items():
+                    problems[prob_idx]._next_round_strategy = strategy
+
+                total_scored = total_candidates_scored + total_experience_scored
+                self.logger.info(f"[Score+Decide] Scored {total_scored} items, decided {len(next_strategies)} strategies")
+        else:
+            self.logger.info(f"[Skip] Critic: use_verifier=False")
+
+        # ===== Update Pool State =====
+        for problem in problems:
+            if problem.early_stop:
+                continue
+            pool = problem.pool
+            if pool.early_stopped:
+                continue
+            pool.current_iter = max(pool.current_iter, iteration)
+            problem.top_k_candidates = pool.get_top_k(K)
+            problem.n_valid = pool.valid_size
+
+        # ===== Summary =====
+        self._log_summary(problems, iteration)
+
+        # ===== Finalize =====
+        should_terminate, reason = self.early_stop_policy.should_terminate_global(problems, iteration, T)
+        if iteration == T - 1 or should_terminate:
+            if should_terminate:
+                self.logger.info(f"[TERMINATE] {reason}")
+                for p in problems:
+                    p._evolve_terminated = True
+                    if not p.pool.early_stopped:
+                        p.pool.mark_early_stop(iteration, f"global_terminate: {reason}")
+
+            for problem in problems:
+                pool = problem.pool
+                if pool is None:
+                    continue
+                top_k = pool.get_top_k(
+                    K, t=iteration,
+                    valid_only=True,
+                )
+                problem.top_k_candidates = top_k
+                problem.n_valid = pool.valid_size
+                problem.selected_candidates = top_k[:M] if top_k else []
+
+        for problem in problems:
+            problem.pool.current_iter = max(problem.pool.current_iter, iteration)
+
+        # Export candidates for this iteration
+        if self.debug:
+            self.critic_logger.export_candidates_for_iteration(problems, iteration, M)
+
+        return problems
+
+    def _log_summary(self, problems, iteration: int):
+        """Log iteration summary with UCB scores and optional experience stats."""
+        active = [p for p in problems if not p.early_stop]
+        valid_sizes = [p.pool.valid_size for p in active] if active else []
+        n_stopped = len(problems) - len(active)
+
+        if not active:
+            self.logger.summary(f"Round {iteration}: ALL stopped")
+            return
+
+        total_valid = sum(valid_sizes)
+        min_valid = min(valid_sizes)
+        max_valid = max(valid_sizes)
+        avg_valid = total_valid / len(active)
+
+        if self.use_experience:
+            exp_sizes = [len(p.pool.experience) for p in active]
+            avg_exp = sum(exp_sizes) / len(active)
+            self.logger.summary(
+                f"Round {iteration}: {n_stopped} stopped, "
+                f"avg_valid={avg_valid:.1f}, avg_exp={avg_exp:.1f}"
+            )
+        elif n_stopped > 0:
+            self.logger.summary(
+                f"Round {iteration}: {n_stopped} stopped, "
+                f"avg valid = {avg_valid:.1f}, min = {min_valid}, max = {max_valid}"
+            )
+        else:
+            self.logger.summary(
+                f"Round {iteration}: avg valid = {avg_valid:.1f}, "
+                f"min = {min_valid}, max = {max_valid}"
+            )
+
+        # UCB score dump per problem
+        for prob_idx, problem in enumerate(problems):
+            pool = problem.pool
+            scored = [c for c in pool.candidates if c.score_count > 0]
+            if not scored:
+                continue
+            scored.sort(key=lambda c: c.ucb_score, reverse=True)
+            db_id = problem.db_id
+            scores_str = ", ".join(f"{c.ucb_score:.2f}" for c in scored[:10])
+            suffix = f" ... ({len(scored)} total)" if len(scored) > 10 else ""
+            self.logger.info(
+                f"  [UCB] P{prob_idx}({db_id}): [{scores_str}{suffix}]"
+            )
+
+    def print_config(self, K: int, M: int, T: int, temperature: float, max_tokens: int):
+        """Print configuration."""
+        mode = "Co-Evolve + Experience" if self.use_experience else "Co-Evolve"
+        self.logger.section(f"{mode} Self-Evolve Configuration:")
+        self.logger.info(f"  Model: {self.model_name}")
+        self.logger.info(f"  K={K}, M={M}, T={T}, num_groups={K//M}")
+        self.logger.info(f"  Temperature: {temperature}")
+        self.logger.info(f"  Dual model: {self.use_dual_model}")
+        if self.use_dual_model:
+            self.logger.info(f"  Critic model: {self.critic_model_name}")
+        self.logger.info(f"  Use verifier: {self.use_verifier}")
+        self.logger.info(f"  Verifier max_tokens: {self.verifier_max_tokens}")
+        self.logger.info(f"  Skip evolve if consistent: {self.skip_evolve_if_consistent}")
+        self.logger.info(f"  Consistency threshold: {self.consistency_threshold}")
+        self.logger.info(f"  Force evolve: {self.force_evolve}")
+        if self.use_experience:
+            self.logger.info(f"  --- Experience ---")
+            self.logger.info(f"  Experience top-k: {self.experience_top_k}")
+        self.logger.info(f"  --- Score (Eq. 7-9) ---")
+        self.logger.info(f"  Gamma: {self.gamma}")
+        self.logger.info(f"  Consistency weight (λ_cons): {self.consistency_weight}")
+        self.logger.info(f"  UCB kappa (κ): {self.ucb_kappa}")
+        self.logger.info(f"  Consistency conf threshold (s0): {self.consistency_conf_threshold}")
+        self.logger.info(f"  --- Early Stop ---")
+        self.logger.info(f"  Min active ratio: {self.min_active_ratio}")
+        self.logger.info(f"  Debug: {self.debug}")
+

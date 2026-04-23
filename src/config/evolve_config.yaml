@@ -22,9 +22,9 @@ model:
   dtype: bfloat16
   seed: 42
 
-# Self-evolve hyperparameters
+# Multi-turn evolve hyperparameters
 evolve:
-  method: lineage               # single, iteration, lineage
+  method: co-evolve             # single, self-evolve, co-evolve
   K: 16                          # Rollouts per iteration
   M: 4                          # Samples for aggregation
   M_list: "1,2,4"               # e.g., "1,2,4" for batch runs
@@ -41,14 +41,13 @@ consistency:
   valid_ratio_threshold: 0.9    # Min ratio of valid candidates
   consistency_threshold: 0.9    # Min result consistency to skip
 
-# Iteration-evolve specific
-iteration:
-  prompt_style: exec            # rsa, exec
+# Self-evolve specific
+self_evolve:
+  prompt_style: no_exec         # no_exec, exec
   markovian: false              # Use Markovian aggregation
 
-# Lineage-evolve specific
-lineage:
-  use_verifier: true            # LLM verifier for scoring
+# Co-evolve specific
+co_evolve:
   no_skip_consistent: false     # Don't skip consistent problems (CHANGED: false = skip consistent problems)
   force_evolve: false           # Force evolution even when NONE
   gamma: 0.9                    # Temporal score decay
@@ -58,11 +57,8 @@ lineage:
   max_candidates_per_target: 4  # Max candidates per mutation target
   ucb_kappa: 1.0                # κ: UCB exploration coefficient (Eq. 9)
   consistency_conf_threshold: 5.0  # s0: min confidence for consistency count (Eq. 8)
-  # Critic settings
-  verifier_temperature: 0.3     # Temperature for scoring
-  verifier_max_tokens: 2048     # Max tokens for scoring response
 
-# Experience mode (lineage with adaptive routing and auxiliary SQL)
+# Experience mode (co-evolve with adaptive routing and auxiliary SQL)
 experience:
   use_experience: false         # Enable experience accumulation
   experience_top_k: 3           # Max experience entries in aggregation prompt
@@ -72,11 +68,11 @@ selection:
   # Greedy selection
   greedy_valid_only: true           # Only consider valid candidates in greedy selection
 
-  # Uniform selection (iteration-evolve)
+  # Uniform selection (self-evolve)
   uniform_strategy: random          # 'random' or 'exec_first'
   uniform_seed: null                # Random seed (null = use global seed)
 
-  # Softmax group selection (lineage-evolve)
+  # Softmax group selection (co-evolve)
   # Temperature controls exploration-exploitation tradeoff:
   # - High temperature (10.0) → uniform sampling (exploration)
   # - Low temperature (1.0) → greedy sampling (exploitation)
@@ -88,7 +84,6 @@ selection:
 
 # Evaluation settings
 evaluation:
-  enabled: true                 # Run eval after inference
   K_values: "4,8,16"            # Grid search K values
 
 # Control flags

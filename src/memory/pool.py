@@ -19,6 +19,8 @@ Usage:
 from typing import List, Dict, Optional, Any
 from dataclasses import dataclass, field
 import pickle
+import json
+import os
 from pathlib import Path
 
 from base.structures import Problem
@@ -120,16 +122,13 @@ class Pool:
         """
         Add a Candidate to pool (no deduplication).
 
-        Returns True if valid (has result), False otherwise.
-        Returns False and skips if no SQL (parse error during generation).
+        Always adds the candidate (even empty/invalid SQL) so pool size stays
+        consistent with K. Returns True if valid (has result), False otherwise.
         """
         sql = candidate.sql
-        if not sql or not sql.strip():
-            return False
-
         exec_info = candidate.exec_info or {}
-        is_syntax_valid = exec_info.get('syntax_valid', False)
-        has_result = exec_info.get('has_result', False)
+        is_syntax_valid = exec_info.get('syntax_valid', False) if sql and sql.strip() else False
+        has_result = exec_info.get('has_result', False) if sql and sql.strip() else False
 
         candidate.syntax_only_valid = is_syntax_valid
         candidate.valid = is_syntax_valid and has_result
@@ -414,55 +413,6 @@ class Pool:
         self.early_stop_reason = reason
 
     # =========================================================================
-    # Serialization
-    # =========================================================================
-
-    def to_json(self) -> Dict[str, Any]:
-        """Export state as JSON-serializable dict (for analysis/debugging)."""
-        return {
-            'problem_meta': self.problem_meta,
-            'candidates': self.candidates,
-            'all_candidates': self.all_candidates,
-            'rounds': self.rounds,
-            'current_iter': self.current_iter,
-            'extra': self.extra,
-            'experience': self.experience,
-            'early_stopped': self.early_stopped,
-            'early_stop_iter': self.early_stop_iter,
-            'early_stop_reason': self.early_stop_reason,
-        }
-
-    # =========================================================================
-    # File-based Checkpoint/Resume (pickle for speed)
-    # =========================================================================
-
-    def save_checkpoint(self, checkpoint_dir: str, iteration: int = None) -> str:
-        """Save state to checkpoint file (pickle + json)."""
-        import json
-        checkpoint_path = Path(checkpoint_dir)
-        checkpoint_path.mkdir(parents=True, exist_ok=True)
-
-        iter_num = iteration if iteration is not None else self.current_iter
-
-        # Save pickle (for fast loading)
-        pkl_file = checkpoint_path / f"problem_state_iter_{iter_num}.pkl"
-        with open(pkl_file, 'wb') as f:
-            pickle.dump(self, f)
-
-        # Save JSON (for human reading)
-        json_file = checkpoint_path / f"problem_state_iter_{iter_num}.json"
-        with open(json_file, 'w') as f:
-            json.dump(self.to_json(), f, indent=2, ensure_ascii=False)
-
-        return str(pkl_file)
-
-    @classmethod
-    def load_checkpoint(cls, checkpoint_file: str) -> 'Pool':
-        """Load state from checkpoint file (pickle)."""
-        with open(checkpoint_file, 'rb') as f:
-            return pickle.load(f)
-
-    # =========================================================================
     # Batch Operations (for run.py)
     # =========================================================================
 
@@ -533,36 +483,64 @@ class Pool:
     # Statistics and Summary
     # =========================================================================
 
-    def summary(self) -> Dict[str, Any]:
-        """Get summary statistics."""
-        return {
-            'total_candidates': len(self.all_candidates),
-            'unique_in_pool': self.size,
-            'valid_in_pool': self.valid_size,
-            'syntax_valid': self.syntax_valid_size,
-            'n_experience': len(self.experience),
-            'n_rounds': len(self.rounds),
-            'current_iter': self.current_iter,
-            'early_stopped': self.early_stopped,
-            'early_stop_iter': self.early_stop_iter,
-            'early_stop_reason': self.early_stop_reason,
-        }
-
     def __repr__(self) -> str:
-        stats = self.summary()
         return (
-            f"Pool(total={stats['total_candidates']}, "
-            f"pool={stats['unique_in_pool']}, "
-            f"valid={stats['valid_in_pool']}, "
-            f"rounds={stats['n_rounds']})"
+            f"Pool(total={len(self.all_candidates)}, "
+            f"pool={self.size}, "
+            f"valid={self.valid_size}, "
+            f"rounds={len(self.rounds)})"
         )
 
     # =========================================================================
-    # Final Candidate Retrieval (for export)
+    # JSONL Persistence (for analysis and debugging)
     # =========================================================================
 
     @staticmethod
-    def get_final_candidates(problem: 'Problem') -> List:
+    def save_all_to_jsonl(problems: List['Problem'], output_file: str):
+        """Save all problems' candidates to a single JSONL file."""
+        os.makedirs(os.path.dirname(output_file), exist_ok=True)
+
+        with open(output_file, 'w', encoding='utf-8') as f:
+            for prob_idx, problem in enumerate(problems):
+                pool = problem.pool
+                if pool is None:
+                    continue
+
+                for cand_idx, cand in enumerate(pool.candidates):
+                    entry = {
+                        'problem_idx': prob_idx,
+                        'cand_idx': cand_idx,
+                        'question': pool.problem_meta.get('question', ''),
+                        'db_id': pool.problem_meta.get('db_id', ''),
+                        'db_path': pool.problem_meta.get('db_path', ''),
+                        'gold_sql': pool.problem_meta.get('gold_sql', ''),
+                        'schema': pool.problem_meta.get('schema', ''),
+                        'sql': cand.sql,
+                        'raw_response': cand.raw_response,
+                        'confidence': cand.confidence,
+                        'ucb_score': cand.ucb_score,
+                        'utility': cand.utility,
+                        'selection_count': cand.selection_count,
+                        'consistency_bonus': cand.consistency_bonus,
+                        'created_iter': cand.created_iter,
+                        'valid': cand.valid,
+                        'syntax_only_valid': cand.syntax_only_valid,
+                        'exec_info': cand.exec_info,
+                        'verifier_scores': cand.verifier_scores,
+                        'verifier_raw_response': cand.verifier_raw_response,
+                        'issues': cand.issues,
+                        'reasoning': cand.reasoning,
+                        'next_target': cand.next_target,
+                        'targets': cand.targets,
+                        'source': cand.source,
+                        'early_stopped': pool.early_stopped,
+                        'early_stop_iter': pool.early_stop_iter,
+                    }
+                    f.write(json.dumps(entry, ensure_ascii=False, indent=None) + '\n')
+
+    # =========================================================================
+    # Batch Operations (for run.py)
+    # =========================================================================
         """
         Get final candidates from a Problem for export.
 

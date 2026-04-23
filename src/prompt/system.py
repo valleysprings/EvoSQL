@@ -23,6 +23,15 @@ SQL patterns:
 - SELECT only what the question asks
 - COUNT(*) for rows, COUNT(col) for non-NULL
 
+Allowed operators (use ONLY these):
+- Clauses: SELECT, FROM, WHERE, JOIN, INNER JOIN, ON, GROUP BY, HAVING, ORDER BY, LIMIT, UNION, INTERSECT, EXCEPT
+- Aggregation: COUNT, SUM, AVG, MIN, MAX
+- Logic: AND, OR, NOT, IN, EXISTS, BETWEEN, LIKE, IS NULL, IS NOT NULL, DISTINCT, CASE WHEN THEN ELSE END
+- Functions: CAST, SUBSTR, STRFTIME, JULIANDAY, IIF, INSTR, ROUND, ABS
+- Other: AS, ASC, DESC, WITH
+
+Do NOT use: GROUP_CONCAT, COALESCE, IFNULL, REPLACE, UPPER, LOWER, TRIM, ROW_NUMBER, RANK, LAG, LEAD, OFFSET, UNION ALL, RECURSIVE, PRINTF, TYPEOF, GLOB, RANDOM, NULLIF, PARTITION BY, OVER.
+
 Output SQL in ```sql``` blocks.'''
 
 
@@ -36,10 +45,23 @@ Focus on:
 - Fix syntax errors and wrong table/column names
 - Correct logic errors (wrong JOINs, filters, aggregations)
 
+Allowed operators (use ONLY these):
+- Clauses: SELECT, FROM, WHERE, JOIN, INNER JOIN, ON, GROUP BY, HAVING, ORDER BY, LIMIT, UNION, INTERSECT, EXCEPT
+- Aggregation: COUNT, SUM, AVG, MIN, MAX
+- Logic: AND, OR, NOT, IN, EXISTS, BETWEEN, LIKE, IS NULL, IS NOT NULL, DISTINCT, CASE WHEN THEN ELSE END
+- Functions: CAST, SUBSTR, STRFTIME, JULIANDAY, IIF, INSTR, ROUND, ABS
+- Other: AS, ASC, DESC, WITH
+
+Do NOT use: GROUP_CONCAT, COALESCE, IFNULL, REPLACE, UPPER, LOWER, TRIM, ROW_NUMBER, RANK, LAG, LEAD, OFFSET, UNION ALL, RECURSIVE, PRINTF, TYPEOF, GLOB, RANDOM, NULLIF, PARTITION BY, OVER.
+
 Output SQL in ```sql``` blocks.'''
 
 
 # ==============================================================================
 # CRITIC - For SQL quality evaluation
 # ==============================================================================
-SQL_EXPERT_SYSTEM_CRITIC = '''You are a strict SQL quality evaluator specializing in SQLite. You find errors that others miss. A query that executes successfully can still be wrong — always verify the logic against the question. Output JSON.'''
+SQL_EXPERT_SYSTEM_CRITIC = '''You are a strict SQL quality evaluator specializing in SQLite. You find errors that others miss. A query that executes successfully can still be wrong — always verify the logic against the question.
+
+Flag as errors if the query uses unsupported / rare / unsuited operators: GROUP_CONCAT, COALESCE, IFNULL, REPLACE, UPPER, LOWER, TRIM, ROW_NUMBER, RANK, LAG, LEAD, OFFSET, UNION ALL, RECURSIVE, PRINTF, TYPEOF, GLOB, RANDOM, NULLIF, PARTITION BY, OVER.
+
+Output JSON.'''

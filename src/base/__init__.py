@@ -17,8 +17,8 @@ Memory (import from memory module):
 - Router: Difficulty assessment and strategy routing (experience mode)
 
 Variant Architecture:
-- IterationEvolve: Markovian aggregation, no LLM scoring
-- LineageEvolve: Critic-based scoring, target-directed mutation (with optional experience mode)
+- SelfEvolve: Markovian aggregation, no LLM scoring
+- CoEvolve: Critic-based scoring, target-directed mutation (with optional experience mode)
 """
 
 from .early_stop import EarlyStopPolicy

@@ -1,6 +1,7 @@
 """
 Argument parser for run.py
 Loads defaults from evolve_config.yaml, CLI args override yaml values.
+LLM sampling parameters (temperature, max_tokens) are read from llm_config.yaml.
 """
 import argparse
 import os
@@ -19,7 +20,22 @@ def load_yaml_config(config_path: str = None) -> dict:
         return {}
 
     with open(config_path, 'r') as f:
-        return yaml.safe_load(f) or {}
+        config = yaml.safe_load(f) or {}
+    return normalize_config_aliases(config)
+
+
+def normalize_config_aliases(config: dict) -> dict:
+    """Ensure canonical config sections exist."""
+    if not isinstance(config, dict):
+        return {}
+
+    config.setdefault('evolve', {})
+    return config
+
+
+def canonicalize_method_name(method: str) -> str:
+    """Keep canonical method names unchanged."""
+    return method
 
 
 def get_nested(d: dict, *keys, default=None):
@@ -55,7 +71,7 @@ def create_parser(config: dict = None):
                        choices=["spider-dev", "spider-test", "bird", "synsql"])
     parser.add_argument("--split", type=str,
                        default=get_nested(config, 'dataset', 'split', default='dev'),
-                       choices=["dev", "test"])
+                       choices=["dev", "test", "train", "full"])
     parser.add_argument("--data-dir", type=str,
                        default=get_nested(config, 'dataset', 'data_dir'))
     parser.add_argument("--database-path", type=str,
@@ -69,6 +85,11 @@ def create_parser(config: dict = None):
     parser.add_argument("--num-shards", type=int,
                        default=get_nested(config, 'sharding', 'num_shards'))
 
+    # Chunked processing (load model once, process N problems at a time)
+    parser.add_argument("--chunk-size", type=int,
+                       default=get_nested(config, 'sharding', 'chunk_size'),
+                       help="Process dataset in chunks of this size (reduces memory, model loaded once)")
+
     # Resume
     parser.add_argument("--resume", action="store_true",
                        default=get_nested(config, 'control', 'resume', default=False))
@@ -76,10 +97,18 @@ def create_parser(config: dict = None):
     # Output (required via CLI)
     parser.add_argument("--output", type=str, required=True, help="Output directory")
 
+    # Runtime / training mode
+    parser.add_argument("--training", action="store_true",
+                       default=get_nested(config, 'control', 'training', default=False),
+                       help="Enable training mode. Required for any teacher-side gold answer access.")
+    parser.add_argument("--use-gold-answer-for-teacher", action="store_true",
+                       default=get_nested(config, 'control', 'use_gold_answer_for_teacher', default=False),
+                       help="Allow the teacher/critic to use gold SQL as hidden reference during training only")
+
     # Method selection
     parser.add_argument("--method", type=str,
-                       default=get_nested(config, 'evolve', 'method', default='lineage'),
-                       choices=["single", "iteration", "lineage"])
+                       default=get_nested(config, 'evolve', 'method', default='co-evolve'),
+                       choices=["single", "self-evolve", "co-evolve"])
 
     # Self-evolve hyperparameters
     parser.add_argument("--K", type=int,
@@ -91,12 +120,6 @@ def create_parser(config: dict = None):
     parser.add_argument("--T", type=int,
                        default=get_nested(config, 'evolve', 'T', default=5))
 
-    # Generation parameters
-    parser.add_argument("--temperature", type=float,
-                       default=get_nested(config, 'generation', 'temperature', default=1.0))
-    parser.add_argument("--max-tokens", type=int,
-                       default=get_nested(config, 'generation', 'max_tokens', default=2048))
-
     # Model parameters
     parser.add_argument("--tp-size", type=int,
                        default=get_nested(config, 'model', 'tp_size', default=4))
@@ -104,51 +127,43 @@ def create_parser(config: dict = None):
                        default=get_nested(config, 'model', 'dtype', default='bfloat16'))
     parser.add_argument("--seed", type=int,
                        default=get_nested(config, 'model', 'seed', default=42))
+    parser.add_argument("--enable-thinking", type=lambda x: x.lower() == 'true',
+                       default=None,
+                       help="Enable thinking mode for Qwen models (true/false, overrides config)")
 
     # SQL execution
     parser.add_argument("--num-workers", type=int,
-                       default=get_nested(config, 'execution', 'num_workers', default=32))
+                       default=get_nested(config, 'execution', 'num_workers',
+                                          default=get_nested(config, 'sql_execution', 'num_workers', default=32)))
     parser.add_argument("--sql-timeout", type=int,
-                       default=get_nested(config, 'execution', 'sql_timeout', default=30))
+                       default=get_nested(config, 'execution', 'sql_timeout',
+                                          default=get_nested(config, 'sql_execution', 'timeout', default=30)))
 
-    # Iteration-evolve specific
+    # Self-evolve specific
     parser.add_argument("--prompt-style", type=str,
-                       default=get_nested(config, 'iteration', 'prompt_style', default='exec'),
-                       choices=["rsa", "exec"])
+                       default=get_nested(config, 'self_evolve', 'prompt_style', default='no_exec'),
+                       choices=["no_exec", "exec"])
     parser.add_argument("--markovian", action="store_true",
-                       default=get_nested(config, 'iteration', 'markovian', default=False))
+                       default=get_nested(config, 'self_evolve', 'markovian', default=False))
 
-    # Lineage-evolve specific
-    parser.add_argument("--use-verifier", action="store_true",
-                       default=get_nested(config, 'lineage', 'use_verifier', default=True))
-    parser.add_argument("--no-verifier", action="store_false", dest="use_verifier")
-    parser.add_argument("--verifier-temperature", type=float,
-                       default=get_nested(config, 'lineage', 'verifier_temperature', default=0.3))
-    parser.add_argument("--verifier-max-tokens", type=int,
-                       default=get_nested(config, 'lineage', 'verifier_max_tokens', default=2048))
-    parser.add_argument("--consistency-threshold", type=float,
-                       default=get_nested(config, 'consistency', 'consistency_threshold', default=0.9))
-    parser.add_argument("--valid-ratio-threshold", type=float,
-                       default=get_nested(config, 'consistency', 'valid_ratio_threshold', default=0.9))
-    parser.add_argument("--no-skip-consistent", action="store_true",
-                       default=get_nested(config, 'lineage', 'no_skip_consistent', default=False))
+    # Co-evolve specific
     parser.add_argument("--force-evolve", action="store_true",
-                       default=get_nested(config, 'lineage', 'force_evolve', default=False))
+                       default=get_nested(config, 'co_evolve', 'force_evolve', default=False))
     parser.add_argument("--none-supplement-ratio", type=float,
-                       default=get_nested(config, 'lineage', 'none_supplement_ratio', default=0.5))
+                       default=get_nested(config, 'co_evolve', 'none_supplement_ratio', default=0.5))
     parser.add_argument("--max-candidates-per-target", type=int,
-                       default=get_nested(config, 'lineage', 'max_candidates_per_target', default=4))
+                       default=get_nested(config, 'co_evolve', 'max_candidates_per_target', default=4))
     parser.add_argument("--gamma", type=float,
-                       default=get_nested(config, 'lineage', 'gamma', default=0.9))
+                       default=get_nested(config, 'co_evolve', 'gamma', default=0.9))
     parser.add_argument("--consistency-weight", type=float,
-                       default=get_nested(config, 'lineage', 'consistency_weight', default=0.6))
+                       default=get_nested(config, 'co_evolve', 'consistency_weight', default=0.6))
     parser.add_argument("--min-active-ratio", type=float,
-                       default=get_nested(config, 'lineage', 'min_active_ratio', default=0.2))
+                       default=get_nested(config, 'co_evolve', 'min_active_ratio', default=0.2))
     parser.add_argument("--ucb-kappa", type=float,
-                       default=get_nested(config, 'lineage', 'ucb_kappa', default=1.0),
+                       default=get_nested(config, 'co_evolve', 'ucb_kappa', default=1.0),
                        help="κ: UCB exploration coefficient (Eq. 9)")
     parser.add_argument("--consistency-conf-threshold", type=float,
-                       default=get_nested(config, 'lineage', 'consistency_conf_threshold', default=5.0),
+                       default=get_nested(config, 'co_evolve', 'consistency_conf_threshold', default=5.0),
                        help="s0: min confidence for consistency count (Eq. 8)")
 
     # Selection (softmax sampling)
@@ -171,10 +186,10 @@ def create_parser(config: dict = None):
     parser.add_argument("--verification-temperature", type=float,
                        default=get_nested(config, 'verification', 'temperature', default=0.3))
 
-    # Experience mode (adaptive features for lineage)
+    # Experience mode (adaptive features for co-evolve)
     parser.add_argument("--use-experience", action="store_true",
                        default=get_nested(config, 'experience', 'use_experience', default=False),
-                       help="Enable experience accumulation and adaptive routing for lineage method")
+                       help="Enable experience accumulation and adaptive routing for co-evolve")
     parser.add_argument("--experience-top-k", type=int,
                        default=get_nested(config, 'experience', 'experience_top_k', default=3),
                        help="Max experience entries in aggregation prompt")
@@ -182,6 +197,10 @@ def create_parser(config: dict = None):
     # Debug
     parser.add_argument("--debug", action="store_true",
                        default=get_nested(config, 'control', 'debug', default=False))
+
+    # Log suffix (for machine-specific log directories)
+    parser.add_argument("--log-suffix", type=str, default="",
+                       help="Suffix appended to log directory path (e.g. 'machine1' or 'machine2')")
 
     # Control options
     parser.add_argument("--skip-inference", action="store_true",
@@ -192,9 +211,6 @@ def create_parser(config: dict = None):
                        default=get_nested(config, 'control', 'eval_only', default=False))
 
     # Evaluation
-    parser.add_argument("--eval", action="store_true",
-                       default=get_nested(config, 'evaluation', 'enabled', default=True))
-    parser.add_argument("--no-eval", action="store_false", dest="eval")
     parser.add_argument("--eval-K-values", type=str,
                        default=get_nested(config, 'evaluation', 'K_values', default='4,8,16'))
 
@@ -217,6 +233,7 @@ def parse_args():
 
     # Verbose mode
     args.verbose = args.debug
+    args.method = canonicalize_method_name(args.method)
 
     # Auto-detect data directories
     if args.data_dir is None:
@@ -226,5 +243,29 @@ def parse_args():
             args.data_dir = 'data/BIRD'
         elif args.dataset == 'synsql':
             args.data_dir = 'data/SynSQL-2.5M'
+
+    # Auto-detect split from dataset name (spider-dev → dev, spider-test → test)
+    if args.dataset == 'spider-test':
+        args.split = 'test'
+    elif args.dataset == 'spider-dev':
+        args.split = 'dev'
+
+    # Inject LLM sampling parameters from llm_config.yaml (single source of truth)
+    from config import load_config as load_llm_config
+    llm_config = load_llm_config()
+    args.temperature = llm_config['generation']['temperature']
+    args.max_tokens = llm_config['generation']['max_tokens']
+    args.verifier_temperature = llm_config['critic']['temperature']
+    args.verifier_max_tokens = llm_config['critic']['max_tokens']
+
+    # Always-on flags (no longer CLI-configurable)
+    args.eval = True
+    args.use_verifier = True
+
+    if args.use_gold_answer_for_teacher and not args.training:
+        raise ValueError(
+            "--use-gold-answer-for-teacher requires --training. "
+            "Gold answer access is disabled for eval/inference runs."
+        )
 
     return args

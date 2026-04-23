@@ -106,3 +106,5 @@ sh/eval/log/
 backup/
 analysis*/
 *.pdf
+.codex
+=10.1

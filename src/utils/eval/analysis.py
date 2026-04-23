@@ -3,19 +3,19 @@
 Analysis Tools for TTS² (Test-Time Scaling Text2SQL).
 
 This module provides tools for analyzing experimental results:
-1. MethodComparisonAnalyzer: Compare iteration vs lineage methods across datasets
+1. MethodComparisonAnalyzer: Compare self-evolve vs co-evolve methods across datasets
 2. ConfidenceAnalyzer: Analyze confidence scoring and softmax selection issues
 3. CrossCompareAnalyzer: Compare false positives across models/methods
 
 Usage:
-    # Compare iteration vs lineage methods
+    # Compare self-evolve vs co-evolve methods
     python -m src.utils.eval.analysis compare-methods \
         --base-dir eval_tmp/inference/limit200 \
         --output table
 
     # Analyze confidence distribution
     python -m src.utils.eval.analysis confidence \
-        --checkpoint eval_tmp/inference/limit200/lineage/qwen3-4b/origin/bird/M1/checkpoints/iter_0.pkl
+        --checkpoint eval_tmp/inference/limit200/co-evolve/qwen3-4b/origin/bird/M1/checkpoints/iter_0.pkl
 """
 
 import pickle
@@ -30,16 +30,16 @@ from pathlib import Path
 
 
 # ==============================================================================
-# Method Comparison Analyzer (Iteration vs Lineage)
+# Method Comparison Analyzer (Self-Evolve vs Co-Evolve)
 # ==============================================================================
 
 class MethodComparisonAnalyzer:
-    """Compare iteration and lineage methods across datasets and models."""
+    """Compare self-evolve and co-evolve methods across datasets and models."""
 
     def __init__(self, base_dir: str = 'eval_tmp/inference/limit200'):
         self.base_dir = Path(base_dir)
         self.datasets = ['bird', 'spider-dev', 'spider-test']
-        self.methods = ['iteration', 'lineage']
+        self.methods = ['self-evolve', 'co-evolve']
 
     def collect_greedy_results(self) -> Dict[str, Dict[str, Dict[str, float]]]:
         """Collect greedy accuracy from all CSV files.
@@ -82,12 +82,12 @@ class MethodComparisonAnalyzer:
         # Build table
         lines = []
         lines.append("=" * 100)
-        lines.append("GREEDY ACCURACY COMPARISON: Iteration vs Lineage (limit=200)")
+        lines.append("GREEDY ACCURACY COMPARISON: Self-Evolve vs Co-Evolve (limit=200)")
         lines.append("=" * 100)
         lines.append("")
 
         # Table 1: Iteration results
-        lines.append("## Iteration Method")
+        lines.append("## Self-Evolve Method")
         lines.append("-" * 80)
         header = f"{'Model':<15} | {'BIRD':<10} | {'Spider-Dev':<12} | {'Spider-Test':<12} | {'Avg':<8}"
         lines.append(header)
@@ -95,9 +95,9 @@ class MethodComparisonAnalyzer:
 
         iter_avgs = []
         for model in models:
-            bird = results['iteration'].get(model, {}).get('bird', 0)
-            sdev = results['iteration'].get(model, {}).get('spider-dev', 0)
-            stest = results['iteration'].get(model, {}).get('spider-test', 0)
+            bird = results['self-evolve'].get(model, {}).get('bird', 0)
+            sdev = results['self-evolve'].get(model, {}).get('spider-dev', 0)
+            stest = results['self-evolve'].get(model, {}).get('spider-test', 0)
             avg = (bird + sdev + stest) / 3 if all([bird, sdev, stest]) else 0
             iter_avgs.append(avg)
             lines.append(f"{model:<15} | {bird:<10.4f} | {sdev:<12.4f} | {stest:<12.4f} | {avg:<8.4f}")
@@ -105,16 +105,16 @@ class MethodComparisonAnalyzer:
         lines.append("")
 
         # Table 2: Lineage results
-        lines.append("## Lineage Method (Critic-guided)")
+        lines.append("## Co-Evolve Method (Critic-guided)")
         lines.append("-" * 80)
         lines.append(header)
         lines.append("-" * 80)
 
         lineage_avgs = []
         for model in models:
-            bird = results['lineage'].get(model, {}).get('bird', 0)
-            sdev = results['lineage'].get(model, {}).get('spider-dev', 0)
-            stest = results['lineage'].get(model, {}).get('spider-test', 0)
+            bird = results['co-evolve'].get(model, {}).get('bird', 0)
+            sdev = results['co-evolve'].get(model, {}).get('spider-dev', 0)
+            stest = results['co-evolve'].get(model, {}).get('spider-test', 0)
             avg = (bird + sdev + stest) / 3 if all([bird, sdev, stest]) else 0
             lineage_avgs.append(avg)
             lines.append(f"{model:<15} | {bird:<10.4f} | {sdev:<12.4f} | {stest:<12.4f} | {avg:<8.4f}")
@@ -122,19 +122,19 @@ class MethodComparisonAnalyzer:
         lines.append("")
 
         # Table 3: Difference (Lineage - Iteration)
-        lines.append("## Difference (Lineage - Iteration)")
+        lines.append("## Difference (Co-Evolve - Self-Evolve)")
         lines.append("-" * 80)
         lines.append(header)
         lines.append("-" * 80)
 
         for i, model in enumerate(models):
-            bird_i = results['iteration'].get(model, {}).get('bird', 0)
-            sdev_i = results['iteration'].get(model, {}).get('spider-dev', 0)
-            stest_i = results['iteration'].get(model, {}).get('spider-test', 0)
+            bird_i = results['self-evolve'].get(model, {}).get('bird', 0)
+            sdev_i = results['self-evolve'].get(model, {}).get('spider-dev', 0)
+            stest_i = results['self-evolve'].get(model, {}).get('spider-test', 0)
 
-            bird_l = results['lineage'].get(model, {}).get('bird', 0)
-            sdev_l = results['lineage'].get(model, {}).get('spider-dev', 0)
-            stest_l = results['lineage'].get(model, {}).get('spider-test', 0)
+            bird_l = results['co-evolve'].get(model, {}).get('bird', 0)
+            sdev_l = results['co-evolve'].get(model, {}).get('spider-dev', 0)
+            stest_l = results['co-evolve'].get(model, {}).get('spider-test', 0)
 
             d_bird = bird_l - bird_i
             d_sdev = sdev_l - sdev_i
@@ -159,14 +159,14 @@ class MethodComparisonAnalyzer:
 
         # Average across all models
         for dataset in self.datasets:
-            iter_vals = [results['iteration'].get(m, {}).get(dataset, 0) for m in models if results['iteration'].get(m, {}).get(dataset)]
-            lin_vals = [results['lineage'].get(m, {}).get(dataset, 0) for m in models if results['lineage'].get(m, {}).get(dataset)]
+            iter_vals = [results['self-evolve'].get(m, {}).get(dataset, 0) for m in models if results['self-evolve'].get(m, {}).get(dataset)]
+            lin_vals = [results['co-evolve'].get(m, {}).get(dataset, 0) for m in models if results['co-evolve'].get(m, {}).get(dataset)]
 
             iter_avg = sum(iter_vals) / len(iter_vals) if iter_vals else 0
             lin_avg = sum(lin_vals) / len(lin_vals) if lin_vals else 0
             diff = lin_avg - iter_avg
 
-            lines.append(f"{dataset:<15}: Iteration={iter_avg:.4f}, Lineage={lin_avg:.4f}, Δ={diff:+.4f}")
+            lines.append(f"{dataset:<15}: Self-Evolve={iter_avg:.4f}, Co-Evolve={lin_avg:.4f}, Δ={diff:+.4f}")
 
         lines.append("")
         lines.append("=" * 100)
@@ -183,7 +183,7 @@ class MethodComparisonAnalyzer:
 # ==============================================================================
 
 class ConfidenceAnalyzer:
-    """Analyze confidence scoring and selection issues in lineage method."""
+    """Analyze confidence scoring and selection issues in co-evolve."""
 
     def __init__(self, checkpoint_path: str):
         self.checkpoint_path = checkpoint_path
@@ -333,7 +333,7 @@ class ConfidenceAnalyzer:
 # ==============================================================================
 
 def cmd_compare_methods(args):
-    """Compare iteration vs lineage methods."""
+    """Compare self-evolve vs co-evolve methods."""
     analyzer = MethodComparisonAnalyzer(base_dir=args.base_dir)
     analyzer.print_table()
 
@@ -350,7 +350,7 @@ def cmd_generate_tables(args):
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    methods = ['iteration', 'lineage']
+    methods = ['self-evolve', 'co-evolve']
     datasets = ['bird', 'spider-dev', 'spider-test']
     M_values = [1, 2, 4]
     T_values = [1, 2, 3, 4]
@@ -414,12 +414,12 @@ def cmd_generate_tables(args):
         lines.append("-" * 120)
 
         for model in models:
-            bird_i = results['iteration'].get(model, {}).get('bird', 0) * 100
-            bird_l = results['lineage'].get(model, {}).get('bird', 0) * 100
-            sdev_i = results['iteration'].get(model, {}).get('spider-dev', 0) * 100
-            sdev_l = results['lineage'].get(model, {}).get('spider-dev', 0) * 100
-            stest_i = results['iteration'].get(model, {}).get('spider-test', 0) * 100
-            stest_l = results['lineage'].get(model, {}).get('spider-test', 0) * 100
+            bird_i = results['self-evolve'].get(model, {}).get('bird', 0) * 100
+            bird_l = results['co-evolve'].get(model, {}).get('bird', 0) * 100
+            sdev_i = results['self-evolve'].get(model, {}).get('spider-dev', 0) * 100
+            sdev_l = results['co-evolve'].get(model, {}).get('spider-dev', 0) * 100
+            stest_i = results['self-evolve'].get(model, {}).get('spider-test', 0) * 100
+            stest_l = results['co-evolve'].get(model, {}).get('spider-test', 0) * 100
 
             lines.append(f"{model:<15} | {bird_i:<8.2f} {bird_l:<8.2f} {fmt_delta(bird_l - bird_i):<10} | "
                          f"{sdev_i:<8.2f} {sdev_l:<8.2f} {fmt_delta(sdev_l - sdev_i):<10} | "
@@ -432,9 +432,9 @@ def cmd_generate_tables(args):
             vals = [results[method].get(m, {}).get(dataset, 0) for m in models if results[method].get(m, ).get(dataset)]
             return sum(vals) / len(vals) * 100 if vals else 0
 
-        bird_i_avg, bird_l_avg = calc_avg('iteration', 'bird'), calc_avg('lineage', 'bird')
-        sdev_i_avg, sdev_l_avg = calc_avg('iteration', 'spider-dev'), calc_avg('lineage', 'spider-dev')
-        stest_i_avg, stest_l_avg = calc_avg('iteration', 'spider-test'), calc_avg('lineage', 'spider-test')
+        bird_i_avg, bird_l_avg = calc_avg('self-evolve', 'bird'), calc_avg('co-evolve', 'bird')
+        sdev_i_avg, sdev_l_avg = calc_avg('self-evolve', 'spider-dev'), calc_avg('co-evolve', 'spider-dev')
+        stest_i_avg, stest_l_avg = calc_avg('self-evolve', 'spider-test'), calc_avg('co-evolve', 'spider-test')
 
         lines.append(f"{'AVG':<15} | {bird_i_avg:<8.2f} {bird_l_avg:<8.2f} {fmt_delta(bird_l_avg - bird_i_avg):<10} | "
                      f"{sdev_i_avg:<8.2f} {sdev_l_avg:<8.2f} {fmt_delta(sdev_l_avg - sdev_i_avg):<10} | "
@@ -484,7 +484,7 @@ def main():
     subparsers = parser.add_subparsers(dest='command', help='Command to run')
 
     # compare-methods command
-    cmp_parser = subparsers.add_parser('compare-methods', help='Compare iteration vs lineage methods')
+    cmp_parser = subparsers.add_parser('compare-methods', help='Compare self-evolve vs co-evolve methods')
     cmp_parser.add_argument('--base-dir', type=str, default='eval_tmp/inference/limit200',
                            help='Base directory for results')
     cmp_parser.add_argument('--output', type=str, help='Output file for table')

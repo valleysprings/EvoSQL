@@ -1,5 +1,5 @@
 """
-Method Comparison: Lineage vs Iteration.
+Method Comparison: Co-Evolve vs Self-Evolve.
 
 Compares performance across different methods, models, and datasets.
 
@@ -30,7 +30,7 @@ def compare_methods(
     base_dir: str,
     models: List[str],
     datasets: List[str],
-    methods: List[str] = ['iteration', 'lineage'],
+    methods: List[str] = ['self-evolve', 'co-evolve'],
     M_values: List[int] = [1, 2, 4],
 ) -> Dict:
     """
@@ -78,7 +78,7 @@ def format_comparison_table(
     """Format comparison as table string."""
     lines = []
     lines.append("="*120)
-    lines.append(f"ITERATION vs LINEAGE (M={M}, T={T})")
+    lines.append(f"SELF-EVOLVE vs CO-EVOLVE (M={M}, T={T})")
     lines.append("="*120)
     lines.append("")
 
@@ -98,8 +98,8 @@ def format_comparison_table(
     for model in models:
         row = f"{model:<15} |"
         for ds in datasets:
-            iter_acc = results.get(model, {}).get(ds, {}).get('iteration', {}).get(f'M{M}')
-            lin_acc = results.get(model, {}).get(ds, {}).get('lineage', {}).get(f'M{M}')
+            iter_acc = results.get(model, {}).get(ds, {}).get('self-evolve', {}).get(f'M{M}')
+            lin_acc = results.get(model, {}).get(ds, {}).get('co-evolve', {}).get(f'M{M}')
 
             if iter_acc is not None and lin_acc is not None:
                 delta = lin_acc - iter_acc
@@ -149,7 +149,7 @@ def run_comparison(
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Method Comparison: Lineage vs Iteration")
+    parser = argparse.ArgumentParser(description="Method Comparison: Co-Evolve vs Self-Evolve")
     parser.add_argument("--base-dir", type=str, required=True, help="Base directory for results")
     parser.add_argument("--output-dir", type=str, default="logs/analysis/comparison", help="Output directory")
     parser.add_argument("--models", type=str, nargs="+", default=["qwen3-4b", "qwen3-30b"], help="Models to compare")

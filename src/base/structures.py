@@ -65,15 +65,16 @@ class Candidate:
 
     verifier_raw_response: Optional[str] = None  # Raw verifier response
 
-    # Verifier feedback (lineage-evolve with LLM critic)
+    # Verifier feedback (co-evolve with LLM critic)
     issues: Optional[str] = None            # Issues identified by verifier
     reasoning: Optional[str] = None         # Reasoning from verifier
+    discrepancy_summary: Optional[str] = None  # Main semantic gap summary
+    root_causes: List[Dict[str, str]] = field(default_factory=list)  # Clause-level root causes
+    requirement_checklist: List[Dict[str, str]] = field(default_factory=list)  # Requirement coverage
+    matches_reference_semantics: Optional[bool] = None  # Semantic match judgment
+    used_reference_signal: Optional[bool] = None  # Whether hidden teacher reference was used
     next_target: Optional[str] = None       # Next mutation target suggested by verifier
     targets: List[str] = field(default_factory=list)  # All mutation targets across iterations
-
-    # Early stopping (candidate-level, Level 1)
-    stopped: bool = False                   # Whether this candidate is excluded from further mutation
-    stop_reason: Optional[str] = None       # Reason: 'verifier_none' or 'high_conf_X'
 
     # =========================================================================
     # Timestamp & Provenance
@@ -105,10 +106,13 @@ class Candidate:
             'verifier_raw_response': self.verifier_raw_response,
             'next_target': self.next_target,
             'targets': self.targets,
-            'stopped': self.stopped,
-            'stop_reason': self.stop_reason,
             'issues': self.issues,
             'reasoning': self.reasoning,
+            'discrepancy_summary': self.discrepancy_summary,
+            'root_causes': self.root_causes,
+            'requirement_checklist': self.requirement_checklist,
+            'matches_reference_semantics': self.matches_reference_semantics,
+            'used_reference_signal': self.used_reference_signal,
             'consistency_bonus': self.consistency_bonus,
             'score_count': self.score_count,
             'created_iter': self.created_iter,
@@ -134,10 +138,13 @@ class Candidate:
             verifier_raw_response=data.get('verifier_raw_response'),
             next_target=data.get('next_target'),
             targets=data.get('targets', []),
-            stopped=data.get('stopped', data.get('mutation_stopped', False)),
-            stop_reason=data.get('stop_reason'),
             issues=data.get('issues'),
             reasoning=data.get('reasoning'),
+            discrepancy_summary=data.get('discrepancy_summary'),
+            root_causes=data.get('root_causes', []),
+            requirement_checklist=data.get('requirement_checklist', []),
+            matches_reference_semantics=data.get('matches_reference_semantics'),
+            used_reference_signal=data.get('used_reference_signal'),
             consistency_bonus=data.get('consistency_bonus', 0.0),
             score_count=data.get('score_count', 0),
             created_iter=data.get('created_iter', 0),
@@ -155,7 +162,7 @@ class Problem:
 
     Lifecycle:
     1. Initialization: Static data from dataloader
-    2. Evolution: pool, selected_candidates, is_consistent (reset per M run)
+    2. Evolution: pool, selected_candidates (reset per M run)
     3. Export: final candidates for output
     """
     # =========================================================================
@@ -176,7 +183,6 @@ class Problem:
     pool: Optional[Any] = None              # Pool instance (candidate pool)
     early_stop: bool = False                # Whether early stopped
     early_stop_reason: Optional[str] = None # Reason for early stop
-    is_consistent: bool = False             # Whether candidates are consistent
     selected_candidates: List[Any] = field(default_factory=list)
     top_k_candidates: List[Any] = field(default_factory=list)
     n_valid: int = 0                        # Number of valid candidates in pool
