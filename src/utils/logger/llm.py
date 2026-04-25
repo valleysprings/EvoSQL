@@ -19,10 +19,12 @@ class LLMLogger:
         log_dir: str,
         model_tag: str = "model",
         enabled: bool = True,
+        tokenizer = None,
     ):
         self.enabled = enabled
         self.log_dir = log_dir
         self.model_tag = model_tag
+        self.tokenizer = tokenizer
         self.log_file = None
         self.call_count = 0
         self.suffix = ""
@@ -32,6 +34,96 @@ class LLMLogger:
             # Don't create file here; reset() or first log() will create it.
             # This avoids 0-byte ghost files when reset(suffix) is called later.
             self.log_file = os.path.join(log_dir, f'{model_tag}_llm.jsonl')
+
+    @staticmethod
+    def _extract_message_text(content: Any) -> str:
+        if content is None:
+            return ""
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = []
+            for item in content:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict):
+                    if item.get("type") == "text":
+                        parts.append(item.get("text", ""))
+                    elif "content" in item:
+                        parts.append(str(item.get("content", "")))
+            return "".join(parts)
+        return str(content)
+
+    def _estimate_tokens(self, text: str) -> Optional[int]:
+        if self.tokenizer is None:
+            return None
+        try:
+            return len(self.tokenizer.encode(text, add_special_tokens=False))
+        except TypeError:
+            try:
+                return len(self.tokenizer.encode(text))
+            except Exception:
+                return None
+        except Exception:
+            return None
+
+    def _summarize_messages(self, prompt: Any) -> Dict[str, Any]:
+        if not isinstance(prompt, list):
+            text = prompt if isinstance(prompt, str) else str(prompt)
+            token_count = self._estimate_tokens(text)
+            return {
+                "input_format": "text",
+                "input_message_count": 1,
+                "input_token_count_estimated": token_count,
+                "input_role_stats": {
+                    "user": {
+                        "message_count": 1,
+                        "token_count_estimated": token_count,
+                    }
+                },
+            }
+
+        role_stats: Dict[str, Dict[str, Any]] = {}
+        total_tokens = 0
+        has_token_estimate = False
+
+        for message in prompt:
+            role = message.get("role", "unknown")
+            text = self._extract_message_text(message.get("content"))
+            token_count = self._estimate_tokens(text)
+
+            stats = role_stats.setdefault(
+                role,
+                {
+                    "message_count": 0,
+                    "token_count_estimated": 0,
+                },
+            )
+            stats["message_count"] += 1
+            if token_count is not None:
+                stats["token_count_estimated"] += token_count
+                total_tokens += token_count
+                has_token_estimate = True
+
+        return {
+            "input_format": "messages",
+            "input_message_count": len(prompt),
+            "input_token_count_estimated": total_tokens if has_token_estimate else None,
+            "input_role_stats": role_stats,
+        }
+
+    def _response_token_count(self, response_obj: Any, response_text: str) -> Optional[int]:
+        token_ids = getattr(response_obj, "token_ids", None)
+        if token_ids:
+            return len(token_ids)
+
+        usage = getattr(response_obj, "usage", None)
+        if isinstance(usage, dict):
+            completion_tokens = usage.get("completion_tokens")
+            if completion_tokens is not None:
+                return int(completion_tokens)
+
+        return self._estimate_tokens(response_text)
 
     def reset(self, suffix: str = ""):
         """Reset for a new run."""
@@ -45,7 +137,8 @@ class LLMLogger:
         phase: str,
         iteration: int,
         prompts: List[str],
-        responses: List[List[str]],
+        responses: Optional[List[List[str]]] = None,
+        outputs: Optional[List[Any]] = None,
         problem_indices: List[int] = None,
         sampling_params: Dict[str, Any] = None,
         extra: Dict[str, Any] = None,
@@ -72,9 +165,50 @@ class LLMLogger:
         log_file = os.path.join(self.log_dir, f'{self.model_tag}{self.suffix}_round{iteration}_{phase}.jsonl')
 
         with open(log_file, 'a') as f:
-            for i, (prompt, resp_list) in enumerate(zip(prompts, responses)):
+            for i, prompt in enumerate(prompts):
+                output = outputs[i] if outputs else None
+                resp_list = responses[i] if responses is not None else []
+                if not resp_list and output is not None:
+                    resp_list = [o.text for o in getattr(output, 'outputs', [])]
+
+                prompt_stats = self._summarize_messages(prompt)
+                prompt_token_ids = getattr(output, 'prompt_token_ids', None) if output is not None else None
+                input_token_count = len(prompt_token_ids) if prompt_token_ids else prompt_stats.get('input_token_count_estimated')
+
+                output_details = []
+                output_token_count = 0
+                has_output_tokens = False
+
+                if output is not None and getattr(output, 'outputs', None) is not None:
+                    for response_idx, response_obj in enumerate(output.outputs):
+                        response_text = getattr(response_obj, 'text', '')
+                        token_count = self._response_token_count(response_obj, response_text)
+                        output_details.append({
+                            'response_idx': response_idx,
+                            'completion_token_count': token_count,
+                            'token_count': token_count,
+                            'finish_reason': getattr(response_obj, 'finish_reason', None),
+                        })
+                        if token_count is not None:
+                            output_token_count += token_count
+                            has_output_tokens = True
+                else:
+                    for response_idx, response_text in enumerate(resp_list):
+                        token_count = self._estimate_tokens(response_text)
+                        output_details.append({
+                            'response_idx': response_idx,
+                            'completion_token_count': token_count,
+                            'token_count': token_count,
+                            'finish_reason': None,
+                        })
+                        if token_count is not None:
+                            output_token_count += token_count
+                            has_output_tokens = True
+
+                output_token_value = output_token_count if has_output_tokens else None
                 entry = {
                     'call_id': self.call_count,
+                    'role': phase,
                     'phase': phase,
                     'iteration': iteration,
                     'prompt_idx': i,
@@ -82,6 +216,21 @@ class LLMLogger:
                     'timestamp': ts,
                     'input': prompt,
                     'output': resp_list,
+                    'input_format': prompt_stats['input_format'],
+                    'input_message_count': prompt_stats['input_message_count'],
+                    'input_role_stats': prompt_stats['input_role_stats'],
+                    'infill_token_count': input_token_count,
+                    'prompt_token_count': input_token_count,
+                    'input_token_count': input_token_count,
+                    'output_count': len(resp_list),
+                    'output_token_count': output_token_value,
+                    'completion_token_count': output_token_value,
+                    'total_token_count': (
+                        (input_token_count or 0) + (output_token_value or 0)
+                        if input_token_count is not None or output_token_value is not None
+                        else None
+                    ),
+                    'output_details': output_details,
                 }
                 if sampling_params:
                     entry['sampling_params'] = sampling_params

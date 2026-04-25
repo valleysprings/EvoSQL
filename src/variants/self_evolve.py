@@ -25,7 +25,6 @@ from typing import List, Dict, Any, Optional
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../..'))
 
-from prompt.inference import build_elicit_prompt as raw_elicit_fn
 from base import generator
 from memory.pool import Pool
 from memory.selection import uniform_select
@@ -99,14 +98,26 @@ class SelfEvolve:
 
     def setup(self):
         """Initialize model and tokenizer."""
-        from transformers import AutoTokenizer
-        from config import create_llm
+        from config import create_llm, get_backend
 
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            self.model_name,
-            trust_remote_code=True,
-            local_files_only=True
-        )
+        self.tokenizer = None
+        self.backend = get_backend()
+
+        if self.backend != "openai":
+            from transformers import AutoTokenizer
+
+            tokenizer_kwargs = {
+                "trust_remote_code": True,
+                "local_files_only": True,
+            }
+            model_name_lower = self.model_name.lower()
+            if "mistral" in model_name_lower or "ministral" in model_name_lower:
+                tokenizer_kwargs["fix_mistral_regex"] = True
+
+            self.tokenizer = AutoTokenizer.from_pretrained(
+                self.model_name,
+                **tokenizer_kwargs,
+            )
 
         # Unified LLM I/O logger
         from utils.logger.llm import LLMLogger
@@ -114,11 +125,14 @@ class SelfEvolve:
             base_log_dir = os.path.join('logs', 'single_turn', self.limit_prefix, self.dataset, self.model_tag)
         else:
             base_log_dir = os.path.join('logs', 'multi_turn', self.limit_prefix, self.method_tag, self.dataset, self.model_tag)
+        if self.log_suffix:
+            base_log_dir = os.path.join(base_log_dir, self.log_suffix)
 
         self.llm_logger = LLMLogger(
             log_dir=os.path.join(base_log_dir, 'llm') if self.debug else None,
             model_tag=self.model_tag,
             enabled=self.debug,
+            tokenizer=getattr(self, 'tokenizer', None),
         )
 
         from utils.logger.execution import ExecutionLogger
@@ -128,7 +142,7 @@ class SelfEvolve:
             model_tag=self.model_tag,
         )
 
-        self.logger.info(f"Loading model: {self.model_name}")
+        self.logger.info(f"Loading {self.backend} model: {self.model_name}")
         self.llm = create_llm(
             model_name=self.model_name,
             tp_size=self.tp_size,
@@ -223,7 +237,6 @@ class SelfEvolve:
             for problem in problems:
                 prompt = generator.build_elicit_prompt(
                     problem=problem,
-                    build_elicit_fn=raw_elicit_fn,
                     render_prompt_fn=self.render_prompt
                 )
                 requests.append(prompt)
@@ -232,12 +245,12 @@ class SelfEvolve:
             self.logger.debug(requests[0][:2000] + "..." if len(requests[0]) > 2000 else requests[0])
             self.logger.debug("=" * 50)
 
-            self.logger.step(f"[vLLM] Generating {K} candidates per problem (temp={temperature})...")
+            self.logger.step(f"[LLM] Generating {K} candidates per problem (temp={temperature})...")
             from base.llm_exec import execute_with_generation_config
             outputs = execute_with_generation_config(
                 self.llm, requests, n=K, temperature=temperature, max_tokens=max_tokens,
-                time_logger=self.time_logger, phase='vllm_elicit',
-                extra_metadata={'K': K, 'iteration': iteration},
+                time_logger=self.time_logger, phase='llm_elicit',
+                extra_metadata={'K': K, 'iteration': iteration, 'stage': 'elicit'},
                 llm_logger=self.llm_logger, llm_phase="elicit", iteration=iteration,
                 problem_indices=list(range(len(requests)))
             )
@@ -254,7 +267,8 @@ class SelfEvolve:
             self.time_logger.start('exec')
             execute_to_pool(
                 problems=problems,
-                responses_or_outputs=all_responses,
+                responses_or_outputs=outputs,
+                metadata=[{'prob_idx': i, 'role': 'elicit', 'stage': 'elicit'} for i in range(len(problems))],
                 source="elicit",
                 iteration=iteration,
                 sql_timeout=self.sql_timeout,
@@ -296,7 +310,6 @@ class SelfEvolve:
                     for _ in range(num_prompts):
                         prompt = generator.build_elicit_prompt(
                             problem=problem,
-                            build_elicit_fn=raw_elicit_fn,
                             render_prompt_fn=self.render_prompt
                         )
                         all_requests.append(prompt)
@@ -329,13 +342,13 @@ class SelfEvolve:
                 self.logger.debug("=" * 50)
 
             # Generate outputs
-            self.logger.step(f"[vLLM] Generating {len(all_requests)} prompts × {outputs_per_prompt} outputs...")
+            self.logger.step(f"[LLM] Generating {len(all_requests)} prompts × {outputs_per_prompt} outputs...")
 
             from base.llm_exec import execute_with_generation_config
             outputs = execute_with_generation_config(
                 self.llm, all_requests, n=outputs_per_prompt, temperature=temperature, max_tokens=max_tokens,
-                time_logger=self.time_logger, phase='vllm_aggregate',
-                extra_metadata={'iteration': iteration, 'M': outputs_per_prompt},
+                time_logger=self.time_logger, phase='llm_aggregate',
+                extra_metadata={'iteration': iteration, 'M': outputs_per_prompt, 'stage': 'aggregate'},
                 llm_logger=self.llm_logger, llm_phase="aggregate", iteration=iteration,
                 problem_indices=request_metadata
             )
@@ -354,7 +367,8 @@ class SelfEvolve:
             self.time_logger.start('exec')
             execute_to_pool(
                 problems=problems,
-                responses_or_outputs=grouped_responses,
+                responses_or_outputs=outputs,
+                metadata=[{'prob_idx': prob_idx, 'role': 'aggregate', 'stage': 'aggregate'} for prob_idx in request_metadata],
                 source="aggregate",
                 iteration=iteration,
                 sql_timeout=self.sql_timeout,
@@ -389,4 +403,3 @@ class SelfEvolve:
         self.logger.info(f"  Exec timeout: {self.sql_timeout}s")
         self.logger.info(f"  Debug mode: {self.debug}")
         self.logger.info(f"  Verbose mode: {self.verbose}")
-

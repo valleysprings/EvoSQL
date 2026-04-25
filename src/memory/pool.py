@@ -362,9 +362,9 @@ class Pool:
         valid_only: bool = True,
     ) -> List[Dict]:
         """
-        Get top-K candidates sorted by UCB score (Eq. 9).
+        Get top-K candidates sorted by utility.
 
-        Uses the ucb_score already computed by update_scores(). No on-the-fly
+        Uses the utility already computed by update_scores(). No on-the-fly
         recomputation — scores are always up-to-date after each critic round.
 
         Args:
@@ -373,7 +373,7 @@ class Pool:
             valid_only: Only consider valid candidates
 
         Returns:
-            Top-K candidates sorted by UCB score (descending)
+            Top-K candidates sorted by utility (descending)
         """
         if t is None:
             t = self.current_iter
@@ -383,7 +383,7 @@ class Pool:
         if not base:
             return []
 
-        base.sort(key=lambda c: c.ucb_score, reverse=True)
+        base.sort(key=lambda c: c.utility, reverse=True)
         return base[:k]
 
 
@@ -395,15 +395,14 @@ class Pool:
         self,
         scored_candidates: List[Dict],
         gamma: float = 0.9,
-        consistency_weight: float = 0.5,
-        ucb_kappa: float = 1.0,
-        conf_threshold: float = 5.0,
+        consistency_weight: float = 1.0,
+        tau: float = 5.0,
     ):
         """Update confidence scores. Delegates to candidate_score module."""
         update_candidate_scores(
             self.candidates, scored_candidates, self.current_iter,
             self._normalize_sql, gamma, consistency_weight,
-            ucb_kappa, conf_threshold
+            tau=tau,
         )
 
     def mark_early_stop(self, iteration: int, reason: str = None):
@@ -518,7 +517,6 @@ class Pool:
                         'sql': cand.sql,
                         'raw_response': cand.raw_response,
                         'confidence': cand.confidence,
-                        'ucb_score': cand.ucb_score,
                         'utility': cand.utility,
                         'selection_count': cand.selection_count,
                         'consistency_bonus': cand.consistency_bonus,

@@ -63,6 +63,8 @@ def create_parser(config: dict = None):
     # Model and dataset
     parser.add_argument("--model", type=str, default=get_nested(config, 'model', 'path'),
                        help="Model name or path")
+    parser.add_argument("--model-tag", type=str, default=None,
+                       help="Optional model tag override used for logs/output naming")
     parser.add_argument("--critic-model", type=str,
                        default=get_nested(config, 'model', 'critic_path'),
                        help="Separate critic model (if different from --model)")
@@ -147,24 +149,28 @@ def create_parser(config: dict = None):
                        default=get_nested(config, 'self_evolve', 'markovian', default=False))
 
     # Co-evolve specific
+    parser.add_argument("--valid-ratio-threshold", type=float,
+                       default=get_nested(config, 'consistency', 'valid_ratio_threshold', default=0.9))
+    parser.add_argument("--consistency-threshold", type=float,
+                       default=get_nested(config, 'consistency', 'consistency_threshold', default=0.9))
     parser.add_argument("--force-evolve", action="store_true",
                        default=get_nested(config, 'co_evolve', 'force_evolve', default=False))
     parser.add_argument("--none-supplement-ratio", type=float,
                        default=get_nested(config, 'co_evolve', 'none_supplement_ratio', default=0.5))
     parser.add_argument("--max-candidates-per-target", type=int,
                        default=get_nested(config, 'co_evolve', 'max_candidates_per_target', default=4))
+    parser.add_argument("--disable-group-critic", action="store_true",
+                       default=not get_nested(config, 'co_evolve', 'use_group_critic', default=True),
+                       help="Disable group critic and fall back to per-candidate critic calls")
     parser.add_argument("--gamma", type=float,
                        default=get_nested(config, 'co_evolve', 'gamma', default=0.9))
     parser.add_argument("--consistency-weight", type=float,
-                       default=get_nested(config, 'co_evolve', 'consistency_weight', default=0.6))
+                       default=get_nested(config, 'co_evolve', 'consistency_weight', default=1.0))
     parser.add_argument("--min-active-ratio", type=float,
                        default=get_nested(config, 'co_evolve', 'min_active_ratio', default=0.2))
-    parser.add_argument("--ucb-kappa", type=float,
-                       default=get_nested(config, 'co_evolve', 'ucb_kappa', default=1.0),
-                       help="κ: UCB exploration coefficient (Eq. 9)")
-    parser.add_argument("--consistency-conf-threshold", type=float,
-                       default=get_nested(config, 'co_evolve', 'consistency_conf_threshold', default=5.0),
-                       help="s0: min confidence for consistency count (Eq. 8)")
+    parser.add_argument("--tau", type=float,
+                       default=get_nested(config, 'co_evolve', 'tau', default=5.0),
+                       help="tau: min confidence for consistency count (Eq. 8)")
 
     # Selection (softmax sampling)
     parser.add_argument("--use-linear-decay", action="store_true",
@@ -267,5 +273,7 @@ def parse_args():
             "--use-gold-answer-for-teacher requires --training. "
             "Gold answer access is disabled for eval/inference runs."
         )
+
+    args.use_group_critic = not args.disable_group_critic
 
     return args

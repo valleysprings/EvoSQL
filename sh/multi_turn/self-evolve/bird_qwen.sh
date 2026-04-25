@@ -1,5 +1,5 @@
 #!/bin/bash
-# Bird Origin Machine 1: 前 4 个 origin 模型, Tp=2, chunk=200
+# Bird Qwen Family: 运行 8 个 qwen family 模型 on GPU 0-7
 # Usage: bash bird_qwen.sh [self-evolve|co-evolve|adaptive]
 
 set -e
@@ -13,53 +13,54 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/../common_config.sh"
 
 LOG_VERSION="${RUN_LABEL}"
-export TP_SIZE=2
-export LOG_SUFFIX=machine1
+export TP_SIZE=1
 BIRD_SCRIPT="${SCRIPT_DIR}/../standard/bird.sh"
 LOG_DIR="logs/multi_turn/${LIMIT_PREFIX}${LOG_VERSION}/bird/"
 
-mkdir -p "$LOG_DIR"
-
 echo "========================================================================"
-echo "Bird Origin Machine 1: 4 models, Tp=2, chunk=${CHUNK_SIZE}"
+echo "Bird Qwen Family: Running 8 models on GPU 0-7 (Tp=1, chunk=${CHUNK_SIZE})"
 echo "========================================================================"
-echo "Version: ${VERSION} | Limit: ${LIMIT} | Resume: ${RESUME} | Debug: ${DEBUG}"
+echo "Version: ${VERSION} | Limit: ${LIMIT} | Resume: ${RESUME} | Debug: ${DEBUG} | Delay: ${DELAY}s"
 echo "========================================================================"
 
 trap '' HUP
 
 run_on_gpu() {
-    local gpus=$1; local script=$2; local log=$3
+    local gpu=$1; local script=$2; local log=$3
     shift 3
+    local enable_thinking=$3
     if [ "$DELAY" -gt 0 ] 2>/dev/null; then
-        ( sleep $DELAY && CUDA_VISIBLE_DEVICES=$gpus TP_SIZE=2 CHUNK_SIZE=$CHUNK_SIZE VERSION=$VERSION LIMIT=$LIMIT RESUME=$RESUME DEBUG=$DEBUG PROMPT_STYLE=$PROMPT_STYLE bash "$script" "$@" ) > "$log" 2>&1 &
-        echo "  GPU $gpus: $(basename $script) $1 (PID: $!) [delayed ${DELAY}s]"
+        ( sleep $DELAY && CUDA_VISIBLE_DEVICES=$gpu TP_SIZE=1 CHUNK_SIZE=$CHUNK_SIZE VERSION=$VERSION LIMIT=$LIMIT RESUME=$RESUME DEBUG=$DEBUG PROMPT_STYLE=$PROMPT_STYLE ENABLE_THINKING="$enable_thinking" bash "$script" "$1" "$2" ) > "$log" 2>&1 &
+        echo "  GPU $gpu: $2 (PID: $!) [delayed ${DELAY}s]"
     else
-        CUDA_VISIBLE_DEVICES=$gpus TP_SIZE=2 CHUNK_SIZE=$CHUNK_SIZE VERSION=$VERSION LIMIT=$LIMIT RESUME=$RESUME DEBUG=$DEBUG PROMPT_STYLE=$PROMPT_STYLE bash "$script" "$@" > "$log" 2>&1 &
-        echo "  GPU $gpus: $1 (PID: $!)"
+        CUDA_VISIBLE_DEVICES=$gpu TP_SIZE=1 CHUNK_SIZE=$CHUNK_SIZE VERSION=$VERSION LIMIT=$LIMIT RESUME=$RESUME DEBUG=$DEBUG PROMPT_STYLE=$PROMPT_STYLE ENABLE_THINKING="$enable_thinking" bash "$script" "$1" "$2" > "$log" 2>&1 &
+        echo "  GPU $gpu: $2 (PID: $!)"
     fi
 }
 
-echo "Starting Bird origin experiments (4 models, Tp=2)..."
-
-MODELS=(
-    "models/qwen2.5-coder-3b|qwen2.5-coder-3b"
-    "models/qwen2.5-coder-7b|qwen2.5-coder-7b"
-    "models/qwen3-4b|qwen3-4b"
-    "models/qwen3-30b|qwen3-30b"
+CASES=(
+    "qwen3-4b-think|models/qwen3-4b|true"
+    "qwen3-4b-nothink|models/qwen3-4b|false"
+    "qwen3-8b-think|models/qwen3-8b|true"
+    "qwen3-8b-nothink|models/qwen3-8b|false"
+    "qwen2.5-coder-3b|models/qwen2.5-coder-3b|"
+    "qwen2.5-coder-7b|models/qwen2.5-coder-7b|"
+    "sql-r1-7b|models/sql-r1-7b|"
+    "omni7b|models/omnisql-7b|"
 )
 
-GPU_PAIRS=("0,1" "2,3" "4,5" "6,7")
+GPU_IDS=("0" "1" "2" "3" "4" "5" "6" "7")
 
-for i in "${!MODELS[@]}"; do
-    IFS='|' read -r model_path model_tag <<< "${MODELS[$i]}"
-    model_log_dir="${LOG_DIR}/${model_tag}"
+echo "Starting Bird qwen family experiments (8 models on GPU 0-7)..."
+for i in "${!CASES[@]}"; do
+    IFS='|' read -r name model_path enable_thinking <<< "${CASES[$i]}"
+    model_log_dir="${LOG_DIR}/${name}"
     mkdir -p "$model_log_dir"
-    run_on_gpu "${GPU_PAIRS[$i]}" "${BIRD_SCRIPT}" "${model_log_dir}/shell.log" "$model_path" "$model_tag"
+    run_on_gpu "${GPU_IDS[$i]}" "${BIRD_SCRIPT}" "${model_log_dir}/shell.log" "$model_path" "$name" "$enable_thinking"
 done
 
 echo ""
 echo "Monitor: tail -f ${LOG_DIR}/*/shell.log"
 echo "Waiting for all experiments to complete..."
 wait
-echo "Bird Origin Machine 1 completed!"
+echo "Bird qwen family sweep completed!"

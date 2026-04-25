@@ -7,7 +7,7 @@
 </p>
 </div>
 
-**TTS²** (Test-Time Scaling for Text2SQL) is a framework for improving SQL generation quality through multi-round evolution at inference time. It supports both generator-only `self-evolve` and critic-guided `co-evolve`, together with variant-specific SDPO fine-tuning and an experience memory bank that supplies mutation sources for online refinement.
+**TTS²** (Test-Time Scaling for Text2SQL) is a framework for improving SQL generation quality through multi-round evolution at inference time. It supports both generator-only `self-evolve` and critic-guided `co-evolve`, together with variant-specific SDPO fine-tuning.
 
 ## Paradigm for current Inference-time Text2SQL
 
@@ -30,8 +30,6 @@ Key Features:
 - **Test-Time Scaling**: Improve SQL quality through $K$ rollouts, $M$ candidate aggregation, and up to $T$ refinement rounds
 - **Unified Evolution Support**: The framework supports both `self-evolve` (generator-only) and `co-evolve` (critic-guided) inference-time refinement
 - **Variant-specific SDPO Fine-Tuning**: We provide SDPO-based fine-tuning recipes tailored to both self-evolve and co-evolve training targets
-- **Experience Memory Bank**: Accumulated experience provides enough mutation sources for online mutation and adaptive routing in harder cases
-
 
 ## Installation
 
@@ -68,15 +66,15 @@ pip install llamafactory trl peft
 pip install verl==0.6.0
 ```
 
-`SDPO` is separate from the minimal training install above. The multi-turn SDPO pipeline under `sh/multi_turn/training/generator/pipeline/` expects an additional SDPO-enabled VERL checkout and uses `SDPO_VERL_ROOT` at runtime:
+`SDPO` uses the SDPO-enabled VERL environment under `sh/training/sdpo/`, rather than the minimal standard VERL install above. `SDPO_VERL_ROOT` is optional and only needed if you want to force a specific local SDPO checkout onto `PYTHONPATH`:
 
 ```bash
-# Example: point to an SDPO-capable VERL workspace
+# Optional: point to a local SDPO-capable VERL workspace
 export SDPO_VERL_ROOT=/path/to/SDPO
 export PYTHONPATH="$SDPO_VERL_ROOT:$PWD/src:$PYTHONPATH"
 ```
 
-The standalone two-stage SDPO launchers under `sh/multi_turn/training/generator/pipeline/` check that `$SDPO_VERL_ROOT/verl` exists and then start the online self-distillation path with `actor.policy_loss.loss_mode=sdpo`. The canonical build entrypoint is `sh/multi_turn/training/generator/pipeline/build_sdpo_seed_dataset.sh`, which prepares a model-agnostic SynSQL seed dataset; stage-1 execution conditioning is produced online during rollout, and the stage launchers can auto-build the seed parquet when missing. `pip install verl==0.6.0` is enough for standard VERL-based GRPO training, but not for the SDPO pipeline in this repo.
+Stage 1 and stage 2 both launch from `sh/training/sdpo/` using the SDPO VERL training stack.
 
 ## Quick Start
 
@@ -91,9 +89,6 @@ VERSION=self-evolve PROMPT_STYLE=no_exec bash sh/multi_turn/self-evolve/bird_ful
 
 # Co-Evolve (Recommended)
 VERSION=co-evolve bash sh/multi_turn/co-evolve/bird_full.sh
-
-# Co-Evolve with experience mode
-VERSION=adaptive bash sh/multi_turn/co-evolve/bird_full.sh
 
 # With sample limit (for quick testing)
 LIMIT=100 VERSION=co-evolve bash sh/multi_turn/co-evolve/bird_full.sh
@@ -111,10 +106,10 @@ TTS2/
 │   │   ├── critic.py                 # Critic operator (scoring + target)
 │   │   ├── code_exec.py              # SQL execution helpers
 │   │   ├── llm_exec.py               # Batched LLM execution
-│   │   ├── router.py                 # Adaptive routing helpers
+│   │   ├── router.py                 # Routing helpers
 │   │   └── early_stop.py             # Early stopping policy
 │   ├── memory/                   # Candidate management
-│   │   ├── pool.py                   # Candidate + experience pool
+│   │   ├── pool.py                   # Candidate pool
 │   │   ├── score.py                  # Temporal decay + consistency bonus
 │   │   └── selection.py              # Sampling strategies
 │   ├── variants/                 # Method implementations
@@ -145,22 +140,22 @@ TTS2/
 
 ## Canonical Methods
 
-| Feature | Self-Evolve | Co-Evolve (Recommended) | Co-Evolve + Experience |
-|---------|-------------|-------------------------|------------------------|
-| Refinement signal | Prompt aggregation | Critic diagnosis + execution | Critic diagnosis + experience memory |
-| Verifier | SQL Execution | Execution + LLM Scoring | Execution + LLM Scoring |
-| Routing | Fixed | Consistency-aware | Adaptive difficulty-aware |
-| Auxiliary memory | No | No | Yes |
-| Typical flag | `--method self-evolve` | `--method co-evolve` | `--method co-evolve --use-experience` |
+| Feature | Self-Evolve | Co-Evolve (Recommended) |
+|---------|-------------|-------------------------|
+| Refinement signal | Prompt aggregation | Critic diagnosis + execution |
+| Verifier | SQL Execution | Execution + LLM Scoring |
+| Routing | Fixed | Consistency-aware |
+| Auxiliary memory | No | No |
+| Typical flag | `--method self-evolve` | `--method co-evolve` |
 
 See `src/variants/README.md` for detailed analyses of the proposed methods.
 
 ## Citation
 
 ```bibtex
-@misc{zhou2025tts2_repo,
+@misc{zhou2026tts2repo,
   title={TTS²: Test-Time Scaling Text2SQL Generation through RL-Guided Self-Evolution},
-  author={Jiawei Zhou, Chaojian Shi},
+  author={Jiawei Zhou, Jianwei Wang, Kai Wang},
   year={2026},
   howpublished={\url{https://github.com/valleysprings/TTS2}}
 }

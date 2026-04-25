@@ -10,6 +10,8 @@ openai:
   api_key: "${OPENAI_API_KEY}"
   model: "${OPENAI_MODEL}"
   verify_ssl: false
+  max_concurrency: 8
+  request_timeout: 600
 
 # vLLM engine parameters (used when backend="vllm")
 vllm:

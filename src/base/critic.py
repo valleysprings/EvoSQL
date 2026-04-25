@@ -13,16 +13,18 @@ from typing import List, Dict, Any, Optional
 
 from utils.parser.llm import (
     parse_score_and_target,
+    parse_group_score_and_target,
     get_exec_status_string,
 )
 
 from prompt.critic import (
     SCORE_AND_TARGET_TEMPLATE_NO_GT,
     SCORE_AND_TARGET_TEMPLATE_WITH_GT,
+    GROUP_SCORE_AND_TARGET_TEMPLATE_NO_GT,
     MUTATION_TARGETS,
     MUTATION_INSTRUCTIONS,
 )
-from prompt.inference import GENERATION_INSTRUCTIONS
+from prompt.generator import GENERATION_INSTRUCTIONS
 
 
 # ==============================================================================
@@ -74,6 +76,44 @@ def critic_prompt(
         targets_list=targets_list,
     )
 
+
+def critic_group_prompt(
+    question: str,
+    candidates: List[Dict[str, Any]],
+    prior_cumulative_summary: str = "",
+    available_targets: list = None,
+) -> str:
+    """Build one critic prompt for a whole candidate batch of a problem."""
+    if available_targets is None:
+        available_targets = MUTATION_TARGETS
+
+    clean_question = question
+    suffix = "\n\n" + GENERATION_INSTRUCTIONS
+    if clean_question.endswith(suffix):
+        clean_question = clean_question[:-len(suffix)].rstrip()
+
+    targets_list = "\n".join([f"- {t}: {MUTATION_INSTRUCTIONS.get(t, '')}" for t in available_targets])
+
+    parts = []
+    for idx, cand in enumerate(candidates, 1):
+        exec_status = get_exec_status_string(cand.exec_info)
+        parts.append(
+            f"""### Candidate {idx}
+SQL:
+```sql
+{cand.sql}
+```
+Execution: {exec_status}
+"""
+        )
+
+    return GROUP_SCORE_AND_TARGET_TEMPLATE_NO_GT.format(
+        question=clean_question,
+        prior_cumulative_summary=prior_cumulative_summary or "None yet.",
+        candidates_block="\n".join(parts).strip(),
+        targets_list=targets_list,
+    )
+
 # =============================================================================
 # Main Critic Operators
 # =============================================================================
@@ -88,9 +128,8 @@ def critic(
     verifier_max_tokens: int = 1024,
     # Score computation
     gamma: float = 0.9,
-    consistency_weight: float = 0.5,
-    ucb_kappa: float = 1.0,
-    conf_threshold: float = 5.0,
+    consistency_weight: float = 1.0,
+    tau: float = 5.0,
     # Logging
     logger = None,
     time_logger = None,
@@ -98,6 +137,7 @@ def critic(
     llm_logger = None,
     iteration: int = 0,
     use_gold_answer_for_teacher: bool = False,
+    use_group_critic: bool = False,
 ) -> int:
     """
     Score ALL candidates and select mutation targets.
@@ -114,8 +154,7 @@ def critic(
         verifier_max_tokens: Max tokens for verifier response
         gamma: Decay factor for temporal score
         consistency_weight: λ_cons for Eq. 7
-        ucb_kappa: κ exploration coefficient for Eq. 9
-        conf_threshold: s0 min confidence for consistency count (Eq. 8)
+        tau: Min confidence for consistency count (Eq. 8)
         logger: Main logger
         time_logger: Time tracking logger
         llm_logger: LLM I/O logger
@@ -128,6 +167,7 @@ def critic(
     all_prompts = []
     prompt_to_idx = []  # (prob_idx, cand_idx_in_unscored_list)
     unscored_lists = []
+    grouped_prompts = []  # (prob_idx, [cand_idx...], prompt)
     n_invalid_scored_zero = 0
     invalid_reasons = {}  # Track invalid reasons locally: (prob_idx, cand_idx) -> reason
 
@@ -162,18 +202,30 @@ def critic(
                     invalid_reasons[(prob_idx, cand_idx)] = 'empty_result'
                 n_invalid_scored_zero += 1
 
-            # Build prompt for critic
-            exec_status = get_exec_status_string(exec_info)
-            prompt = critic_prompt(
-                question=problem.prompt,
-                sql=sql,
-                exec_status=exec_status,
-                gold_sql=problem.gold_sql if use_gold_answer_for_teacher else None,
-            )
-            all_prompts.append(render_prompt_fn(prompt, phase="critic"))
-            prompt_to_idx.append((prob_idx, cand_idx))
+            if not use_group_critic:
+                # Build prompt for critic
+                exec_status = get_exec_status_string(exec_info)
+                prompt = critic_prompt(
+                    question=problem.prompt,
+                    sql=sql,
+                    exec_status=exec_status,
+                    gold_sql=problem.gold_sql if use_gold_answer_for_teacher else None,
+                )
+                all_prompts.append(render_prompt_fn(prompt, phase="critic"))
+                prompt_to_idx.append((prob_idx, cand_idx))
 
-    total_unscored = len(all_prompts)
+        if use_group_critic:
+            scored_candidate_indices = [i for i, cand in enumerate(unscored) if cand.sql]
+            if scored_candidate_indices:
+                group_candidates = [unscored[i] for i in scored_candidate_indices]
+                prompt = critic_group_prompt(
+                    question=problem.prompt,
+                    candidates=group_candidates,
+                    prior_cumulative_summary=getattr(problem, 'cumulative_summary', '') or '',
+                )
+                grouped_prompts.append((prob_idx, scored_candidate_indices, render_prompt_fn(prompt, phase="critic")))
+
+    total_unscored = len(grouped_prompts) if use_group_critic else len(all_prompts)
 
     if n_invalid_scored_zero > 0 and logger:
         logger.detail(f"Scored {n_invalid_scored_zero} invalid candidates as 0 (syntax error/empty/timeout)")
@@ -181,78 +233,108 @@ def critic(
     # === vLLM scoring (only if there are unscored candidates) ===
     if total_unscored > 0:
         if logger:
-            logger.detail(f"Scoring {total_unscored} candidates via critic...")
+            mode = "group critic" if use_group_critic else "critic"
+            logger.detail(f"Scoring {total_unscored} {'problems' if use_group_critic else 'candidates'} via {mode}...")
 
         from base.llm_exec import execute_with_critic_config
+        prompts = [p for _prob_idx, _cand_idxs, p in grouped_prompts] if use_group_critic else all_prompts
+        problem_indices = [prob_idx for prob_idx, _cand_idxs, _p in grouped_prompts] if use_group_critic else [pi for pi, _ci in prompt_to_idx]
         outputs = execute_with_critic_config(
-            critic_llm, all_prompts, verifier_temperature, verifier_max_tokens,
-            time_logger=time_logger, phase='vllm_scoring'
+            critic_llm, prompts, verifier_temperature, verifier_max_tokens,
+            time_logger=time_logger, phase='llm_scoring'
         )
 
         # Log LLM call
         if llm_logger:
-            all_responses = [[o.text for o in out.outputs] for out in outputs]
-            critic_prob_indices = [pi for pi, _ci in prompt_to_idx]
             llm_logger.log(
                 phase="critic",
                 iteration=iteration,
-                prompts=all_prompts,
-                responses=all_responses,
-                problem_indices=critic_prob_indices,
+                prompts=prompts,
+                outputs=outputs,
+                problem_indices=problem_indices,
                 sampling_params={'n': 1, 'temperature': verifier_temperature, 'max_tokens': verifier_max_tokens},
+                extra={'group_critic': use_group_critic},
             )
 
-        # Parse and assign scores + targets
-        for output, (prob_idx, cand_idx) in zip(outputs, prompt_to_idx):
-            response = output.outputs[0].text
-            parsed = parse_score_and_target(response)
+        if use_group_critic:
+            for output, (prob_idx, cand_indices, _prompt) in zip(outputs, grouped_prompts):
+                response = output.outputs[0].text
+                parsed_bundle = parse_group_score_and_target(response, expected_count=len(cand_indices))
+                parsed_map = parsed_bundle.get('evaluations', {})
+                problem = problems[prob_idx]
+                cumulative_summary = parsed_bundle.get('cumulative_summary', '').strip()
+                if cumulative_summary:
+                    problem.cumulative_summary = cumulative_summary
+                for local_idx, cand_idx in enumerate(cand_indices, 1):
+                    parsed = parsed_map.get(local_idx, parse_score_and_target(""))
+                    cand = unscored_lists[prob_idx][cand_idx]
+                    invalid_reason = invalid_reasons.get((prob_idx, cand_idx))
 
-            cand = unscored_lists[prob_idx][cand_idx]
-            invalid_reason = invalid_reasons.get((prob_idx, cand_idx))
+                    cand.raw_score = parsed.get('confidence', 0.0) or 0.0
+                    cand.verifier_scores = {
+                        'alignment': parsed.get('alignment', 0),
+                        'schema': parsed.get('schema', 0),
+                        'logic': parsed.get('logic', 0),
+                        'completeness': parsed.get('completeness', 0),
+                    }
 
-            # Store raw LLM score — dynamic scores computed in score.py
-            cand.raw_score = parsed.get('confidence', 0.0) or 0.0
-            cand.verifier_scores = {
-                'alignment': parsed.get('alignment', 0),
-                'schema': parsed.get('schema', 0),
-                'logic': parsed.get('logic', 0),
-                'completeness': parsed.get('completeness', 0),
-            }
+                    cand.next_target = parsed.get('target')
 
-            if invalid_reason:
-                cand.next_target = parsed.get('target') or 'GENERAL'
-            elif parsed.get('target') is None:
-                cand.next_target = 'GENERAL'
-            else:
-                cand.next_target = parsed['target']
+                    cand.targets = parsed.get('targets', [])
+                    cand.issues = parsed.get('issues', '')
+                    cand.reasoning = parsed.get('reasoning', '')
+                    cand.discrepancy_summary = parsed.get('discrepancy_summary', '')
+                    cand.root_causes = parsed.get('root_causes', [])
+                    cand.requirement_checklist = parsed.get('requirement_checklist', [])
+                    cand.matches_reference_semantics = parsed.get('matches_reference_semantics')
+                    cand.used_reference_signal = parsed.get('used_reference_signal')
+                    cand.verifier_raw_response = response
+        else:
+            # Parse and assign scores + targets
+            for output, (prob_idx, cand_idx) in zip(outputs, prompt_to_idx):
+                response = output.outputs[0].text
+                parsed = parse_score_and_target(response)
 
-            cand.targets = parsed.get('targets', [])
-            cand.issues = parsed.get('issues', '')
-            cand.reasoning = parsed.get('reasoning', '')
-            cand.discrepancy_summary = parsed.get('discrepancy_summary', '')
-            cand.root_causes = parsed.get('root_causes', [])
-            cand.requirement_checklist = parsed.get('requirement_checklist', [])
-            cand.matches_reference_semantics = parsed.get('matches_reference_semantics')
-            cand.used_reference_signal = parsed.get('used_reference_signal')
-            cand.verifier_raw_response = response
+                cand = unscored_lists[prob_idx][cand_idx]
+                invalid_reason = invalid_reasons.get((prob_idx, cand_idx))
+
+                # Store raw LLM score — dynamic scores computed in score.py
+                cand.raw_score = parsed.get('confidence', 0.0) or 0.0
+                cand.verifier_scores = {
+                    'alignment': parsed.get('alignment', 0),
+                    'schema': parsed.get('schema', 0),
+                    'logic': parsed.get('logic', 0),
+                    'completeness': parsed.get('completeness', 0),
+                }
+
+                cand.next_target = parsed.get('target')
+
+                cand.targets = parsed.get('targets', [])
+                cand.issues = parsed.get('issues', '')
+                cand.reasoning = parsed.get('reasoning', '')
+                cand.discrepancy_summary = parsed.get('discrepancy_summary', '')
+                cand.root_causes = parsed.get('root_causes', [])
+                cand.requirement_checklist = parsed.get('requirement_checklist', [])
+                cand.matches_reference_semantics = parsed.get('matches_reference_semantics')
+                cand.used_reference_signal = parsed.get('used_reference_signal')
+                cand.verifier_raw_response = response
 
     else:
         if logger:
-            logger.detail("No new unscored candidates, recomputing temporal UCB only")
+            logger.detail("No new unscored candidates, recomputing temporal utility only")
 
-    # === Always recompute UCB scores (Eq. 5→6→7→8→9) ===
+    # === Always recompute utility scores (Eq. 6→8→7) ===
     # Utility (Eq. 7) has γ^(t-t(c)) temporal decay, so ALL candidates
-    # need UCB recomputation every round as current_iter advances.
+    # need utility recomputation every round as current_iter advances.
     for problem, scored in zip(problems, unscored_lists):
         problem.pool.update_scores(
             scored,
             gamma=gamma,
             consistency_weight=consistency_weight,
-            ucb_kappa=ucb_kappa,
-            conf_threshold=conf_threshold,
+            tau=tau,
         )
 
-    # Log critic scores AFTER update_scores so confidence/utility/ucb are populated
+    # Log critic scores AFTER update_scores so confidence/utility are populated
     if critic_logger:
         for prob_idx, (problem, scored) in enumerate(zip(problems, unscored_lists)):
             if scored:

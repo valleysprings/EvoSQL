@@ -41,6 +41,7 @@ RESUME_ARG=$(get_resume_arg)
 DEBUG_ARG=$(get_debug_arg)
 LOG_SUFFIX_ARG=$(get_log_suffix_arg)
 ENABLE_THINKING_ARG=$(get_enable_thinking_arg)
+MODEL_TAG_ARG="--model-tag ${MODEL_TAG}"
 TEACHER_ARGS_LOCAL=${TEACHER_ARGS:-}
 
 # Print configuration
@@ -67,11 +68,12 @@ fi
 if [ -n "$CHUNK_SIZE" ] && [ "$CHUNK_SIZE" -gt 0 ] 2>/dev/null; then
     SHARD_ARGS="$SHARD_ARGS --chunk-size $CHUNK_SIZE"
 fi
-echo "Running M=${EXP_M_LIST} T=${EXP_T}, K=16 (${VERSION}) - loading model once..."
-python src/run.py \
+echo "Running M=${EXP_M_LIST} T=${EXP_T}, K=${K} (${VERSION}) - loading model once..."
+"${PYTHON_BIN:-python}" src/run.py \
     --model "$MODEL_PATH" --dataset "$DATASET" --split dev \
+    $MODEL_TAG_ARG \
     --output "${BASE_DIR}" $LIMIT_ARG $RESUME_ARG $DEBUG_ARG \
-    --K 16 --M-list "${EXP_M_LIST}" --T ${EXP_T} \
+    --K "${K}" --M-list "${EXP_M_LIST}" --T ${EXP_T} \
     --tp-size ${TP_SIZE:-1} --dtype bfloat16 --seed 42 \
     $SHARD_ARGS $METHOD_ARGS $TEACHER_ARGS_LOCAL $LOG_SUFFIX_ARG $ENABLE_THINKING_ARG \
     || { echo "Error in experiment"; exit 1; }

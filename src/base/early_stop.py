@@ -2,8 +2,10 @@
 Two-Level Early Stop Policy for Self-Evolve.
 
 Mechanism 1 — Per-problem consistency:
-    Check if the current round's candidates have consistent execution results.
-    If the most common result_hash ratio >= consistency_ratio → early stop.
+    Check if the top-k utility-ranked candidates are both sufficiently valid
+    and sufficiently consistent among high-confidence results.
+    If valid_ratio >= valid_ratio_threshold and the most common high-confidence
+    result_hash ratio >= consistency_ratio → early stop.
 
 Mechanism 2 — Global stop:
     If >= (1 - global_active_ratio) of problems have early stopped → terminate.
@@ -37,7 +39,9 @@ class EarlyStopPolicy:
     """
 
     # Per-problem: consistency-based
-    consistency_ratio: float = 0.75   # Most common result_hash ratio threshold
+    consistency_ratio: float = 0.9    # Most common result_hash ratio threshold
+    valid_ratio_threshold: float = 0.9
+    tau: float = 5.0
     min_rounds: int = 2               # Minimum rounds before early stop kicks in
 
     # Global: active ratio
@@ -48,7 +52,11 @@ class EarlyStopPolicy:
         from utils.logger import get_progress_logger
         logger = get_progress_logger()
         logger.info("EarlyStopPolicy Configuration:")
-        logger.info(f"  Per-problem: consistency_ratio={self.consistency_ratio}, min_rounds={self.min_rounds}")
+        logger.info(
+            f"  Per-problem: consistency_ratio={self.consistency_ratio}, "
+            f"valid_ratio_threshold={self.valid_ratio_threshold}, tau={self.tau}, "
+            f"min_rounds={self.min_rounds}"
+        )
         logger.info(f"  Global: active_ratio={self.global_active_ratio}")
 
     # =========================================================================
@@ -61,11 +69,12 @@ class EarlyStopPolicy:
         K: int,
     ) -> Tuple[bool, str]:
         """
-        Check if a problem should stop evolution based on result consistency.
+        Check if a problem should stop evolution based on top-k consistency.
 
-        Looks at all candidates with a non-None result_hash (ignoring empty/error
-        candidates). If the most common hash accounts for >= consistency_ratio
-        of those candidates, the problem is considered converged.
+        Uses the current top-k utility-ranked candidates. Early stop requires:
+        1. enough valid candidates in top-k
+        2. enough high-confidence candidates in top-k
+        3. high-confidence candidates to agree on execution result
 
         Only triggers after min_rounds iterations (so candidates have been
         mutated at least once).
@@ -81,22 +90,32 @@ class EarlyStopPolicy:
         if pool.current_iter < self.min_rounds:
             return False, f"iter={pool.current_iter} < min_rounds={self.min_rounds}"
 
-        # Collect result_hashes from candidates that have one
-        result_hashes = [
-            c.exec_info.get('result_hash')
-            for c in pool.candidates
-            if c.exec_info and c.exec_info.get('result_hash') is not None
+        top_k = pool.get_top_k(K, t=pool.current_iter, valid_only=False)
+        if not top_k:
+            return False, "empty_top_k"
+
+        valid_candidates = [c for c in top_k if c.valid]
+        valid_ratio = len(valid_candidates) / len(top_k)
+        if valid_ratio < self.valid_ratio_threshold:
+            return False, f"valid_ratio={valid_ratio:.1%} < {self.valid_ratio_threshold:.1%}"
+
+        high_conf_candidates = [
+            c for c in valid_candidates
+            if c.confidence >= self.tau and c.exec_info.get('result_hash') is not None
         ]
+        if not high_conf_candidates:
+            return False, f"no_high_conf_valid_candidates(tau={self.tau})"
 
-        if not result_hashes:
-            return False, "no_result_hash"
-
+        result_hashes = [c.exec_info.get('result_hash') for c in high_conf_candidates]
         counter = Counter(result_hashes)
-        most_common_hash, consistent_count = counter.most_common(1)[0]
-        ratio = consistent_count / len(result_hashes)
+        _most_common_hash, consistent_count = counter.most_common(1)[0]
+        ratio = consistent_count / len(high_conf_candidates)
 
         if ratio >= self.consistency_ratio:
-            return True, f"consistency={ratio:.1%} (count={consistent_count}/{len(result_hashes)})"
+            return True, (
+                f"valid_ratio={valid_ratio:.1%}, "
+                f"consistency={ratio:.1%} (count={consistent_count}/{len(high_conf_candidates)})"
+            )
 
         return False, f"consistency={ratio:.1%} < {self.consistency_ratio:.1%}"
 

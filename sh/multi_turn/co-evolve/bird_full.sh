@@ -8,7 +8,7 @@ set -e
 VERSION=${1:-${VERSION:-co-evolve}}
 LIMIT=${LIMIT:-200}
 DEBUG=${DEBUG:-1}
-DELAY=${DELAY:-7200}
+DELAY=${DELAY:-0}
 
 # Source common config for model definitions
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -118,6 +118,7 @@ def compute_score(
     return {
         "score": 0.0,
         "acc": 0.0,
+        "feedback": world_model_exec_block,
         "pred_sql": pred_sql or "",
         "format_correct": format_correct,
         "world_model_exec_block": world_model_exec_block,

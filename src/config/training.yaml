@@ -1,0 +1,217 @@
+sdpo:
+  runtime:
+    python_bin: /mnt/shared-storage-user/zhoujiawei/miniconda3/envs/sdpo/bin/python
+    project_name: TTS2-SDPO
+    nnodes: 1
+    num_gpus_per_node: 2
+    gpu_env: 2GPU
+    run_async: false
+    delay: 0
+    parallel_enabled: true
+    parallel_gpu_groups: "0,1;2,3;4,5;6,7"
+
+  dataset:
+    default: bird
+    build:
+      sample_size: 5000
+      val_ratio: 0.05
+      seed: 42
+
+  trainer:
+    seed: 42
+    total_epochs: 5
+    save_freq: 100
+    test_freq: 200
+    val_before_train: false
+    dataloader_num_workers: 32
+    reward_manager_num_processes: 24
+    rollout_dump_async: true
+    rollout_dump_num_workers: 2
+    rollout_dump_max_pending: 8
+
+  data:
+    train_batch_size: 32
+    val_batch_size: 32
+    max_prompt_length: 28672
+    max_response_length: 2048
+
+  model:
+    enable_activation_offload: false
+
+  algorithm:
+    adv_estimator: grpo
+    norm_adv_by_std_in_grpo: false
+    rollout_is_mode: token
+    rollout_is_threshold: 2.0
+
+  actor:
+    use_dynamic_bsz: false
+    ppo_mini_batch_size: 8
+    ppo_micro_batch_size_per_gpu: 2
+    learning_rate: 1.0e-5
+    fsdp_model_dtype: bfloat16
+    enable_gradient_checkpointing: true
+    fsdp_param_offload: false
+    fsdp_optimizer_offload: false
+
+  ref:
+    fsdp_param_offload: false
+
+  rollout:
+    tensor_model_parallel_size: 1
+    prompt_length: 28672
+    response_length: 2048
+    max_model_len: 32768
+    gpu_memory_utilization: 0.65
+    max_num_batched_tokens: 16384
+    max_num_seqs: 512
+    temperature: 1.0
+    n: 2
+    enable_chunked_prefill: true
+    calculate_log_probs: true
+    disable_log_stats: false
+    log_prob_micro_batch_size: 4
+    agent_num_workers_per_gpu: 2
+    attn_implementation: flash_attention_2
+
+  distillation:
+    full_logit_distillation: true
+    include_environment_feedback: true
+    environment_feedback_only_without_solution: true
+    dont_reprompt_on_self_success: true
+    reprompt_template: "{prompt}{feedback}"
+    feedback_template: "{feedback_raw}"
+    distillation_topk: 100
+    distillation_add_tail: true
+    alpha: 0.0
+    is_clip: 2.0
+    max_reprompt_len: 28672
+    teacher_regularization: ema
+    teacher_update_rate: 0.05
+
+  model_profiles:
+    qwen2.5-coder-3b:
+      data:
+        train_batch_size: 16
+        val_batch_size: 16
+      model:
+        enable_activation_offload: false
+      actor:
+        ppo_mini_batch_size: 8
+        ppo_micro_batch_size_per_gpu: 1
+        fsdp_param_offload: false
+        fsdp_optimizer_offload: false
+      ref:
+        fsdp_param_offload: false
+      rollout:
+        gpu_memory_utilization: 0.65
+        max_num_batched_tokens: 16384
+        max_num_seqs: 512
+        n: 2
+        log_prob_micro_batch_size: 8
+        agent_num_workers_per_gpu: 2
+
+    qwen2.5-coder-7b:
+      data:
+        train_batch_size: 16
+        val_batch_size: 16
+      model:
+        enable_activation_offload: false
+      actor:
+        ppo_mini_batch_size: 8
+        ppo_micro_batch_size_per_gpu: 1
+        fsdp_param_offload: false
+        fsdp_optimizer_offload: false
+      ref:
+        fsdp_param_offload: false
+      rollout:
+        gpu_memory_utilization: 0.50
+        max_num_batched_tokens: 16384
+        max_num_seqs: 512
+        n: 2
+        log_prob_micro_batch_size: 4
+        agent_num_workers_per_gpu: 2
+
+    qwen3-4b-think:
+      data:
+        train_batch_size: 12
+        val_batch_size: 12
+      model:
+        enable_activation_offload: false
+      actor:
+        ppo_mini_batch_size: 2
+        ppo_micro_batch_size_per_gpu: 1
+        fsdp_param_offload: false
+        fsdp_optimizer_offload: false
+      ref:
+        fsdp_param_offload: false
+      rollout:
+        gpu_memory_utilization: 0.6
+        max_num_batched_tokens: 32768
+        max_num_seqs: 512
+        n: 2
+        log_prob_micro_batch_size: 4
+        agent_num_workers_per_gpu: 2
+
+    qwen3-4b-nothink:
+      data:
+        train_batch_size: 12
+        val_batch_size: 12
+      model:
+        enable_activation_offload: false
+      actor:
+        ppo_mini_batch_size: 2
+        ppo_micro_batch_size_per_gpu: 1
+        fsdp_param_offload: false
+        fsdp_optimizer_offload: false
+      ref:
+        fsdp_param_offload: false
+      rollout:
+        gpu_memory_utilization: 0.6
+        max_num_batched_tokens: 32768
+        max_num_seqs: 512
+        n: 2
+        log_prob_micro_batch_size: 4
+        agent_num_workers_per_gpu: 2
+
+    qwen3-8b-think:
+      data:
+        train_batch_size: 16
+        val_batch_size: 16
+      model:
+        enable_activation_offload: false
+      actor:
+        ppo_mini_batch_size: 2
+        ppo_micro_batch_size_per_gpu: 1
+        fsdp_param_offload: false
+        fsdp_optimizer_offload: false
+      ref:
+        fsdp_param_offload: false
+      rollout:
+        gpu_memory_utilization: 0.50
+        max_num_batched_tokens: 16384
+        max_num_seqs: 512
+        n: 2
+        log_prob_micro_batch_size: 4
+        agent_num_workers_per_gpu: 4
+
+    qwen3-8b-nothink:
+      data:
+        train_batch_size: 16
+        val_batch_size: 16
+      model:
+        enable_activation_offload: false
+      actor:
+        ppo_mini_batch_size: 2
+        ppo_micro_batch_size_per_gpu: 1
+        fsdp_param_offload: false
+        fsdp_optimizer_offload: false
+      ref:
+        fsdp_param_offload: false
+      rollout:
+        gpu_memory_utilization: 0.50
+        max_num_batched_tokens: 16384
+        max_num_seqs: 512
+        n: 2
+        log_prob_micro_batch_size: 4
+        agent_num_workers_per_gpu: 4

@@ -51,12 +51,12 @@ co_evolve:
   no_skip_consistent: false     # Don't skip consistent problems (CHANGED: false = skip consistent problems)
   force_evolve: false           # Force evolution even when NONE
   gamma: 0.9                    # Temporal score decay
-  consistency_weight: 0.0       # λ_cons: Bonus for result consistency (Eq. 7)
+  consistency_weight: 1.0       # λ_cons: Bonus for result consistency (Eq. 7)
   min_active_ratio: 0.2         # Skip if active ratio < threshold
   none_supplement_ratio: 0.5    # Supplement ratio when target is NONE
   max_candidates_per_target: 4  # Max candidates per mutation target
-  ucb_kappa: 1.0                # κ: UCB exploration coefficient (Eq. 9)
-  consistency_conf_threshold: 5.0  # s0: min confidence for consistency count (Eq. 8)
+  use_group_critic: true        # One critic call per problem instead of per candidate
+  tau: 5.0                      # Min confidence for consistency count (Eq. 8)
 
 # Experience mode (co-evolve with adaptive routing and auxiliary SQL)
 experience:

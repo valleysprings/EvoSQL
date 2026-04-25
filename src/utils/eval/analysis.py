@@ -382,12 +382,16 @@ def cmd_generate_tables(args):
                         reader = list(csv.DictReader(f))
                         for row in reader:
                             if int(row['M']) == M and int(row['T']) == T:
-                                # Use maj@16 as the metric (or greedy if T=1, M=1)
-                                val = row.get('maj@16', 'N/A')
-                                if val == 'N/A':
-                                    val = row.get('maj@8', 'N/A')
-                                if val == 'N/A':
-                                    val = row.get('maj@4', 'N/A')
+                                maj_keys = sorted(
+                                    [key for key in row.keys() if key.startswith('maj@')],
+                                    key=lambda key: int(key.split('@')[-1]),
+                                    reverse=True,
+                                )
+                                val = 'N/A'
+                                for key in maj_keys:
+                                    val = row.get(key, 'N/A')
+                                    if val != 'N/A':
+                                        break
                                 if val == 'N/A':
                                     val = row.get('greedy', '0')
                                 results[method][model][dataset] = float(val)

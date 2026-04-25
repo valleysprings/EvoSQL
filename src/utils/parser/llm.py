@@ -8,6 +8,7 @@ This module handles:
 """
 
 import re
+import json as json_module
 from typing import Dict, Any, Optional, List
 
 from prompt.critic import MUTATION_TARGETS
@@ -109,8 +110,6 @@ def _try_parse_json_format(response: str) -> Optional[Dict[str, Any]]:
     Returns:
         Parsed result dict if successful, None otherwise
     """
-    import json as json_module
-
     # Try to find JSON in response - handle nested objects
     # Pattern 1: JSON in code block
     code_block_match = re.search(r'```(?:json)?\s*(\{[\s\S]*?\})\s*```', response)
@@ -145,6 +144,38 @@ def _try_parse_json_format(response: str) -> Optional[Dict[str, Any]]:
                     pass
                 start_idx = -1
 
+    return None
+
+
+def _extract_json_object(response: str) -> Optional[Dict[str, Any]]:
+    """Extract first valid JSON object from response."""
+    code_block_match = re.search(r'```(?:json)?\s*(\{[\s\S]*?\})\s*```', response)
+    if code_block_match:
+        try:
+            data = json_module.loads(code_block_match.group(1))
+            if isinstance(data, dict):
+                return data
+        except (json_module.JSONDecodeError, ValueError, TypeError):
+            pass
+
+    brace_count = 0
+    start_idx = -1
+    for i, char in enumerate(response):
+        if char == '{':
+            if brace_count == 0:
+                start_idx = i
+            brace_count += 1
+        elif char == '}':
+            brace_count -= 1
+            if brace_count == 0 and start_idx >= 0:
+                json_str = response[start_idx:i+1]
+                try:
+                    data = json_module.loads(json_str)
+                    if isinstance(data, dict):
+                        return data
+                except (json_module.JSONDecodeError, ValueError, TypeError):
+                    pass
+                start_idx = -1
     return None
 
 
@@ -185,6 +216,7 @@ def _parse_json_data(data: Dict) -> Optional[Dict[str, Any]]:
         'root_causes': [],
         'matches_reference_semantics': None,
         'used_reference_signal': None,
+        'parsed': False,
     }
 
     try:
@@ -209,6 +241,7 @@ def _parse_json_data(data: Dict) -> Optional[Dict[str, Any]]:
         result['schema'] = min(10, max(0, float(scores['schema'])))
         result['logic'] = min(10, max(0, float(scores['logic'])))
         result['completeness'] = min(10, max(0, float(scores['completeness'])))
+        result['parsed'] = True
 
         # CONFIDENCE = avg(alignment, schema, logic, completeness)
         # Equal weight — no single dimension dominates
@@ -223,44 +256,32 @@ def _parse_json_data(data: Dict) -> Optional[Dict[str, Any]]:
         result['completeness'] = -1.0
         result['parse_error'] = str(e)
 
-    # Extract target(s) - required field
+    # Extract target(s) - optional legacy field
     try:
         raw_target = data.get('target') or data.get('targets')
-        if raw_target is None:
-            raise ValueError("Missing 'target' or 'targets' field")
+        if raw_target is not None:
+            targets = []
+            if isinstance(raw_target, list):
+                for t in raw_target:
+                    t = _normalize_target(str(t).upper())
+                    if t and t in MUTATION_TARGETS:
+                        targets.append(t)
+            elif isinstance(raw_target, str):
+                for t in raw_target.replace(',', ' ').split():
+                    t = _normalize_target(t.upper())
+                    if t and t in MUTATION_TARGETS:
+                        targets.append(t)
 
-        targets = []
-        if isinstance(raw_target, list):
-            # Multiple targets provided as list
-            for t in raw_target:
-                t = _normalize_target(str(t).upper())
-                if t and t in MUTATION_TARGETS:
-                    targets.append(t)
-        elif isinstance(raw_target, str):
-            # Single target or comma-separated
-            for t in raw_target.replace(',', ' ').split():
-                t = _normalize_target(t.upper())
-                if t and t in MUTATION_TARGETS:
-                    targets.append(t)
+            seen = set()
+            unique_targets = []
+            for t in targets:
+                if t not in seen:
+                    seen.add(t)
+                    unique_targets.append(t)
 
-        # Remove duplicates while preserving order
-        seen = set()
-        unique_targets = []
-        for t in targets:
-            if t not in seen:
-                seen.add(t)
-                unique_targets.append(t)
-
-        if len(unique_targets) == 0:
-            raise ValueError(f"No valid mutation targets found in: {raw_target}")
-
-        result['targets'] = unique_targets
-        result['target'] = unique_targets[0]  # First target for backward compatibility
-
-    except (ValueError, KeyError, TypeError, AttributeError) as e:
-        # Target parsing failed - mark with confidence=-1
-        result['confidence'] = -1.0
-        result['parse_error'] = result.get('parse_error', '') + f"; Target error: {str(e)}"
+            result['targets'] = unique_targets
+            result['target'] = unique_targets[0] if unique_targets else None
+    except (KeyError, TypeError, AttributeError):
         result['targets'] = []
         result['target'] = None
 
@@ -284,29 +305,8 @@ def _parse_json_data(data: Dict) -> Optional[Dict[str, Any]]:
     result['matches_reference_semantics'] = _normalize_bool(data.get('matches_reference_semantics'))
     result['used_reference_signal'] = _normalize_bool(data.get('used_reference_signal'))
 
-    # Conservative fallback: if discrepancy/root causes were omitted, infer mismatch from scores.
     if result['matches_reference_semantics'] is None:
-        result['matches_reference_semantics'] = all(
-            result.get(k, 0) >= 8 for k in ['alignment', 'schema', 'logic', 'completeness']
-        )
-
-    # Enforce consistency: NONE target is allowed only when semantics match.
-    if result['target'] == 'NONE' and not result['matches_reference_semantics']:
-        result['target'] = 'GENERAL'
-        result['targets'] = ['GENERAL']
-
-    # If semantics are wrong but target is NONE or missing, force a general repair target.
-    if not result['matches_reference_semantics'] and (result['target'] is None or result['target'] == 'NONE'):
-        result['target'] = 'GENERAL'
-        result['targets'] = ['GENERAL']
-
-    # If mismatch exists but no structured diagnosis was provided, mark parse failure conservatively.
-    if (not result['matches_reference_semantics']
-        and not result['discrepancy_summary']
-        and not result['root_causes']):
-        result['confidence'] = -1.0
-        result['parse_error'] = result.get('parse_error', '') + "; Missing discrepancy/root_causes for mismatch"
-        result['issues'] = result['issues'] or 'Parse failed'
+        result['matches_reference_semantics'] = False
 
     # Extract verification SQLs (for multi-hop reasoning)
     verification_sqls = data.get('verification_sqls', None)
@@ -332,6 +332,8 @@ def _normalize_target(target: str) -> str:
         return "GROUP_BY"
     elif target in ("ORDER", "ORDERBY", "ORDER BY"):
         return "ORDER_BY"
+    elif target == "NONE":
+        return "GENERAL"
     return target
 
 
@@ -432,6 +434,7 @@ def parse_score_and_target(response: str) -> Dict[str, Any]:
         'root_causes': [],
         'matches_reference_semantics': False,
         'used_reference_signal': False,
+        'parsed': False,
     }
 
     # Try to parse JSON format
@@ -441,6 +444,58 @@ def parse_score_and_target(response: str) -> Dict[str, Any]:
 
     # JSON parse failed - return default with confidence=0
     return result
+
+
+def parse_group_score_and_target(response: str, expected_count: Optional[int] = None) -> Dict[str, Any]:
+    """
+    Parse group critic response.
+
+    Expected format:
+    {"evaluations": [{"candidate_index": 1, ...single-candidate payload...}, ...]}
+    """
+    result: Dict[int, Dict[str, Any]] = {}
+    data = _extract_json_object(response)
+    if not data:
+        return {"cumulative_summary": "", "evaluations": result}
+
+    evaluations = data.get("evaluations")
+    if not isinstance(evaluations, list):
+        return {
+            "cumulative_summary": _normalize_group_cumulative_summary(data.get("cumulative_summary")),
+            "evaluations": result,
+        }
+
+    for idx, item in enumerate(evaluations, 1):
+        if not isinstance(item, dict):
+            continue
+        candidate_index = item.get("candidate_index", idx)
+        try:
+            candidate_index = int(candidate_index)
+        except (ValueError, TypeError):
+            candidate_index = idx
+        parsed = _parse_json_data(item)
+        if parsed is not None:
+            result[candidate_index] = parsed
+
+    if expected_count is not None:
+        for i in range(1, expected_count + 1):
+            result.setdefault(i, parse_score_and_target(""))
+
+    return {
+        "cumulative_summary": _normalize_group_cumulative_summary(data.get("cumulative_summary")),
+        "evaluations": result,
+    }
+
+
+def _normalize_group_cumulative_summary(value: Any) -> str:
+    """Normalize cumulative summary."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()[:3000]
+    if isinstance(value, dict):
+        return json_module.dumps(value, ensure_ascii=False)[:3000]
+    return str(value).strip()[:3000]
 
 
 # =============================================================================

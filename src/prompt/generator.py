@@ -6,14 +6,34 @@ Prompt building functions are in base/generator.py.
 """
 
 # ==============================================================================
+# ELICIT PROMPT
+# ==============================================================================
+
+GENERATION_INSTRUCTIONS = '''Think step by step, then output your final SQL in ```sql``` blocks like this:
+
+```sql
+SELECT column FROM table WHERE condition;
+```'''
+
+
+def build_elicit_prompt(question: str) -> str:
+    """Build the user prompt for initial SQL generation."""
+    return f"""{question}
+
+{GENERATION_INSTRUCTIONS}"""
+
+
+# ==============================================================================
 # AGGREGATION PROMPT TEMPLATES
 # ==============================================================================
 
 # Co-evolve: aggregated mutation with critic diagnosis
 AGGREGATED_MUTATION_TEMPLATE = """{question}
 
+{summary_section}
+
 ## {num_candidates} Candidate Cards
-Each card summarizes the current SQL, its evidence, the main discrepancy, and the next repair focus.
+Each card contains the current SQL, its execution summary, and the critic issue summary.
 
 {candidates_section}
 
@@ -24,6 +44,21 @@ SELECT column FROM table WHERE condition;
 ```
 """
 
+
+def build_aggregated_mutation_prompt(
+    question: str,
+    num_candidates: int,
+    candidates_section: str,
+    summary_section: str = "",
+) -> str:
+    """Build the co-evolve aggregation user prompt."""
+    return AGGREGATED_MUTATION_TEMPLATE.format(
+        question=question,
+        num_candidates=num_candidates,
+        candidates_section=candidates_section,
+        summary_section=summary_section.strip(),
+    )
+
 # Adaptive: aggregated mutation with experience
 AGGREGATED_MUTATION_ADAPTIVE_TEMPLATE = """{question}
 
@@ -33,12 +68,27 @@ AGGREGATED_MUTATION_ADAPTIVE_TEMPLATE = """{question}
 ## {num_candidates} Candidate Cards
 {candidates_section}
 
-Use the experience and candidate diagnosis to produce exactly ONE improved SQL in ```sql``` tags:
+Use the experience plus each candidate's execution summary and critic issue summary to produce exactly ONE improved SQL in ```sql``` tags:
 
 ```sql
 SELECT column FROM table WHERE condition;
 ```
 """
+
+
+def build_aggregated_mutation_adaptive_prompt(
+    question: str,
+    experience_section: str,
+    num_candidates: int,
+    candidates_section: str,
+) -> str:
+    """Build the adaptive aggregation user prompt."""
+    return AGGREGATED_MUTATION_ADAPTIVE_TEMPLATE.format(
+        question=question,
+        experience_section=experience_section,
+        num_candidates=num_candidates,
+        candidates_section=candidates_section,
+    )
 
 # ==============================================================================
 # ITERATION PROMPTS
@@ -76,6 +126,32 @@ Output your improved SQL in ```sql``` tags like this:
 ```sql
 SELECT column FROM table WHERE condition;
 ```"""
+
+
+def build_none_exec_aggregate_prompt(question: str, candidate_blocks: str) -> str:
+    """Build the non-exec self-evolve aggregation user prompt."""
+    return "\n".join(
+        [
+            NONE_EXEC_TASK,
+            "\n" + question.strip() + "\n",
+            "\nCandidate SQL queries (may contain mistakes):\n",
+            candidate_blocks,
+            NONE_EXEC_INSTRUCTIONS,
+        ]
+    )
+
+
+def build_exec_aggregate_prompt(question: str, candidate_blocks: str) -> str:
+    """Build the exec-based self-evolve aggregation user prompt."""
+    return "\n".join(
+        [
+            EXEC_TASK,
+            f"\n{question.strip()}\n",
+            "\nCandidate SQL queries with execution results:\n",
+            candidate_blocks,
+            EXEC_INSTRUCTIONS,
+        ]
+    )
 
 # ==============================================================================
 # AUXILIARY SQL GENERATION TEMPLATE

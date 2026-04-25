@@ -7,7 +7,6 @@ Single source of truth for:
 """
 
 from typing import List, Any, Optional, Dict
-from vllm import SamplingParams
 
 
 def _get_system_prompt(phase: str) -> str:
@@ -60,7 +59,8 @@ def execute_with_critic_config(
     if _enable_thinking_override is not None:
         chat_template_kwargs['enable_thinking'] = _enable_thinking_override
 
-    sampling_params = SamplingParams(n=1, temperature=temperature, max_tokens=max_tokens)
+    from config import create_sampling_params
+    sampling_params = create_sampling_params(n=1, temperature=temperature, max_tokens=max_tokens)
 
     if time_logger:
         time_logger.start(phase)
@@ -69,9 +69,8 @@ def execute_with_critic_config(
         time_logger.stop(phase, {'num_prompts': len(prompts)})
 
     if llm_logger:
-        responses = [[o.text for o in out.outputs] for out in outputs]
         llm_logger.log(
-            phase="critic", iteration=iteration, prompts=prompts, responses=responses,
+            phase="critic", iteration=iteration, prompts=prompts, outputs=outputs,
             problem_indices=problem_indices,
             sampling_params={'n': 1, 'temperature': temperature, 'max_tokens': max_tokens}
         )
@@ -98,7 +97,8 @@ def execute_with_generation_config(
     gen_config = get_generation_config()
     chat_template_kwargs = gen_config.get('chat_template_kwargs', {})
 
-    sampling_params = SamplingParams(n=n, temperature=temperature, max_tokens=max_tokens)
+    from config import create_sampling_params
+    sampling_params = create_sampling_params(n=n, temperature=temperature, max_tokens=max_tokens)
 
     if time_logger:
         time_logger.start(phase)
@@ -110,11 +110,11 @@ def execute_with_generation_config(
         time_logger.stop(phase, metadata)
 
     if llm_logger and llm_phase:
-        responses = [[o.text for o in out.outputs] for out in outputs]
         llm_logger.log(
-            phase=llm_phase, iteration=iteration, prompts=prompts, responses=responses,
+            phase=llm_phase, iteration=iteration, prompts=prompts, outputs=outputs,
             problem_indices=problem_indices,
-            sampling_params={'n': n, 'temperature': temperature, 'max_tokens': max_tokens}
+            sampling_params={'n': n, 'temperature': temperature, 'max_tokens': max_tokens},
+            extra=extra_metadata,
         )
 
     return outputs

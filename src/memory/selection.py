@@ -2,9 +2,9 @@
 Candidate Selection Strategies for Self-Evolve.
 
 Selection Methods:
-1. Greedy: Top-K by UCB score (Eq. 9)
+1. Greedy: Top-K by utility
 2. Uniform: Random / exec-first sampling (for self-evolve)
-3. Softmax: Softmax over UCB scores (Eq. 10, for co-evolve)
+3. Softmax: Softmax over utility scores (Eq. 10, for co-evolve)
 """
 
 import random
@@ -14,7 +14,7 @@ import numpy as np
 
 
 # =============================================================================
-# Greedy Selection (Top-K by UCB score)
+# Greedy Selection (Top-K by utility)
 # =============================================================================
 
 def greedy_select(
@@ -23,7 +23,7 @@ def greedy_select(
     valid_only: bool,
 ) -> List[Dict]:
     """
-    Greedy top-K selection by UCB score (Eq. 9).
+    Greedy top-K selection by utility.
     """
     if valid_only:
         pool = [c for c in candidates if c.valid]
@@ -33,7 +33,7 @@ def greedy_select(
     if not pool:
         return []
 
-    sorted_pool = sorted(pool, key=lambda x: x.ucb_score, reverse=True)
+    sorted_pool = sorted(pool, key=lambda x: x.utility, reverse=True)
     return sorted_pool[:k]
 
 
@@ -141,15 +141,15 @@ def softmax_sampling(
     score_offset: float,
 ) -> List[List[Dict]]:
     """
-    Eq. 10: Sample candidates into groups using softmax over UCB scores.
+    Eq. 10: Sample candidates into groups using softmax over utility scores.
 
-    P_a = exp(UCB_t(c) / T_b) / Σ exp(UCB_t(c') / T_b)
+    P_a = exp(U_t(c) / T_b) / Σ exp(U_t(c') / T_b)
 
     After sampling, selection_count is incremented on each unique
     candidate that was selected.
 
     Args:
-        candidates: All scored candidates from pool (with ucb_score already computed)
+        candidates: All scored candidates from pool (with utility already computed)
         num_groups: Number of mutation groups (K // M)
         M: Candidates per group
         iteration: Current iteration (0-indexed, mutation rounds are 1 to T-1)
@@ -165,7 +165,7 @@ def softmax_sampling(
         List of groups, each group is list of M candidates
     """
     # All pool candidates are eligible for selection.
-    # UCB scores determine probability (unscored candidates get ucb_score=0 → low prob).
+    # Utility scores determine probability (unscored candidates get utility=0 → low prob).
     eligible = list(candidates)
 
     if not eligible:
@@ -181,11 +181,11 @@ def softmax_sampling(
     else:
         temperature = temperature_default
 
-    # Compute softmax over UCB scores (Eq. 10)
-    ucb_scores = np.array([c.ucb_score for c in eligible], dtype=np.float64)
-    ucb_scores = (ucb_scores + score_offset) / temperature
-    ucb_scores = ucb_scores - ucb_scores.max()  # Numerical stability
-    probs = np.exp(ucb_scores)
+    # Compute softmax over utility scores (Eq. 10)
+    utility_scores = np.array([c.utility for c in eligible], dtype=np.float64)
+    utility_scores = (utility_scores + score_offset) / temperature
+    utility_scores = utility_scores - utility_scores.max()  # Numerical stability
+    probs = np.exp(utility_scores)
     probs = probs / probs.sum()
 
     # Sample per group: within each group no replacement, across groups may repeat
@@ -209,3 +209,41 @@ def softmax_sampling(
                 cand.selection_count += 1
 
     return groups
+
+
+def sample_top_k_candidates(
+    candidates: List[Dict],
+    top_k: int,
+    M: int,
+    seed: Optional[int],
+    temperature: float,
+    score_offset: float,
+) -> List[Dict]:
+    """
+    Sample the final pi* subset from the top-k utility-ranked candidates.
+
+    Sampling is without replacement and uses softmax over utility restricted to
+    the top-k candidate set.
+    """
+    if not candidates or top_k <= 0 or M <= 0:
+        return []
+
+    top_candidates = sorted(
+        candidates,
+        key=lambda cand: cand.utility,
+        reverse=True,
+    )[:top_k]
+
+    if len(top_candidates) <= M:
+        return top_candidates
+
+    scaled_temperature = max(temperature, 1e-8)
+    utilities = np.array([c.utility for c in top_candidates], dtype=np.float64)
+    utilities = (utilities + score_offset) / scaled_temperature
+    utilities = utilities - utilities.max()
+    probs = np.exp(utilities)
+    probs = probs / probs.sum()
+
+    rng = np.random.RandomState(seed)
+    indices = rng.choice(len(top_candidates), size=M, replace=False, p=probs)
+    return [top_candidates[i] for i in indices]

@@ -81,15 +81,15 @@ class Candidate:
     # =========================================================================
     created_iter: int = 0                   # Iteration when first generated (used in temporal decay Eq.7)
     created_at: str = ""                    # ISO timestamp when created
+    llm_metadata: Dict[str, Any] = field(default_factory=dict)  # Prompt/response token stats and call metadata
 
     # =========================================================================
-    # UCB / Paper-Aligned Scoring (Eq. 7, 9)
+    # Utility-based selection bookkeeping
     # =========================================================================
-    selection_count: int = 0                # χ_t(c) in Eq.9: incremented each time this candidate
-                                            # is sampled as mutation base (softmax_sampling).
-                                            # Higher count → lower exploration bonus → less re-selection.
+    selection_count: int = 0                # Incremented each time this candidate is
+                                            # sampled as a mutation base.
     utility: float = 0.0                    # u_t(c) from Eq. 7
-    ucb_score: float = 0.0                  # UCB_t(c) from Eq. 9
+    ucb_score: float = 0.0                  # Legacy serialized field kept for compatibility
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dict for serialization."""
@@ -117,6 +117,7 @@ class Candidate:
             'score_count': self.score_count,
             'created_iter': self.created_iter,
             'created_at': self.created_at,
+            'llm_metadata': self.llm_metadata,
             'selection_count': self.selection_count,
             'utility': self.utility,
             'ucb_score': self.ucb_score,
@@ -149,6 +150,7 @@ class Candidate:
             score_count=data.get('score_count', 0),
             created_iter=data.get('created_iter', 0),
             created_at=data.get('created_at', ''),
+            llm_metadata=data.get('llm_metadata', {}),
             selection_count=data.get('selection_count', 0),
             utility=data.get('utility', 0.0),
             ucb_score=data.get('ucb_score', 0.0),
@@ -188,6 +190,8 @@ class Problem:
     n_valid: int = 0                        # Number of valid candidates in pool
     _next_round_strategy: Optional[Any] = None  # Experience mode: next round strategy
     _evolve_terminated: bool = False        # Global early termination flag
+    round_summary: str = ""                 # Group critic summary for current round
+    cumulative_summary: str = ""            # Group critic cumulative cross-round summary
 
     # =========================================================================
     # Iteration Method State

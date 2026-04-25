@@ -2,6 +2,7 @@
 torch>=2.0.0
 transformers>=4.35.0
 vllm>=0.4.0
+openai>=1.30.0
 
 # SQL parsing and execution
 sqlglot>=20.0.0
@@ -17,4 +18,3 @@ pyyaml>=6.0
 # Development
 pytest>=7.0.0
 coverage>=7.0.0
-

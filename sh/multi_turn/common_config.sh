@@ -33,12 +33,13 @@ VERSION=${VERSION:-co-evolve}
 # ============================================================
 # Set defaults only if not already set (allows scripts to override before sourcing)
 : ${LIMIT:=9}        # 样本数限制 (0 = full dataset)
+: ${K:=8}           # 候选数
 : ${DELAY:=0}          # 延迟启动秒数
 : ${RESUME:=0}        # 断点续跑 (1 = resume from checkpoint)
 : ${DEBUG:=0}          # 调试模式 (1 = enable debug)
-: ${EXP_T:=5}          # 实验轮数
-: ${EXP_M_LIST:="1,4,16"}  # M 值列表
-: ${CHUNK_SIZE:=100}    # 分块大小
+: ${EXP_T:=3}          # 实验轮数
+: ${EXP_M_LIST:="1,4"}  # M 值列表
+: ${CHUNK_SIZE:=200}    # 分块大小
 : ${PROMPT_STYLE:=exec}  # Prompt 风格 (exec/no_exec, for self-evolve)
 : ${TEACHER_MODE:=env}   # Teacher mode for co-evolve experiments: env / gold
 
@@ -66,7 +67,7 @@ if [ -n "$CONDA_PREFIX" ]; then
 fi
 
 # Export for child processes
-export VERSION LIMIT DELAY RESUME DEBUG EXP_T EXP_M_LIST CHUNK_SIZE PROMPT_STYLE TEACHER_MODE
+export VERSION LIMIT K DELAY RESUME DEBUG EXP_T EXP_M_LIST CHUNK_SIZE PROMPT_STYLE TEACHER_MODE
 
 VERSION_CANONICAL="$VERSION"
 export VERSION_CANONICAL
@@ -143,6 +144,7 @@ print_config() {
     echo "Method Args: ${METHOD_ARGS}"
     echo "Teacher Mode: ${TEACHER_MODE}"
     echo "Sample Limit: ${LIMIT} (0 = full dataset)"
+    echo "K: ${K}"
     echo "Resume: ${RESUME} (1 = resume from checkpoint)"
     if [ -n "$LIMIT_PREFIX" ]; then
         echo "Output Prefix: ${LIMIT_PREFIX}"
@@ -234,6 +236,6 @@ ORIGIN_MODELS=(
 # ============================================================
 # PRINT LOADED MESSAGE
 # ============================================================
-if [ -n "$VERBOSE" ]; then
-    echo "[common_config] VERSION=${VERSION}, LIMIT=${LIMIT}, METHOD_ARGS=${METHOD_ARGS}, TEACHER_MODE=${TEACHER_MODE}, RUN_LABEL=${RUN_LABEL}"
+if [ -n "${VERBOSE:-}" ]; then
+    echo "[common_config] VERSION=${VERSION}, LIMIT=${LIMIT}, K=${K}, METHOD_ARGS=${METHOD_ARGS}, TEACHER_MODE=${TEACHER_MODE}, RUN_LABEL=${RUN_LABEL}"
 fi

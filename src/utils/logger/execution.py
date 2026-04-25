@@ -101,7 +101,7 @@ class ExecutionLogger:
                 'cand_idx': cand_idx, 'iteration': iteration, 'scoring_phase': phase,
                 'timestamp': datetime.now().isoformat(), 'db_id': db_id, 'question': question,
                 'sql': cand.sql, 'confidence': cand.confidence, 'utility': getattr(cand, 'utility', 0.0),
-                'ucb_score': getattr(cand, 'ucb_score', 0.0), 'selection_count': getattr(cand, 'selection_count', 0),
+                'selection_count': getattr(cand, 'selection_count', 0),
                 'consistency_bonus': getattr(cand, 'consistency_bonus', 0.0),
                 'alignment_score': scores.get('alignment', 0), 'schema_score': scores.get('schema', 0),
                 'logic_score': scores.get('logic', 0), 'completeness_score': scores.get('completeness', 0),
@@ -128,26 +128,16 @@ class ExecutionLogger:
                 else:
                     exec_error_count += 1
 
-        target_counts = {}
         scores = []
+        parse_failed_count = 0
 
         for scored_list in unscored_lists:
             for cand in scored_list:
-                target = cand.next_target if cand.next_target else 'PARSE_FAILED'
-                target_counts[target] = target_counts.get(target, 0) + 1
-                if target != 'PARSE_FAILED':
+                parsed_ok = bool((cand.verifier_scores or {}).get('alignment', None) is not None)
+                if not parsed_ok and (cand.issues or '') == 'Parse failed':
+                    parse_failed_count += 1
+                if parsed_ok:
                     scores.append(cand.confidence)
-
-        parse_failed_count = target_counts.pop('PARSE_FAILED', 0)
-        none_count = target_counts.pop('NONE', 0)
-
-        if target_counts:
-            logger.detail(f"Mutation targets: {', '.join(f'{k}:{v}' for k, v in sorted(target_counts.items()))}")
-        else:
-            logger.detail("Mutation targets: (none)")
-
-        if none_count > 0:
-            logger.detail(f"Model says OK:    NONE:{none_count}")
 
         logger.detail(f"Errors (conf=0):  EXEC_ERROR:{exec_error_count}, EMPTY_RESULT:{empty_result_count}, TIMEOUT:{timeout_count}, PARSE_FAILED:{parse_failed_count}")
 

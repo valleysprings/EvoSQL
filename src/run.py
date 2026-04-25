@@ -22,22 +22,9 @@ project_root = os.path.join(current_dir, '..')
 sys.path.insert(0, project_root)
 sys.path.insert(0, os.path.join(project_root, 'src'))
 
-from transformers import AutoTokenizer
-from vllm import LLM, SamplingParams
-from concurrent.futures import ProcessPoolExecutor
-from typing import List, Dict, Any, Optional
-import json
-import re
-import random
-import numpy as np
-from pathlib import Path
-from tqdm import tqdm
-import pickle
-
 # Import multi-turn evolve modules
 from variants.self_evolve import SelfEvolve
 from variants.co_evolve import CoEvolve
-from memory.pool import Pool
 
 # Import dataset loaders
 from utils.preprocess.dataloader import get_dataset_loader
@@ -46,7 +33,7 @@ from utils.preprocess.dataloader import get_dataset_loader
 from utils.parser.args import parse_args
 
 # Import centralized config
-from config import create_llm, get_vllm_config
+from config import get_effective_model_name
 
 # Import loggers
 from utils.logger import TimeLogger, ProgressLogger, set_global_time_logger
@@ -61,6 +48,7 @@ _import_duration = _time.time() - _import_start
 
 def main():
     args = parse_args()
+    args.model = get_effective_model_name(args.model)
 
     # Set enable_thinking override if provided via command line
     if args.enable_thinking is not None:
@@ -84,7 +72,7 @@ def main():
 
     # Build path components for logging
     limit_prefix = f"limit{args.limit}" if args.limit else "full"
-    model_tag = os.path.basename(args.model.rstrip('/'))
+    model_tag = args.model_tag or os.path.basename((args.model or "openai-model").rstrip('/'))
 
     # Helper function to apply sharding
     def apply_sharding(dataset, shard_id, num_shards, logger):
@@ -116,8 +104,8 @@ def main():
     # Early exit for eval-only mode
     if args.eval_only:
         logger.info("Eval-only mode: skipping model loading and inference")
-        eval_K_values = [int(k.strip()) for k in args.eval_K_values.split(',')]
-        from utils.eval.grid_eval import run_grid_search_evaluation
+        from utils.eval.grid_eval import build_eval_k_values, run_grid_search_evaluation
+        eval_K_values = build_eval_k_values(args.K)
         run_grid_search_evaluation(
             base_dir=args.output,
             dataset=args.dataset,

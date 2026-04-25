@@ -173,12 +173,12 @@ Question: Find the oldest user"""
         from base.critic import critic_prompt
 
         sql = "SELECT * FROM users"
-        custom_targets = ["SELECT", "WHERE", "NONE"]
+        custom_targets = ["SELECT", "WHERE", "GENERAL"]
         prompt = critic_prompt(self.test_question, sql, "OK: 3 rows", custom_targets)
 
         self.assertIn("SELECT", prompt)
         self.assertIn("WHERE", prompt)
-        self.assertIn("NONE", prompt)
+        self.assertIn("GENERAL", prompt)
 
     def test_aggregated_mutation_basic(self):
         """Test aggregated_mutation prompt generation."""
@@ -310,7 +310,7 @@ class TestPromptParsing(unittest.TestCase):
         self.assertIn("WHERE", result['target'])
 
     def test_parse_score_and_target_none_target(self):
-        """Test parsing with NONE target (query is correct)."""
+        """Deprecated NONE target should be rewritten to GENERAL."""
         response = '''```json
 {
   "reasoning": "Query looks correct",
@@ -320,7 +320,7 @@ class TestPromptParsing(unittest.TestCase):
 }
 ```'''
         result = self._parse_json_from_response(response)
-        self.assertEqual(result['target'], "NONE")
+        self.assertEqual(result['target'], "GENERAL")
 
     def test_confidence_is_avg_of_four_scores(self):
         """Test that confidence = avg(alignment, schema, logic, completeness)."""

@@ -1,17 +1,16 @@
 """
-Candidate Score Management — Paper-aligned formulas (Eq. 6–9).
+Candidate score management for confidence, consistency, and utility.
 
 Key concepts:
 - Raw score: LLM verifier score (avg of 4 rubrics), set once by critic.py
 - Confidence (Eq. 6): -1 for invalid, 0 for empty/TLE, raw_score otherwise
-- Utility (Eq. 7): u_t(c) = γ^(t - t(c)) · Conf(c) + λ_cons · Const(c)
-- Consistency (Eq. 8): Const(c) = log(1 + |{c' ∈ Pt : Exec(c')=Exec(c), Conf(c') ≥ s0}|)
-- UCB (Eq. 9): UCB_t(c) = u_t(c) + κ · sqrt(log(1+t) / (1+χ_t(c)))
+- Utility (Eq. 7): u_t(c) = γ^(t - t(c)) · Conf(c) + λ_cons · Cons(c)
+- Consistency (Eq. 8): Cons(c) = log(1 + |{c' ∈ Pt : Exec(c')=Exec(c), Conf(c') ≥ tau}|)
 
 Design: Each candidate is scored exactly once by the critic. raw_score and
 verifier_scores are set directly on the Candidate object by critic.py.
-This module only computes the dynamic scores (confidence → utility → ucb)
-which change each round due to temporal decay and consistency updates.
+This module recomputes the dynamic scores (confidence → utility) each round
+as temporal decay and consistency bonuses change over time.
 """
 
 import math
@@ -88,18 +87,18 @@ def compute_utility(
 
 def compute_consistency_bonuses(
     candidates: List["Candidate"],
-    conf_threshold: float = 5.0,
+    tau: float = 5.0,
 ) -> Dict[str, float]:
     """
-    Eq. 8: Const(c) = log(1 + |{c' ∈ Pt : Exec(c')=Exec(c), Conf(c') ≥ s0}|)
+    Eq. 8: Cons(c) = log(1 + |{c' ∈ Pt : Exec(c')=Exec(c), Conf(c') ≥ tau}|)
 
     Counts how many candidates share the same execution result AND have
-    confidence ≥ conf_threshold (s0). Returns a dict mapping result_hash
+    confidence ≥ tau. Returns a dict mapping result_hash
     to the log-bonus.
 
     Args:
         candidates: All candidates in the pool
-        conf_threshold: s0 — minimum confidence to count toward consistency
+        tau: Minimum confidence to count toward consistency
 
     Returns:
         Dict mapping result_hash -> Const(c)
@@ -111,7 +110,7 @@ def compute_consistency_bonuses(
         result_hash = c.exec_info.get('result_hash')
         if result_hash is None:
             continue
-        if c.confidence >= conf_threshold:
+        if c.confidence >= tau:
             hash_counts[result_hash] += 1
 
     return {
@@ -119,36 +118,9 @@ def compute_consistency_bonuses(
         for h, count in hash_counts.items()
     }
 
-# =============================================================================
-# Eq. 9: UCB Score
-# =============================================================================
-
-def compute_ucb_score(
-    utility: float,
-    selection_count: int,
-    current_iter: int,
-    kappa: float = 1.0,
-) -> float:
-    """
-    Eq. 9: UCB_t(c) = u_t(c) + κ · sqrt(log(1+t) / (1+χ_t(c)))
-
-    Args:
-        utility: u_t(c) from Eq. 7
-        selection_count: χ_t(c) — times this candidate was selected for mutation
-        current_iter: t — current iteration
-        kappa: κ — exploration coefficient
-
-    Returns:
-        UCB_t(c)
-    """
-    exploration = kappa * math.sqrt(
-        math.log(1 + current_iter) / (1 + selection_count)
-    )
-    return utility + exploration
-
 
 # =============================================================================
-# Main update entry point: Full UCB pipeline (Eq. 6→8→7→9)
+# Main update entry point: confidence → consistency → utility
 # =============================================================================
 
 def update_candidate_scores(
@@ -157,12 +129,11 @@ def update_candidate_scores(
     current_iter: int,
     normalize_sql_fn,
     gamma: float = 0.9,
-    consistency_weight: float = 0.5,
-    ucb_kappa: float = 1.0,
-    conf_threshold: float = 5.0,
+    consistency_weight: float = 1.0,
+    tau: float = 5.0,
 ):
     """
-    Compute UCB scores for all candidates (Eq. 6→8→7→9).
+    Compute utility scores for all candidates (Eq. 6→8→7).
 
     scored_candidates are the newly scored candidates from this round
     (same objects as in pool.candidates, with raw_score/verifier_scores
@@ -172,7 +143,6 @@ def update_candidate_scores(
     - Eq. 6: Conf(c) from raw_score + exec_info
     - Eq. 8: Consistency bonus across pool
     - Eq. 7: Utility with temporal decay
-    - Eq. 9: UCB with exploration term
 
     Args:
         candidates: All pool candidates
@@ -181,8 +151,7 @@ def update_candidate_scores(
         normalize_sql_fn: SQL normalization function (unused, kept for API compat)
         gamma: γ decay factor
         consistency_weight: λ_cons for Eq. 7
-        ucb_kappa: κ exploration coefficient for Eq. 9
-        conf_threshold: s0 minimum confidence for consistency count (Eq. 8)
+        tau: Minimum confidence for consistency count (Eq. 8)
     """
     # === Pass 1: Mark newly scored candidates ===
     for cand in scored_candidates:
@@ -196,9 +165,9 @@ def update_candidate_scores(
         cand.confidence = compute_confidence(cand.exec_info, raw_score=cand.raw_score)
 
     # === Pass 3: Eq. 8 — Consistency bonuses ===
-    consistency_bonuses = compute_consistency_bonuses(candidates, conf_threshold)
+    consistency_bonuses = compute_consistency_bonuses(candidates, tau)
 
-    # === Pass 4: Eq. 7 + Eq. 9 — Utility and UCB ===
+    # === Pass 4: Eq. 7 — Utility ===
     for cand in candidates:
         if cand.score_count == 0:
             continue
@@ -214,13 +183,6 @@ def update_candidate_scores(
             gamma=gamma,
             consistency_bonus=cons_bonus,
             lambda_cons=consistency_weight,
-        )
-
-        cand.ucb_score = compute_ucb_score(
-            utility=cand.utility,
-            selection_count=cand.selection_count,
-            current_iter=current_iter,
-            kappa=ucb_kappa,
         )
 
 
@@ -249,4 +211,3 @@ def update_experience_scores(
             experience_list[exp_id]['score'] = score_info.get('usefulness', 5)
             total_scored += 1
     return total_scored
-

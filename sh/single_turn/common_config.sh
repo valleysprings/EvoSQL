@@ -14,7 +14,7 @@
 export LIMIT=${LIMIT:-0}
 export K=${K:-16}                    # Number of candidates (was N)
 export TP_SIZE=${TP_SIZE:-1}         # Tensor parallel size
-export DEBUG=${DEBUG:-0}
+export DEBUG=${DEBUG:-1}
 
 # Disable flashinfer to avoid CUDA version compatibility issues
 export VLLM_USE_FLASHINFER=0
@@ -27,7 +27,7 @@ export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 
 # Set PYTHONPATH for src module imports
-export PYTHONPATH="$PWD/src:$PYTHONPATH"
+export PYTHONPATH="$PWD/src:${PYTHONPATH:-}"
 
 # Compute limit prefix for output path (with trailing slash)
 if [ "$LIMIT" -gt 0 ] 2>/dev/null; then
@@ -127,16 +127,16 @@ run_single_turn() {
     if [ "$DEBUG" = "1" ]; then
         EXTRA_ARGS="$EXTRA_ARGS --debug"
     fi
-    if [ -n "$CHUNK_SIZE" ] && [ "$CHUNK_SIZE" -gt 0 ] 2>/dev/null; then
+    if [ -n "${CHUNK_SIZE:-}" ] && [ "${CHUNK_SIZE:-0}" -gt 0 ] 2>/dev/null; then
         EXTRA_ARGS="$EXTRA_ARGS --chunk-size $CHUNK_SIZE"
     fi
-    if [ "$EVAL_ONLY" = "1" ]; then
+    if [ "${EVAL_ONLY:-0}" = "1" ]; then
         EXTRA_ARGS="$EXTRA_ARGS --eval-only"
     fi
-    if [ -n "$LOG_SUFFIX" ]; then
+    if [ -n "${LOG_SUFFIX:-}" ]; then
         EXTRA_ARGS="$EXTRA_ARGS --log-suffix $LOG_SUFFIX"
     fi
-    if [ -n "$ENABLE_THINKING" ]; then
+    if [ -n "${ENABLE_THINKING:-}" ]; then
         EXTRA_ARGS="$EXTRA_ARGS --enable-thinking $ENABLE_THINKING"
     fi
 
@@ -156,6 +156,6 @@ run_single_turn() {
 }
 
 # Print config if verbose
-if [ -n "$VERBOSE" ]; then
+if [ -n "${VERBOSE:-}" ]; then
     echo "[single_turn config] LIMIT=$LIMIT, K=$K, TP_SIZE=$TP_SIZE"
 fi

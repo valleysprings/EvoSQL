@@ -1,5 +1,14 @@
 """SDPO prompt templates for canonical multi-turn generator training."""
 
+from __future__ import annotations
+
+import os
+
+
+def _thinking_enabled() -> bool:
+    value = os.environ.get("ENABLE_THINKING", "false").strip().lower()
+    return value in {"1", "true", "yes", "on"}
+
 # ==============================================================================
 # SHARED OUTPUT FORMAT
 # ==============================================================================
@@ -98,15 +107,27 @@ Teacher-only semantic status:
 # STANDALONE TWO-STAGE SDPO TEMPLATES
 # ==============================================================================
 
-SDPO_STAGE1_OUTPUT_FORMAT = """Return the result in this format:
+if _thinking_enabled():
+    SDPO_STAGE1_OUTPUT_FORMAT = """Return the result in this format:
 <think>brief reasoning</think>
 <execution>predicted execution outcome of your revised SQL</execution>
 <answer>```sql
 SELECT ...
 ```</answer>"""
 
-SDPO_STAGE2_OUTPUT_FORMAT = """Return the result in this format:
+    SDPO_STAGE2_OUTPUT_FORMAT = """Return the result in this format:
 <think>brief reasoning</think><answer>```sql
+SELECT ...
+```</answer>"""
+else:
+    SDPO_STAGE1_OUTPUT_FORMAT = """Return the result in this format:
+<execution>predicted execution outcome of your revised SQL</execution>
+<answer>```sql
+SELECT ...
+```</answer>"""
+
+    SDPO_STAGE2_OUTPUT_FORMAT = """Return the result in this format:
+<answer>```sql
 SELECT ...
 ```</answer>"""
 

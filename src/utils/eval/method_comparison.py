@@ -26,6 +26,14 @@ def get_accuracy(results: List[Dict]) -> float:
     return correct / len(results) * 100
 
 
+def resolve_result_file(path: Path, dataset: str, M: int) -> Path:
+    """Resolve result file for a given dataset/M, supporting unified and legacy names."""
+    m_dir = path / f'M{M}'
+    unified_file = m_dir / f'{dataset}_results.json'
+    legacy_file = m_dir / f'{dataset}_self_evolve_results.json'
+    return unified_file if unified_file.exists() or not legacy_file.exists() else legacy_file
+
+
 def compare_methods(
     base_dir: str,
     models: List[str],
@@ -56,7 +64,7 @@ def compare_methods(
                 results[model][dataset][method] = {}
                 for M in M_values:
                     path = Path(base_dir) / method / model / 'origin' / dataset
-                    result_file = path / f'M{M}' / f'{dataset}_self_evolve_results.json'
+                    result_file = resolve_result_file(path, dataset, M)
 
                     if result_file.exists():
                         data = load_results(str(result_file))

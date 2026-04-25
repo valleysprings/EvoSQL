@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from functools import partial
 from typing import Any, Callable, Optional
@@ -32,9 +31,29 @@ async def _single_compute_score(
         future = loop.run_in_executor(executor, partial(evaluation_func, task, completion, reference, task_extra_info))
         return await asyncio.wait_for(future, timeout=timeout)
     except asyncio.TimeoutError:
-        return {"score": 0.0, "timeout": True, "feedback": "Evaluation timed out."}
+        return {
+            "score": 0.0,
+            "acc": 0.0,
+            "feedback": "Evaluation timed out.",
+            "pred_sql": "",
+            "format_correct": False,
+            "world_model_exec_block": "Evaluation timed out.",
+            "world_model_exec_status": "TIMEOUT",
+            "timeout": True,
+        }
     except Exception as exc:  # pragma: no cover - defensive against worker crashes
-        return {"score": 0.0, "error": str(exc), "feedback": f"Evaluation failed: {exc}"}
+        message = f"Evaluation failed: {exc}"
+        return {
+            "score": 0.0,
+            "acc": 0.0,
+            "feedback": message,
+            "pred_sql": "",
+            "format_correct": False,
+            "world_model_exec_block": message,
+            "world_model_exec_status": "ERROR",
+            "error": str(exc),
+            "timeout": False,
+        }
 
 
 async def _parallel_compute_score_async(
@@ -116,7 +135,6 @@ class SDPOInfoRewardManager(AbstractRewardManager):
             return reward_from_rm_scores
 
         reward_tensor = torch.zeros_like(data.batch["responses"], dtype=torch.float32)
-        reward_extra_info = defaultdict(list)
 
         prompt_ids = data.batch["prompts"]
         prompt_length = prompt_ids.shape[-1]
@@ -143,13 +161,17 @@ class SDPOInfoRewardManager(AbstractRewardManager):
             extra_info=extra_infos,
             num_processes=self.num_processes,
         )
+        reward_extra_info = {
+            key: [None] * len(results)
+            for key in {key for result in results if isinstance(result, dict) for key in result.keys()}
+        }
 
         already_printed: dict[Any, int] = {}
         for idx, result in enumerate(results):
             if isinstance(result, dict):
                 reward = float(result.get("score", 0.0))
                 for key, value in result.items():
-                    reward_extra_info[key].append(value)
+                    reward_extra_info[key][idx] = value
             elif isinstance(result, (int, float, bool)):
                 reward = float(result)
             else:

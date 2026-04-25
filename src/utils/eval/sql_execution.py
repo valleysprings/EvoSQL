@@ -66,6 +66,145 @@ _execution_results = None
 _exec_logger: Optional["ExecutionLogger"] = None
 
 
+def build_metric_k_values(sampling_num: Optional[int]) -> List[int]:
+    """Build metric K values as descending halving steps down to 4."""
+    if sampling_num is None or sampling_num <= 0:
+        return [16, 8, 4]
+
+    values = []
+    current = sampling_num
+    while current >= 4:
+        values.append(current)
+        if current == 4:
+            break
+        current //= 2
+
+    if not values:
+        values.append(sampling_num)
+
+    deduped = []
+    for value in values:
+        if value not in deduped:
+            deduped.append(value)
+    return deduped
+
+
+def _group_exec_results_by_equivalence(
+    exec_results: List[Dict[str, Any]],
+    permute_columns: bool = False,
+) -> List[Dict[str, Any]]:
+    """Group valid execution results by semantic equivalence instead of string form."""
+    groups: List[Dict[str, Any]] = []
+    for res in exec_results:
+        if not res.get("valid", False):
+            continue
+
+        query_result = res.get("query_result")
+        matched_group = None
+        for group in groups:
+            if compare_results(
+                query_result,
+                group["result"],
+                permute_columns=permute_columns,
+            ):
+                matched_group = group
+                break
+
+        if matched_group is None:
+            groups.append({
+                "votes": 1,
+                "result": query_result,
+                "sql": res.get("sql"),
+            })
+        else:
+            matched_group["votes"] += 1
+
+    return groups
+
+
+def get_metrics_for_mode(results: Dict[str, Any], mode: str = "strict") -> Dict[str, Any]:
+    """Get metrics for a specific evaluation mode with backward compatibility."""
+    if "metrics_by_mode" in results:
+        return results["metrics_by_mode"].get(mode, {})
+    return results
+
+
+def _compute_all_metrics_variant(
+    per_question_exec_results: List[List[Dict[str, Any]]],
+    gold_exec_results: List[Dict[str, Any]],
+    per_question_counts: List[int],
+    num_questions: int,
+    sampling_num: Optional[int],
+    permute_columns: bool = False,
+) -> Dict[str, Any]:
+    """Compute greedy / major voting / pass@k for one comparison mode."""
+    per_question_correctness = []
+    for q_idx in range(num_questions):
+        gold_result = gold_exec_results[q_idx].get("query_result") if gold_exec_results[q_idx].get("valid") else None
+        pred_results_q = per_question_exec_results[q_idx]
+        correctness_list = []
+        for pred_res in pred_results_q:
+            if pred_res.get("valid") and gold_result is not None:
+                is_correct = compare_results(
+                    pred_res.get("query_result"),
+                    gold_result,
+                    permute_columns=permute_columns,
+                )
+            else:
+                is_correct = False
+            correctness_list.append(is_correct)
+        per_question_correctness.append(correctness_list)
+
+    metrics = {
+        "per_question_correctness": per_question_correctness,
+    }
+
+    greedy_correct = sum(
+        1 for q_idx in range(num_questions)
+        if per_question_correctness[q_idx] and per_question_correctness[q_idx][0]
+    )
+    metrics["greedy"] = greedy_correct / num_questions if num_questions > 0 else 0.0
+
+    metric_ks = build_metric_k_values(sampling_num)
+
+    for k_val in metric_ks:
+        correct_count = 0
+        for q_idx in range(num_questions):
+            actual_k = min(k_val, per_question_counts[q_idx])
+            exec_results = per_question_exec_results[q_idx][:actual_k]
+            valid_results = [res for res in exec_results if res.get("valid", False)]
+
+            if not valid_results:
+                mj_result = None
+            else:
+                voting_groups = _group_exec_results_by_equivalence(
+                    valid_results,
+                    permute_columns=permute_columns,
+                )
+                best = max(voting_groups, key=lambda x: x["votes"])
+                mj_result = best["result"]
+
+            gold_result = gold_exec_results[q_idx].get("query_result") if gold_exec_results[q_idx].get("valid") else None
+            if mj_result is not None and gold_result is not None:
+                if compare_results(mj_result, gold_result, permute_columns=permute_columns):
+                    correct_count += 1
+
+        metrics[f"major_voting_{k_val}"] = correct_count / num_questions if num_questions > 0 else 0.0
+
+    pass_ks = [1] + [k for k in metric_ks if k != 1]
+    for k_val in pass_ks:
+        passed_count = 0
+        for q_idx in range(num_questions):
+            actual_k = min(k_val, per_question_counts[q_idx])
+            k_correctness = per_question_correctness[q_idx][:actual_k]
+            if any(k_correctness):
+                passed_count += 1
+
+        metrics[f"pass_at_{k_val}"] = passed_count / num_questions if num_questions > 0 else 0.0
+
+    return metrics
+
+
 def set_exec_logger(logger: "ExecutionLogger"):
     """Set global ExecutionLogger for SQL execution logging."""
     global _exec_logger
@@ -461,18 +600,10 @@ def major_voting(db_files, pred_sqls_list, sampling_num, num_cpus=DEFAULT_NUM_WO
         end = min(start + sampling_num, len(results))
         q_results = results[start:end]
 
-        # Count votes by result
-        voting = {}
-        for res in q_results:
-            if res['valid'] == 0:
-                continue
-            result_key = str(res['query_result'])
-            if result_key not in voting:
-                voting[result_key] = {'votes': 0, 'sql': res['sql'], 'result': res['query_result']}
-            voting[result_key]['votes'] += 1
+        voting_groups = _group_exec_results_by_equivalence(q_results, permute_columns=False)
 
-        if voting:
-            best = max(voting.values(), key=lambda x: x['votes'])
+        if voting_groups:
+            best = max(voting_groups, key=lambda x: x['votes'])
             mj_results.append((best['sql'], best['result']))
         elif q_results:
             # Fallback to first candidate
@@ -843,8 +974,8 @@ def run_all_metrics(
     Returns:
         Dict with:
             - 'greedy': float accuracy
-            - 'major_voting_4/8/16': float accuracy
-            - 'pass_at_1/4/8/16': float accuracy
+            - 'major_voting_<k>': float accuracy for each eval K
+            - 'pass_at_<k>': float accuracy for each eval K
             - 'per_question_exec_results': List of per-question execution results
             - 'gold_exec_results': Gold SQL execution results
             - 'per_question_correctness': List of per-question correctness lists
@@ -924,81 +1055,46 @@ def run_all_metrics(
             print(f"[Eval] Gold cache size mismatch, re-executing gold SQLs...")
         gold_exec_results = execute_sqls_parallel(db_files, gold_sqls, num_cpus, timeout)
 
-    # Build per-question correctness
-    per_question_correctness = []
-    for q_idx in range(num_questions):
-        gold_result = gold_exec_results[q_idx].get("query_result") if gold_exec_results[q_idx].get("valid") else None
-        pred_results_q = per_question_exec_results[q_idx]
-        correctness_list = []
-        for pred_res in pred_results_q:
-            if pred_res.get("valid") and gold_result is not None:
-                is_correct = compare_results(
-                    pred_res.get("query_result"),
-                    gold_result,
-                    permute_columns=permute_columns
-                )
-            else:
-                is_correct = False
-            correctness_list.append(is_correct)
-        per_question_correctness.append(correctness_list)
-
     results = {
         'num_questions': num_questions,
         'min_candidates': min_count,
         'max_candidates': max_count,
         'per_question_exec_results': per_question_exec_results,
         'gold_exec_results': gold_exec_results,
-        'per_question_correctness': per_question_correctness,
         'per_question_pred_sqls': per_question_pred_sqls,
         'per_question_counts': per_question_counts,
     }
 
-    # 1. Greedy (first candidate)
-    greedy_correct = sum(
-        1 for q_idx in range(num_questions)
-        if per_question_correctness[q_idx] and per_question_correctness[q_idx][0]
-    )
-    results['greedy'] = greedy_correct / num_questions if num_questions > 0 else 0.0
+    metrics_by_mode = {
+        "strict": _compute_all_metrics_variant(
+            per_question_exec_results=per_question_exec_results,
+            gold_exec_results=gold_exec_results,
+            per_question_counts=per_question_counts,
+            num_questions=num_questions,
+            sampling_num=sampling_num,
+            permute_columns=False,
+        ),
+        "permute": _compute_all_metrics_variant(
+            per_question_exec_results=per_question_exec_results,
+            gold_exec_results=gold_exec_results,
+            per_question_counts=per_question_counts,
+            num_questions=num_questions,
+            sampling_num=sampling_num,
+            permute_columns=True,
+        ),
+    }
+    results["metrics_by_mode"] = metrics_by_mode
+    results["per_question_correctness_by_mode"] = {
+        mode: metrics["per_question_correctness"]
+        for mode, metrics in metrics_by_mode.items()
+    }
 
-    # 2. Major Voting @ k
-    for k_val in [4, 8, 16]:
-        correct_count = 0
-        for q_idx in range(num_questions):
-            actual_k = min(k_val, per_question_counts[q_idx])
-            exec_results = per_question_exec_results[q_idx][:actual_k]
-            valid_results = [res for res in exec_results if res.get("valid", False)]
-
-            if not valid_results:
-                mj_result = None
-            else:
-                # Voting
-                voting = {}
-                for res in valid_results:
-                    result_key = str(res.get("query_result"))
-                    if result_key not in voting:
-                        voting[result_key] = {"votes": 0, "result": res.get("query_result")}
-                    voting[result_key]["votes"] += 1
-                best = max(voting.values(), key=lambda x: x["votes"])
-                mj_result = best["result"]
-
-            # Compare with gold
-            gold_result = gold_exec_results[q_idx].get("query_result") if gold_exec_results[q_idx].get("valid") else None
-            if mj_result is not None and gold_result is not None:
-                if compare_results(mj_result, gold_result, permute_columns=permute_columns):
-                    correct_count += 1
-
-        results[f'major_voting_{k_val}'] = correct_count / num_questions if num_questions > 0 else 0.0
-
-    # 3. Pass @ k
-    for k_val in [1, 4, 8, 16]:
-        passed_count = 0
-        for q_idx in range(num_questions):
-            actual_k = min(k_val, per_question_counts[q_idx])
-            k_correctness = per_question_correctness[q_idx][:actual_k]
-            if any(k_correctness):
-                passed_count += 1
-
-        results[f'pass_at_{k_val}'] = passed_count / num_questions if num_questions > 0 else 0.0
+    # Keep strict mode at top level for backward compatibility.
+    strict_metrics = metrics_by_mode["strict"]
+    results["per_question_correctness"] = strict_metrics["per_question_correctness"]
+    for key, value in strict_metrics.items():
+        if key != "per_question_correctness":
+            results[key] = value
 
     return results
 
@@ -1012,20 +1108,40 @@ def print_all_metrics(results: Dict[str, Any], dataset_name: str = ""):
     print(f"Candidates per question: min={results['min_candidates']}, max={results['max_candidates']}")
     print(f"{'='*80}")
 
-    print(f"\nGreedy Search:        {results['greedy']:.4f} ({results['greedy']*100:.2f}%)")
+    def _print_mode_table(mode_name: str, title: str):
+        metrics = get_metrics_for_mode(results, mode_name)
+        if not metrics:
+            return
 
-    print(f"\n{'─'*80}")
-    print("Major Voting:")
-    for k in [4, 8, 16]:
-        key = f'major_voting_{k}'
-        if key in results:
-            print(f"  k={k:2d}:  {results[key]:.4f} ({results[key]*100:.2f}%)")
+        metric_ks = sorted(
+            [int(key.split('_')[-1]) for key in metrics if key.startswith('major_voting_')],
+            reverse=True,
+        )
+        pass_ks = sorted(
+            [int(key.split('_')[-1]) for key in metrics if key.startswith('pass_at_')],
+            reverse=True,
+        )
 
-    print(f"\n{'─'*80}")
-    print("Pass@k:")
-    for k in [1, 4, 8, 16]:
-        key = f'pass_at_{k}'
-        if key in results:
-            print(f"  k={k:2d}:  {results[key]:.4f} ({results[key]*100:.2f}%)")
+        print(f"\n{title}")
+        print(f"{'─'*80}")
+        print(f"Greedy Search:        {metrics['greedy']:.4f} ({metrics['greedy']*100:.2f}%)")
+
+        print(f"\nMajor Voting:")
+        for k in metric_ks:
+            key = f'major_voting_{k}'
+            if key in metrics:
+                print(f"  k={k:2d}:  {metrics[key]:.4f} ({metrics[key]*100:.2f}%)")
+
+        print(f"\nPass@k:")
+        for k in pass_ks:
+            key = f'pass_at_{k}'
+            if key in metrics:
+                print(f"  k={k:2d}:  {metrics[key]:.4f} ({metrics[key]*100:.2f}%)")
+
+    if "metrics_by_mode" in results:
+        _print_mode_table("strict", "Strict Metrics (Column Order Sensitive)")
+        _print_mode_table("permute", "Permute Metrics (Column Permutation Allowed)")
+    else:
+        _print_mode_table("strict", "Metrics")
 
     print(f"{'='*80}\n")

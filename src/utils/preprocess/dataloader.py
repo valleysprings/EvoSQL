@@ -115,15 +115,24 @@ def load_bird(
     if split == 'dev':
         data_file = os.path.join(data_dir, 'dev.json')
     elif split == 'train':
-        data_file = os.path.join(data_dir, 'train.json')
+        nested_train_file = os.path.join(data_dir, 'train', 'train.json')
+        data_file = nested_train_file if os.path.exists(nested_train_file) else os.path.join(data_dir, 'train.json')
     else:
         raise ValueError(f"Unknown split: {split}")
 
     if database_path is None:
-        database_path = os.path.join(data_dir, 'database')
+        if split == 'train' and os.path.exists(os.path.join(data_dir, 'train', 'train_databases')):
+            database_path = os.path.join(data_dir, 'train', 'train_databases')
+        else:
+            database_path = os.path.join(data_dir, 'database')
 
-    table_value_cache_path = os.path.join(data_dir, 'bird_db_id2sampled_db_values.json')
-    table_info_cache_path = os.path.join(data_dir, 'bird_db_id2db_info.json')
+    if split == 'train':
+        table_value_cache_path = os.path.join(data_dir, 'train', 'birdtrain_db_id2sampled_db_values.json')
+        nested_table_info = os.path.join(data_dir, 'train', 'train_tables.json')
+        table_info_cache_path = nested_table_info if os.path.exists(nested_table_info) else os.path.join(data_dir, 'bird_db_id2db_info.json')
+    else:
+        table_value_cache_path = os.path.join(data_dir, 'bird_db_id2sampled_db_values.json')
+        table_info_cache_path = os.path.join(data_dir, 'bird_db_id2db_info.json')
 
     # Ensure cache exists (generate only if missing)
     ensure_cache(database_path, table_value_cache_path)

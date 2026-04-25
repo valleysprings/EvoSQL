@@ -12,6 +12,7 @@ import os
 from utils.eval.sql_execution import (
     run_all_metrics,
     print_all_metrics,
+    get_metrics_for_mode,
     DEFAULT_NUM_WORKERS,
     DEFAULT_TIMEOUT,
 )
@@ -149,26 +150,41 @@ def save_summary(results, pred_file, save_dir):
     os.makedirs(save_dir, exist_ok=True)
     summary_file = pred_file.rsplit('.', 1)[0] + "_all_metrics_summary.txt"
 
+    def _write_mode_summary(f, metrics, title):
+        metric_ks = sorted(
+            [int(key.split('_')[-1]) for key in metrics if key.startswith('major_voting_')],
+            reverse=True,
+        )
+        pass_ks = sorted(
+            [int(key.split('_')[-1]) for key in metrics if key.startswith('pass_at_')],
+            reverse=True,
+        )
+
+        f.write(f"{title}\n")
+        f.write("-" * 80 + "\n")
+        f.write(f"Greedy Search:        {metrics['greedy']:.4f} ({metrics['greedy']*100:.2f}%)\n")
+
+        f.write("\nMajor Voting:\n")
+        for k in metric_ks:
+            key = f'major_voting_{k}'
+            if key in metrics:
+                f.write(f"  k={k:2d}:  {metrics[key]:.4f} ({metrics[key]*100:.2f}%)\n")
+
+        f.write("\nPass@k:\n")
+        for k in pass_ks:
+            key = f'pass_at_{k}'
+            if key in metrics:
+                f.write(f"  k={k:2d}:  {metrics[key]:.4f} ({metrics[key]*100:.2f}%)\n")
+        f.write("\n")
+
     with open(summary_file, 'w') as f:
         f.write("ALL METRICS EVALUATION SUMMARY (BIRD)\n")
         f.write("=" * 80 + "\n")
         f.write(f"Total questions: {results['num_questions']}\n")
         f.write(f"Candidates per question: min={results['min_candidates']}, max={results['max_candidates']}\n")
         f.write("=" * 80 + "\n\n")
-
-        f.write(f"Greedy Search:        {results['greedy']:.4f} ({results['greedy']*100:.2f}%)\n")
-
-        f.write("\nMajor Voting:\n")
-        for k in [4, 8, 16]:
-            key = f'major_voting_{k}'
-            if key in results:
-                f.write(f"  k={k:2d}:  {results[key]:.4f} ({results[key]*100:.2f}%)\n")
-
-        f.write("\nPass@k:\n")
-        for k in [1, 4, 8, 16]:
-            key = f'pass_at_{k}'
-            if key in results:
-                f.write(f"  k={k:2d}:  {results[key]:.4f} ({results[key]*100:.2f}%)\n")
+        _write_mode_summary(f, get_metrics_for_mode(results, "strict"), "Strict Metrics (Column Order Sensitive)")
+        _write_mode_summary(f, get_metrics_for_mode(results, "permute"), "Permute Metrics (Column Permutation Allowed)")
 
     print(f"Summary saved to: {summary_file}")
     return summary_file
@@ -218,9 +234,25 @@ def run_eval(gold_file, pred_file, db_path, mode='all_metrics', save_dir='bird',
     if mode == 'greedy_search':
         return results['greedy'], [sqls[0] for sqls in pred_sqls_list]
     elif mode == 'major_voting':
-        return results.get(f'major_voting_{sampling_num or 16}', results['major_voting_16']), None
+        metric_key = f'major_voting_{sampling_num or 16}'
+        if metric_key in results:
+            return results[metric_key], None
+        fallback_keys = sorted(
+            [key for key in results if key.startswith('major_voting_')],
+            key=lambda key: int(key.split('_')[-1]),
+            reverse=True,
+        )
+        return (results[fallback_keys[0]] if fallback_keys else results['greedy']), None
     elif mode == 'pass_at_k':
-        return results.get(f'pass_at_{k or 16}', results['pass_at_16']), None
+        metric_key = f'pass_at_{k or 16}'
+        if metric_key in results:
+            return results[metric_key], None
+        fallback_keys = sorted(
+            [key for key in results if key.startswith('pass_at_')],
+            key=lambda key: int(key.split('_')[-1]),
+            reverse=True,
+        )
+        return (results[fallback_keys[0]] if fallback_keys else results['greedy']), None
     else:  # all_metrics
         return results, None
 

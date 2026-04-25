@@ -27,11 +27,11 @@ from typing import List, Dict, Optional
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../..'))
 
-from prompt.inference import build_elicit_prompt
+from prompt.generator import build_elicit_prompt
 from base import critic, generator
 from base.router import critic_router, critic_experience
 from memory.pool import Pool
-from memory.selection import softmax_sampling
+from memory.selection import sample_top_k_candidates, softmax_sampling
 from base.code_exec import execute_to_pool
 from base.early_stop import EarlyStopPolicy
 from utils.parser.llm import extract_sql_from_response
@@ -105,12 +105,12 @@ class CoEvolve:
         self.force_evolve = args.force_evolve
         self.none_supplement_ratio = args.none_supplement_ratio
         self.max_candidates_per_target = args.max_candidates_per_target
+        self.use_group_critic = getattr(args, 'use_group_critic', False)
 
         # Score computation
         self.gamma = args.gamma
         self.consistency_weight = args.consistency_weight
-        self.ucb_kappa = args.ucb_kappa
-        self.consistency_conf_threshold = args.consistency_conf_threshold
+        self.tau = args.tau
         self.min_active_ratio = args.min_active_ratio
 
         # Selection (softmax sampling)
@@ -120,8 +120,10 @@ class CoEvolve:
         self.temperature_default = args.temperature_default
         self.score_offset = args.score_offset
 
-        # Experience mode
-        self.use_experience = getattr(args, 'use_experience', False)
+        # Experience mode is temporarily disabled while aggregation semantics are
+        # being simplified around payload-level selection instead of group-level routing.
+        self.use_experience_requested = getattr(args, 'use_experience', False)
+        self.use_experience = False
         self.experience_top_k = getattr(args, 'experience_top_k', 3)
         self.training = getattr(args, 'training', False)
         self.use_gold_answer_for_teacher = getattr(args, 'use_gold_answer_for_teacher', False)
@@ -134,6 +136,10 @@ class CoEvolve:
         # Logging
         self.logger = logger
         self.time_logger = time_logger
+        if self.use_experience_requested:
+            self.logger.warning(
+                "Experience mode is temporarily disabled; falling back to standard co-evolve."
+            )
 
         # Execution
         self.num_workers = args.num_workers
@@ -147,6 +153,7 @@ class CoEvolve:
         self.dataset = args.dataset
         self.model_tag = model_tag
         self.variant = model_tag
+        self.log_suffix = getattr(args, 'log_suffix', '')
 
         # Debug
         self.debug = args.debug
@@ -155,27 +162,56 @@ class CoEvolve:
 
         # Early stop policy
         self.early_stop_policy = EarlyStopPolicy(
-            consistency_ratio=0.75,
+            consistency_ratio=self.consistency_threshold,
+            valid_ratio_threshold=self.valid_ratio_threshold,
+            tau=self.tau,
             min_rounds=2,
             global_active_ratio=self.min_active_ratio,
         )
 
+    def _select_final_candidates(self, pool: Pool, K: int, M: int, iteration: int):
+        """Select final pi* samples from the top-k utility-ranked valid candidates."""
+        top_k = pool.get_top_k(K, t=iteration, valid_only=True)
+        selected = sample_top_k_candidates(
+            top_k,
+            top_k=K,
+            M=M,
+            seed=self.seed + iteration,
+            temperature=self.temperature_default,
+            score_offset=self.score_offset,
+        )
+        return top_k, selected
+
     def setup(self):
         """Initialize model(s) and tokenizer(s)."""
-        from transformers import AutoTokenizer
-        from config import create_llm
+        from config import create_llm, get_backend
 
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            self.model_name,
-            trust_remote_code=True,
-            local_files_only=True
-        )
+        self.tokenizer = None
+        self.backend = get_backend()
+
+        if self.backend != "openai":
+            from transformers import AutoTokenizer
+
+            tokenizer_kwargs = {
+                "trust_remote_code": True,
+                "local_files_only": True,
+            }
+            model_name_lower = self.model_name.lower()
+            if "mistral" in model_name_lower or "ministral" in model_name_lower:
+                tokenizer_kwargs["fix_mistral_regex"] = True
+
+            self.tokenizer = AutoTokenizer.from_pretrained(
+                self.model_name,
+                **tokenizer_kwargs,
+            )
 
         # Log directory for all debug loggers
         if self.method_tag == "single_turn":
             base_log_dir = os.path.join('logs', 'single_turn', self.limit_prefix, self.dataset, self.model_tag)
         else:
             base_log_dir = os.path.join('logs', 'multi_turn', self.limit_prefix, self.method_tag, self.dataset, self.model_tag)
+        if self.log_suffix:
+            base_log_dir = os.path.join(base_log_dir, self.log_suffix)
 
         from utils.logger.execution import ExecutionLogger
         self.critic_logger = ExecutionLogger(
@@ -189,11 +225,15 @@ class CoEvolve:
             log_dir=os.path.join(base_log_dir, 'llm') if self.debug else None,
             model_tag=self.model_tag,
             enabled=self.debug,
+            tokenizer=getattr(self, 'tokenizer', None),
         )
 
-        self.logger.info(f"Loading generator model: {self.model_name}")
-        import torch
-        n_gpus = torch.cuda.device_count()
+        self.logger.info(f"Loading {self.backend} generator model: {self.model_name}")
+        try:
+            import torch
+            n_gpus = torch.cuda.device_count()
+        except ImportError:
+            n_gpus = 0
         self.logger.info(f"Detected {n_gpus} GPUs")
 
         if self.use_dual_model:
@@ -227,10 +267,7 @@ class CoEvolve:
 
     def select_candidates(self, candidates: List[Dict], M: int, **kwargs) -> List[List[Dict]]:
         """
-        Select candidates using softmax sampling over UCB scores (Eq. 10).
-
-        UCB scores already incorporate utility (Eq. 7) and exploration (Eq. 9),
-        so no separate consistency_bonuses are needed.
+        Select candidates using softmax sampling over utility scores (Eq. 10).
 
         Returns:
             List of groups, each containing M selected candidates
@@ -322,7 +359,7 @@ class CoEvolve:
         T = kwargs.get('T', 5)
         seed = kwargs.get('seed', self.seed) + iteration
         random.seed(seed)
-        num_groups = K // M
+        num_payloads = K
 
         # Initialize pools
         for problem in problems:
@@ -348,9 +385,9 @@ class CoEvolve:
 
             # Pre-evaluate for experience mode
             if self.use_experience:
-                max_auxiliary = min(2, num_groups // 2) if num_groups > 1 else 0
+                max_auxiliary = min(2, num_payloads // 2) if num_payloads > 1 else 0
                 strategies = critic_router(
-                    problems=problems, num_groups=num_groups, max_auxiliary=max_auxiliary,
+                    problems=problems, num_groups=num_payloads, max_auxiliary=max_auxiliary,
                     render_prompt_fn=self.render_prompt, critic_llm=self.critic_llm,
                     temperature=self.verifier_temperature, iteration=None, logger=self.logger,
                 )
@@ -363,20 +400,24 @@ class CoEvolve:
                     aux_types = strategy.get('auxiliary_types', {})
                     suggestions = strategy.get('suggestions', [])
                     n_aux_groups = len(aux_group_indices)
-                    n_sol_groups = num_groups - n_aux_groups
-                    n_solutions = n_sol_groups * M
+                    n_sol_groups = num_payloads - n_aux_groups
+                    n_solutions = n_sol_groups
 
                     if n_solutions > 0:
                         from base.llm_exec import render_prompt, execute_with_generation_config
                         prompt = render_prompt(build_elicit_prompt(problem.prompt), phase="elicit")
                         outputs = execute_with_generation_config(
                             self.llm, [prompt], n=n_solutions, temperature=temperature, max_tokens=max_tokens,
-                            time_logger=self.time_logger, phase='vllm_elicit',
-                            extra_metadata={'n_solutions': n_solutions, 'iteration': iteration}
+                            time_logger=self.time_logger, phase='llm_elicit',
+                            extra_metadata={'n_solutions': n_solutions, 'iteration': iteration, 'stage': 'elicit'},
+                            llm_logger=self.llm_logger, llm_phase="elicit", iteration=iteration,
+                            problem_indices=[prob_idx],
                         )
-                        responses = [[o.text for o in outputs[0].outputs]]
                         execute_to_pool(
-                            problems=[problem], responses_or_outputs=responses, source='elicit',
+                            problems=[problem],
+                            responses_or_outputs=outputs,
+                            metadata=[{'prob_idx': 0, 'role': 'elicit', 'stage': 'elicit'}],
+                            source='elicit',
                             iteration=iteration, sql_timeout=self.sql_timeout,
                             num_workers=self.num_workers, exec_logger=self.critic_logger,
                         )
@@ -401,14 +442,16 @@ class CoEvolve:
                 from base.llm_exec import execute_with_generation_config
                 outputs = execute_with_generation_config(
                     self.llm, prompts, n=K, temperature=temperature, max_tokens=max_tokens,
-                    time_logger=self.time_logger, phase='vllm_elicit',
-                    extra_metadata={'K': K, 'iteration': iteration},
+                    time_logger=self.time_logger, phase='llm_elicit',
+                    extra_metadata={'K': K, 'iteration': iteration, 'stage': 'elicit'},
                     llm_logger=self.llm_logger, llm_phase="elicit", iteration=iteration,
                     problem_indices=list(range(len(problems)))
                 )
-                responses = [[o.text for o in out.outputs] for out in outputs]
                 execute_to_pool(
-                    problems=problems, responses_or_outputs=responses, source="elicit",
+                    problems=problems,
+                    responses_or_outputs=outputs,
+                    metadata=[{'prob_idx': i, 'role': 'elicit', 'stage': 'elicit'} for i in range(len(problems))],
+                    source="elicit",
                     iteration=iteration, sql_timeout=self.sql_timeout,
                     num_workers=self.num_workers, exec_logger=self.critic_logger,
                 )
@@ -434,6 +477,9 @@ class CoEvolve:
                         problem.early_stop = True
                         problem.early_stop_reason = skip_reason
                         pool.mark_early_stop(iteration, skip_reason)
+                        top_k, selected = self._select_final_candidates(pool, K, M, iteration)
+                        problem.top_k_candidates = top_k
+                        problem.selected_candidates = selected
                         continue
 
                     if not [c for c in pool.candidates if c.score_count > 0]:
@@ -451,7 +497,7 @@ class CoEvolve:
 
                     # Select candidate groups
                     groups = self.select_candidates(
-                        pool.candidates, M=M, num_groups=num_groups,
+                        pool.candidates, M=M, num_groups=num_payloads,
                         iteration=iteration, T=T, seed=self.seed,
                     )
 
@@ -481,6 +527,7 @@ class CoEvolve:
                             metadata.append({
                                 'prob_idx': prob_idx, 'base_cands': selected_cands,
                                 'group_idx': group_idx, 'n_candidates': len(selected_cands),
+                                'role': 'aggregate', 'stage': 'mutation',
                             })
 
                 # Generate auxiliary SQLs for experience mode
@@ -512,8 +559,8 @@ class CoEvolve:
                 mut_prob_indices = [m['prob_idx'] for m in metadata]
                 outputs = execute_with_generation_config(
                     self.llm, prompts, n=1, temperature=temperature, max_tokens=max_tokens,
-                    time_logger=self.time_logger, phase='vllm_mutation',
-                    extra_metadata={'iteration': iteration, 'M': 1},
+                    time_logger=self.time_logger, phase='llm_mutation',
+                    extra_metadata={'iteration': iteration, 'M': 1, 'stage': 'mutation'},
                     llm_logger=self.llm_logger, llm_phase="aggregate", iteration=iteration,
                     problem_indices=mut_prob_indices
                 )
@@ -531,7 +578,7 @@ class CoEvolve:
 
         # ===== Critic Phase =====
         if self.use_verifier:
-            self.logger.step(f"[vLLM] Critic: Scoring candidates...")
+            self.logger.step(f"[LLM] Critic: Scoring candidates...")
             self.time_logger.start('critic')
             total_candidates_scored = critic.critic(
                 problems=problems,
@@ -541,20 +588,20 @@ class CoEvolve:
                 verifier_max_tokens=self.verifier_max_tokens,
                 gamma=self.gamma,
                 consistency_weight=self.consistency_weight,
-                ucb_kappa=self.ucb_kappa,
-                conf_threshold=self.consistency_conf_threshold,
+                tau=self.tau,
                 logger=self.logger,
                 time_logger=self.time_logger,
                 critic_logger=self.critic_logger,
                 llm_logger=self.llm_logger,
                 iteration=iteration,
                 use_gold_answer_for_teacher=self.use_gold_answer_for_teacher,
+                use_group_critic=self.use_group_critic,
             )
             self.time_logger.stop('critic', {'phase': 'critic', 'iteration': iteration})
 
             # Experience mode: score experience + decide next round strategy
             if self.use_experience:
-                self.logger.step(f"[vLLM] Critic: Scoring experience...")
+                self.logger.step(f"[LLM] Critic: Scoring experience...")
                 score_results = critic_experience(
                     problems=problems,
                     iteration=iteration,
@@ -573,11 +620,11 @@ class CoEvolve:
                     exp = pool.get_experience(iteration)
                     total_experience_scored += update_experience_scores(exp, scores)
 
-                max_auxiliary = min(2, num_groups // 2) if num_groups > 1 else 0
-                self.logger.step(f"[vLLM] Critic: Deciding next round strategy...")
+                max_auxiliary = min(2, num_payloads // 2) if num_payloads > 1 else 0
+                self.logger.step(f"[LLM] Critic: Deciding next round strategy...")
                 next_strategies = critic_router(
                     problems=problems,
-                    num_groups=num_groups,
+                    num_groups=num_payloads,
                     max_auxiliary=max_auxiliary,
                     render_prompt_fn=self.render_prompt,
                     critic_llm=self.critic_llm,
@@ -622,13 +669,10 @@ class CoEvolve:
                 pool = problem.pool
                 if pool is None:
                     continue
-                top_k = pool.get_top_k(
-                    K, t=iteration,
-                    valid_only=True,
-                )
+                top_k, selected = self._select_final_candidates(pool, K, M, iteration)
                 problem.top_k_candidates = top_k
                 problem.n_valid = pool.valid_size
-                problem.selected_candidates = top_k[:M] if top_k else []
+                problem.selected_candidates = selected
 
         for problem in problems:
             problem.pool.current_iter = max(problem.pool.current_iter, iteration)
@@ -640,7 +684,7 @@ class CoEvolve:
         return problems
 
     def _log_summary(self, problems, iteration: int):
-        """Log iteration summary with UCB scores and optional experience stats."""
+        """Log iteration summary with utility scores and optional experience stats."""
         active = [p for p in problems if not p.early_stop]
         valid_sizes = [p.pool.valid_size for p in active] if active else []
         n_stopped = len(problems) - len(active)
@@ -672,18 +716,18 @@ class CoEvolve:
                 f"min = {min_valid}, max = {max_valid}"
             )
 
-        # UCB score dump per problem
+        # Utility score dump per problem
         for prob_idx, problem in enumerate(problems):
             pool = problem.pool
             scored = [c for c in pool.candidates if c.score_count > 0]
             if not scored:
                 continue
-            scored.sort(key=lambda c: c.ucb_score, reverse=True)
+            scored.sort(key=lambda c: c.utility, reverse=True)
             db_id = problem.db_id
-            scores_str = ", ".join(f"{c.ucb_score:.2f}" for c in scored[:10])
+            scores_str = ", ".join(f"{c.utility:.2f}" for c in scored[:10])
             suffix = f" ... ({len(scored)} total)" if len(scored) > 10 else ""
             self.logger.info(
-                f"  [UCB] P{prob_idx}({db_id}): [{scores_str}{suffix}]"
+                f"  [Utility] P{prob_idx}({db_id}): [{scores_str}{suffix}]"
             )
 
     def print_config(self, K: int, M: int, T: int, temperature: float, max_tokens: int):
@@ -691,7 +735,7 @@ class CoEvolve:
         mode = "Co-Evolve + Experience" if self.use_experience else "Co-Evolve"
         self.logger.section(f"{mode} Self-Evolve Configuration:")
         self.logger.info(f"  Model: {self.model_name}")
-        self.logger.info(f"  K={K}, M={M}, T={T}, num_groups={K//M}")
+        self.logger.info(f"  K={K}, M={M}, T={T}, num_payloads={K}")
         self.logger.info(f"  Temperature: {temperature}")
         self.logger.info(f"  Dual model: {self.use_dual_model}")
         if self.use_dual_model:
@@ -699,17 +743,16 @@ class CoEvolve:
         self.logger.info(f"  Use verifier: {self.use_verifier}")
         self.logger.info(f"  Verifier max_tokens: {self.verifier_max_tokens}")
         self.logger.info(f"  Skip evolve if consistent: {self.skip_evolve_if_consistent}")
+        self.logger.info(f"  Valid ratio threshold: {self.valid_ratio_threshold}")
         self.logger.info(f"  Consistency threshold: {self.consistency_threshold}")
         self.logger.info(f"  Force evolve: {self.force_evolve}")
         if self.use_experience:
             self.logger.info(f"  --- Experience ---")
             self.logger.info(f"  Experience top-k: {self.experience_top_k}")
-        self.logger.info(f"  --- Score (Eq. 7-9) ---")
+        self.logger.info(f"  --- Score (Eq. 7-8) ---")
         self.logger.info(f"  Gamma: {self.gamma}")
         self.logger.info(f"  Consistency weight (λ_cons): {self.consistency_weight}")
-        self.logger.info(f"  UCB kappa (κ): {self.ucb_kappa}")
-        self.logger.info(f"  Consistency conf threshold (s0): {self.consistency_conf_threshold}")
+        self.logger.info(f"  Tau: {self.tau}")
         self.logger.info(f"  --- Early Stop ---")
         self.logger.info(f"  Min active ratio: {self.min_active_ratio}")
         self.logger.info(f"  Debug: {self.debug}")
-

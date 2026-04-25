@@ -14,12 +14,11 @@ from utils.parser.llm import (
     parse_auxiliary_sql_response,
 )
 from prompt.generator import (
-    AGGREGATED_MUTATION_TEMPLATE,
-    AGGREGATED_MUTATION_ADAPTIVE_TEMPLATE,
-    NONE_EXEC_TASK,
-    NONE_EXEC_INSTRUCTIONS,
-    EXEC_TASK,
-    EXEC_INSTRUCTIONS,
+    build_elicit_prompt as build_raw_elicit_prompt,
+    build_aggregated_mutation_prompt as build_raw_aggregated_mutation_prompt,
+    build_aggregated_mutation_adaptive_prompt as build_raw_aggregated_mutation_adaptive_prompt,
+    build_none_exec_aggregate_prompt as build_raw_none_exec_aggregate_prompt,
+    build_exec_aggregate_prompt as build_raw_exec_aggregate_prompt,
     AUXILIARY_SQL_TEMPLATE,
     AUX_TYPE_DESCRIPTIONS,
 )
@@ -76,6 +75,7 @@ def build_aggregated_mutation_prompt(
     question: str,
     candidates: list,
     result_preview_rows: int = 10,
+    cumulative_summary: str = "",
 ) -> str:
     """
     Build mutation prompt that combines M candidates with critic diagnosis.
@@ -84,11 +84,7 @@ def build_aggregated_mutation_prompt(
         question: Original problem with schema.
         candidates: List of M candidate dicts (M >= 1), each with:
             - sql: SQL query string
-            - targets: list of mutation targets (e.g., ['SELECT', 'AGGREGATION'])
-            - reasoning: why it's wrong (Analysis)
             - issues: what to fix (Action)
-            - confidence: confidence score (0-10)
-            - verifier_scores: dict with syntax/schema/logic/completeness
             - exec_info: execution info dict
         result_preview_rows: Number of result preview rows
 
@@ -102,57 +98,30 @@ def build_aggregated_mutation_prompt(
     for i, cand in enumerate(candidates, 1):
         sql = cand.sql
         issues = cand.issues or ''
-        reasoning = cand.reasoning or ''
         exec_info = cand.exec_info
-        verifier_scores = cand.verifier_scores or {}
-        targets = cand.targets if hasattr(cand, 'targets') else []
-        conf = cand.confidence
 
         # Format execution status with result preview
         exec_status = format_exec_status(exec_info, result_preview_rows)
 
-        # Format scores
-        scores_str = ""
-        if verifier_scores:
-            scores_str = f"[A:{verifier_scores.get('alignment', '?')}, Sc:{verifier_scores.get('schema', '?')}, L:{verifier_scores.get('logic', '?')}, C:{verifier_scores.get('completeness', '?')}]"
-
-        discrepancy_summary = getattr(cand, 'discrepancy_summary', '') or ''
-        root_causes = getattr(cand, 'root_causes', []) or []
-
-        candidates_section += f"""### Candidate {i} (confidence: {conf}/10) {scores_str}
+        candidates_section += f"""### Candidate {i}
 **SQL:**
 ```sql
 {sql}
 ```
 **Execution:** {exec_status}
 """
-        if targets:
-            targets_str = ", ".join(targets)
-            candidates_section += f"**Suggested focus:** {targets_str}\n"
-
-        if discrepancy_summary:
-            candidates_section += f"**Discrepancy:** {discrepancy_summary}\n"
-
-        if root_causes:
-            causes_str = "; ".join(
-                f"{rc.get('clause', 'GENERAL')}: {rc.get('cause', '')}"
-                for rc in root_causes if rc.get('cause')
-            )
-            if causes_str:
-                candidates_section += f"**Root causes:** {causes_str}\n"
-
-        if reasoning:
-            candidates_section += f"**Diagnosis:** {reasoning}\n"
-
         if issues:
-            candidates_section += f"**Repair direction:** {issues}\n"
+            candidates_section += f"**Issue:** {issues}\n"
 
         candidates_section += "\n"
 
-    return AGGREGATED_MUTATION_TEMPLATE.format(
+    summary_section = f"## Cumulative Summary\n{cumulative_summary}" if cumulative_summary else ""
+
+    return build_raw_aggregated_mutation_prompt(
         question=question,
         num_candidates=num_candidates,
         candidates_section=candidates_section.strip(),
+        summary_section=summary_section,
     )
 
 
@@ -208,52 +177,23 @@ def build_aggregated_mutation_adaptive_prompt(
     candidates_section = ""
     for i, cand in enumerate(candidates, 1):
         sql = cand.sql
-        conf = cand.confidence
         issues = cand.issues or ''
-        reasoning = cand.reasoning or ''
-        discrepancy_summary = getattr(cand, 'discrepancy_summary', '') or ''
-        root_causes = getattr(cand, 'root_causes', []) or []
         exec_info = cand.exec_info
-        verifier_scores = cand.verifier_scores or {}
-        targets = cand.targets if hasattr(cand, 'targets') else []
         exec_status = format_exec_status(exec_info, result_preview_rows)
 
-        # Format scores
-        scores_str = ""
-        if verifier_scores:
-            scores_str = f"[A:{verifier_scores.get('alignment', '?')}, Sc:{verifier_scores.get('schema', '?')}, L:{verifier_scores.get('logic', '?')}, C:{verifier_scores.get('completeness', '?')}]"
-
-        candidates_section += f"""### Candidate {i} (confidence: {conf}/10) {scores_str}
+        candidates_section += f"""### Candidate {i}
 **SQL:**
 ```sql
 {sql}
 ```
-        **Execution:** {exec_status}
+**Execution:** {exec_status}
 """
-        if targets:
-            targets_str = ", ".join(targets)
-            candidates_section += f"**Suggested focus:** {targets_str}\n"
-
-        if discrepancy_summary:
-            candidates_section += f"**Discrepancy:** {discrepancy_summary}\n"
-
-        if root_causes:
-            causes_str = "; ".join(
-                f"{rc.get('clause', 'GENERAL')}: {rc.get('cause', '')}"
-                for rc in root_causes if rc.get('cause')
-            )
-            if causes_str:
-                candidates_section += f"**Root causes:** {causes_str}\n"
-
-        if reasoning:
-            candidates_section += f"**Diagnosis:** {reasoning}\n"
-
         if issues:
-            candidates_section += f"**Repair direction:** {issues}\n"
+            candidates_section += f"**Issue:** {issues}\n"
 
         candidates_section += "\n"
 
-    return AGGREGATED_MUTATION_ADAPTIVE_TEMPLATE.format(
+    return build_raw_aggregated_mutation_adaptive_prompt(
         question=question,
         experience_section=experience_section,
         num_candidates=len(candidates),
@@ -280,15 +220,10 @@ def build_none_exec_aggregate_prompt(
         Formatted user message string
     """
     parts = []
-    parts.append(NONE_EXEC_TASK)
-    parts.append("\n" + question.strip() + "\n")
-    parts.append("\nCandidate SQL queries (may contain mistakes):\n")
     for i, ans in enumerate(candidate_answers, 1):
         ans_str = (ans or "").strip()
         parts.append(f"---- Candidate {i} ----\n{ans_str}\n")
-    parts.append(NONE_EXEC_INSTRUCTIONS)
-
-    return "\n".join(parts)
+    return build_raw_none_exec_aggregate_prompt(question, "".join(parts).rstrip())
 
 
 def build_exec_aggregate_prompt(
@@ -307,9 +242,7 @@ def build_exec_aggregate_prompt(
     Returns:
         Formatted user message string
     """
-    parts = [EXEC_TASK]
-    parts.append(f"\n{question.strip()}\n")
-    parts.append("\nCandidate SQL queries with execution results:\n")
+    parts = []
 
     # Sort by execution success
     def sort_key(c):
@@ -355,9 +288,7 @@ def build_exec_aggregate_prompt(
 
         parts.append(f"---- Candidate {i} {status} ----\n{sql_str}{result_preview}\n")
 
-    parts.append(EXEC_INSTRUCTIONS)
-
-    return "\n".join(parts)
+    return build_raw_exec_aggregate_prompt(question, "".join(parts).rstrip())
 
 
 # =============================================================================
@@ -391,7 +322,6 @@ def build_auxiliary_sql_prompt(
 
 def build_elicit_prompt(
     problem,
-    build_elicit_fn: Callable,
     render_prompt_fn: Callable,
 ) -> str:
     """
@@ -399,14 +329,13 @@ def build_elicit_prompt(
 
     Args:
         problem: Problem dataclass with 'prompt'
-        build_elicit_fn: Function to build raw elicit prompt
         render_prompt_fn: Function to render with chat template
 
     Returns:
         Formatted prompt string
     """
     question = problem.prompt
-    prompt = build_elicit_fn(question)
+    prompt = build_raw_elicit_prompt(question)
     return render_prompt_fn(prompt, phase="elicit")
 
 
@@ -418,13 +347,11 @@ def build_aggregated_prompt(
     experience: list = None,
 ) -> str:
     """
-    Build aggregated mutation prompt (Round 1+).
-
-    Each candidate has its own targets, analysis, and action from critic.
+    Build aggregated prompt (Round 1+).
 
     Args:
         problem: Problem dataclass with 'prompt'
-        candidates: List of candidates with targets/reasoning/issues
+        candidates: List of candidates with execution info and critic issues
         render_prompt_fn: Function to render with chat template
         method: Method type ("co-evolve", "adaptive", "self-evolve_exec", "self-evolve_no_exec")
         experience: Experience list (for adaptive method)
@@ -454,7 +381,8 @@ def build_aggregated_prompt(
     else:  # co-evolve
         prompt = build_aggregated_mutation_prompt(
             question=question,
-            candidates=candidates
+            candidates=candidates,
+            cumulative_summary=getattr(problem, 'cumulative_summary', '') or '',
         )
 
     return render_prompt_fn(prompt, phase="aggregate")

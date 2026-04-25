@@ -1,0 +1,152 @@
+#!/bin/bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/../common_config.sh"
+
+run_single_model() {
+  local selector="$1"
+  shift
+
+  prepare_run_context "$selector"
+
+  local output_dir="${OUTPUT_DIR:-checkpoints/training/sdpo/stage1_exec/$DATASET/$MODEL_ENV}"
+  local run_id="${RUN_ID:-SDPO-Stage1-ElicitExec-$DATASET}"
+  local experiment_name="${EXPERIMENT_NAME:-$GPU_ENV-$MODEL_ENV-$run_id}"
+  local log_dir="${LOG_DIR:-logs/training/sdpo/$MODEL_ENV}"
+
+  echo "========================================================================"
+  echo "Stage1 SDPO | model=${MODEL_ENV} | dataset=${DATASET}"
+  echo "Student prompt: prompt_stage1"
+  echo "Teacher-only signal: rollout-conditioned execution result"
+  echo "Profile: train_batch=${TRAIN_BATCH_SIZE} rollout_n=${ROLLOUT_N} ppo_mini=${PPO_MINI_BATCH_SIZE} ppo_micro=${PPO_MICRO_BATCH_SIZE_PER_GPU} rollout_mem=${ROLLOUT_GPU_MEMORY_UTILIZATION} batched_tokens=${ROLLOUT_MAX_NUM_BATCHED_TOKENS} max_seqs=${ROLLOUT_MAX_NUM_SEQS} activation_offload=${ENABLE_ACTIVATION_OFFLOAD} actor_offload=${ACTOR_FSDP_PARAM_OFFLOAD}/${ACTOR_FSDP_OPTIMIZER_OFFLOAD} ref_offload=${REF_FSDP_PARAM_OFFLOAD}"
+  echo "========================================================================"
+
+  if [ "$DELAY" -gt 0 ] 2>/dev/null; then
+    sleep "$DELAY"
+  fi
+
+  mkdir -p "$output_dir" "$log_dir"
+  local timestamp
+  timestamp=$(date +"%Y%m%d_%H%M%S")
+  local main_log="${log_dir}/SDPO_STAGE1_EXEC_${timestamp}.log"
+  local rollout_data_dir="${ROLLOUT_DATA_DIR:-$log_dir/llm/${timestamp}_stage1_exec}"
+  export VERL_FILE_LOGGER_PATH=${VERL_FILE_LOGGER_PATH:-$log_dir/$experiment_name.jsonl}
+  mkdir -p "$rollout_data_dir"
+
+  local common_args=(
+    "$PYTHON_BIN"
+    -m
+    verl.trainer.main_ppo
+    hydra.run.dir=.
+    hydra.output_subdir=null
+    trainer.use_legacy_worker_impl=enable
+    algorithm.adv_estimator=$ADV_ESTIMATOR
+    algorithm.norm_adv_by_std_in_grpo=$NORM_ADV_BY_STD_IN_GRPO
+    algorithm.rollout_correction.rollout_is=$ROLLOUT_IS_MODE
+    algorithm.rollout_correction.rollout_is_threshold=$ROLLOUT_IS_THRESHOLD
+    data.train_files=$TRAIN_FILE
+    data.val_files=$EVAL_FILE
+    data.prompt_key=prompt_stage1
+    data.train_batch_size=$TRAIN_BATCH_SIZE
+    data.val_batch_size=$VAL_BATCH_SIZE
+    data.dataloader_num_workers=$DATALOADER_NUM_WORKERS
+    data.max_prompt_length=$MAX_PROMPT_LENGTH
+    data.max_response_length=$MAX_RESPONSE_LENGTH
+    actor_rollout_ref.model.path=$MODEL_PATH
+    actor_rollout_ref.model.use_remove_padding=True
+    actor_rollout_ref.model.enable_gradient_checkpointing=$ENABLE_GRADIENT_CHECKPOINTING
+    actor_rollout_ref.model.enable_activation_offload=$ENABLE_ACTIVATION_OFFLOAD
+    ++actor_rollout_ref.model.override_config.attn_implementation=$ATTN_IMPLEMENTATION
+    actor_rollout_ref.actor.use_dynamic_bsz=$USE_DYNAMIC_BSZ
+    actor_rollout_ref.actor.ppo_mini_batch_size=$PPO_MINI_BATCH_SIZE
+    actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=$PPO_MICRO_BATCH_SIZE_PER_GPU
+    actor_rollout_ref.actor.optim.lr=$LEARNING_RATE
+    actor_rollout_ref.actor.use_kl_loss=False
+    actor_rollout_ref.actor.policy_loss.loss_mode=sdpo
+    actor_rollout_ref.actor.self_distillation.full_logit_distillation=$FULL_LOGIT_DISTILLATION
+    actor_rollout_ref.actor.self_distillation.include_environment_feedback=$INCLUDE_ENVIRONMENT_FEEDBACK
+    actor_rollout_ref.actor.self_distillation.environment_feedback_only_without_solution=$ENVIRONMENT_FEEDBACK_ONLY_WITHOUT_SOLUTION
+    actor_rollout_ref.actor.self_distillation.dont_reprompt_on_self_success=$DONT_REPROMPT_ON_SELF_SUCCESS
+    actor_rollout_ref.actor.self_distillation.remove_thinking_from_demonstration=$REMOVE_THINKING_FROM_DEMONSTRATION
+    "actor_rollout_ref.actor.self_distillation.reprompt_template='$REPROMPT_TEMPLATE'"
+    "actor_rollout_ref.actor.self_distillation.feedback_template='$FEEDBACK_TEMPLATE'"
+    actor_rollout_ref.actor.self_distillation.distillation_topk=$SELF_DISTILLATION_TOPK
+    actor_rollout_ref.actor.self_distillation.distillation_add_tail=$SELF_DISTILLATION_ADD_TAIL
+    actor_rollout_ref.actor.self_distillation.alpha=$SELF_DISTILLATION_ALPHA
+    actor_rollout_ref.actor.self_distillation.is_clip=$SELF_DISTILLATION_IS_CLIP
+    actor_rollout_ref.actor.self_distillation.max_reprompt_len=$SELF_DISTILLATION_MAX_REPROMPT_LEN
+    actor_rollout_ref.actor.self_distillation.teacher_regularization=$SELF_DISTILLATION_TEACHER_REG
+    actor_rollout_ref.actor.self_distillation.teacher_update_rate=$SELF_DISTILLATION_TEACHER_UPDATE_RATE
+    actor_rollout_ref.actor.fsdp_config.model_dtype=$FSDP_MODEL_DTYPE
+    actor_rollout_ref.actor.fsdp_config.reshard_after_forward=False
+    actor_rollout_ref.actor.fsdp_config.param_offload=$ACTOR_FSDP_PARAM_OFFLOAD
+    actor_rollout_ref.actor.fsdp_config.optimizer_offload=$ACTOR_FSDP_OPTIMIZER_OFFLOAD
+    actor_rollout_ref.rollout.name=vllm
+    actor_rollout_ref.rollout.dtype=bfloat16
+    actor_rollout_ref.rollout.tensor_model_parallel_size=$ROLLOUT_TP_SIZE
+    actor_rollout_ref.rollout.prompt_length=$ROLLOUT_PROMPT_LENGTH
+    actor_rollout_ref.rollout.response_length=$ROLLOUT_RESPONSE_LENGTH
+    actor_rollout_ref.rollout.max_model_len=$ROLLOUT_MAX_MODEL_LEN
+    actor_rollout_ref.rollout.max_num_batched_tokens=$ROLLOUT_MAX_NUM_BATCHED_TOKENS
+    actor_rollout_ref.rollout.max_num_seqs=$ROLLOUT_MAX_NUM_SEQS
+    actor_rollout_ref.rollout.gpu_memory_utilization=$ROLLOUT_GPU_MEMORY_UTILIZATION
+    actor_rollout_ref.rollout.agent.num_workers=$AGENT_LOOP_NUM_WORKERS
+    actor_rollout_ref.rollout.n=$ROLLOUT_N
+    actor_rollout_ref.rollout.temperature=$ROLLOUT_TEMPERATURE
+    actor_rollout_ref.rollout.calculate_log_probs=$ROLLOUT_CALCULATE_LOG_PROBS
+    actor_rollout_ref.rollout.disable_log_stats=$ROLLOUT_DISABLE_LOG_STATS
+    actor_rollout_ref.rollout.enable_chunked_prefill=$ROLLOUT_ENABLE_CHUNKED_PREFILL
+    actor_rollout_ref.rollout.log_prob_micro_batch_size=$LOG_PROB_MICRO_BATCH_SIZE
+    actor_rollout_ref.ref.log_prob_micro_batch_size=$LOG_PROB_MICRO_BATCH_SIZE
+    actor_rollout_ref.ref.fsdp_config.param_offload=$REF_FSDP_PARAM_OFFLOAD
+    actor_rollout_ref.ref.fsdp_config.model_dtype=$FSDP_MODEL_DTYPE
+    actor_rollout_ref.ref.fsdp_config.reshard_after_forward=False
+    ++actor_rollout_ref.ref.override_config.attn_implementation=$ATTN_IMPLEMENTATION
+    trainer.project_name=$PROJECT_NAME
+    trainer.experiment_name=$experiment_name
+    trainer.logger=['wandb','file']
+    trainer.n_gpus_per_node=$NUM_GPUS_PER_NODE
+    trainer.nnodes=$NNODES
+    trainer.default_local_dir=$output_dir
+    trainer.default_hdfs_dir=null
+    trainer.rollout_data_dir=$rollout_data_dir
+    ++trainer.seed=$SEED
+    trainer.val_before_train=False
+    trainer.save_freq=$SAVE_FREQ
+    trainer.test_freq=$TEST_FREQ
+    trainer.total_epochs=$TOTAL_EPOCHS
+    trainer.critic_warmup=0
+    reward_manager.source=importlib
+    reward_manager.name=SDPOInfoRewardManager
+    reward_manager.module.path=src/trainer/reward_managers/sdpo_info.py
+    reward_model.use_reward_loop=False
+    ++reward_model.reward_kwargs.num_processes=$REWARD_MANAGER_NUM_PROCESSES
+    custom_reward_function.name=compute_score
+    custom_reward_function.path=pkg://trainer.rewards.sdpo_exec_teacher
+  )
+
+  if [ -n "${RESUME_CKPT:-}" ]; then
+    common_args+=(
+      trainer.resume_training=True
+      trainer.resume_from_checkpoint=${RESUME_CKPT}
+    )
+  fi
+
+  (
+    cd "$PROJECT_ROOT"
+    run_or_print_command "$main_log" "${common_args[@]}" "$@"
+  )
+}
+
+ensure_training_runtime
+ensure_seed_dataset
+
+mapfile -t REQUESTED_MODELS < <(get_requested_model_selectors)
+if [ "${#REQUESTED_MODELS[@]}" -ne 1 ]; then
+  echo "standard/stage1.sh expects exactly one model." >&2
+  echo "Set MODEL_SELECTOR=<model>; for qwen 4-model orchestration use sh/training/sdpo/qwen/stage1.sh" >&2
+  exit 1
+fi
+
+run_single_model "${REQUESTED_MODELS[0]}" "$@"

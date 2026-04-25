@@ -21,26 +21,58 @@ from utils.eval.sql_execution import (
     run_all_metrics,
     execute_sqls_parallel,
     print_all_metrics,
+    get_metrics_for_mode,
     DEFAULT_NUM_WORKERS,
     DEFAULT_TIMEOUT,
 )
 from memory.pool import Pool
 
 
+def build_eval_k_values(max_k: int) -> List[int]:
+    """Build evaluation K values as descending halving steps down to 4."""
+    if max_k <= 0:
+        return []
+
+    values = []
+    current = max_k
+    while current >= 4:
+        values.append(current)
+        if current == 4:
+            break
+        current //= 2
+
+    if not values:
+        values.append(max_k)
+
+    deduped = []
+    for value in values:
+        if value not in deduped:
+            deduped.append(value)
+    return deduped
+
+
+def resolve_single_turn_pred_file(output_dir: str, dataset: str) -> str:
+    """Resolve the single-turn prediction file, preferring the unified filename."""
+    unified_file = os.path.join(output_dir, f'{dataset}_results.json')
+    legacy_file = os.path.join(output_dir, f'{dataset}_self_evolve_results.json')
+    return unified_file if os.path.exists(unified_file) or not os.path.exists(legacy_file) else legacy_file
+
+
 def _run_evolve_on_data(
     args, evolve, data, M, output_dir, m_suffix,
     time_logger, logger, print_config=True,
+    initial_problems=None, start_iter_override=None,
 ):
     """Run evolution loop on a (possibly chunked) subset of data for a single M value."""
     evolve.m_suffix = m_suffix
 
-    problems = Pool.initialize_problems(data)
+    problems = initial_problems if initial_problems is not None else Pool.initialize_problems(data)
     os.makedirs(output_dir, exist_ok=True)
     checkpoint_dir = os.path.join(output_dir, 'checkpoints')
     os.makedirs(checkpoint_dir, exist_ok=True)
 
-    start_iter = 0
-    if args.resume:
+    start_iter = 0 if start_iter_override is None else start_iter_override
+    if args.resume and start_iter_override is None and initial_problems is None:
         loaded, last_iter = Pool.load_latest(checkpoint_dir)
         if loaded is not None:
             problems = loaded
@@ -73,6 +105,9 @@ def _run_evolve_on_data(
             log_dir = os.path.join('logs', 'single_turn', evolve.limit_prefix, evolve.dataset, evolve.model_tag)
         else:
             log_dir = os.path.join('logs', 'multi_turn', evolve.limit_prefix, evolve.method_tag, evolve.dataset, evolve.model_tag)
+        log_suffix = getattr(evolve, 'log_suffix', '')
+        if log_suffix:
+            log_dir = os.path.join(log_dir, log_suffix)
 
         candidate_dir = os.path.join(log_dir, 'candidate')
         jsonl_file = os.path.join(candidate_dir, f'{evolve.model_tag}{m_suffix}_candidates.jsonl')
@@ -80,6 +115,41 @@ def _run_evolve_on_data(
         logger.info(f"Saved candidates to: {jsonl_file}")
 
     return output_dir
+
+
+def _clone_problems(problems):
+    """Deep-copy a problem list via pickle to isolate state across M runs."""
+    return pickle.loads(pickle.dumps(problems))
+
+
+def _prepare_shared_round0_state(
+    args,
+    evolve,
+    data,
+    shared_M,
+    time_logger,
+    logger,
+):
+    """
+    Run iteration 0 once for a dataset slice and return the resulting problems.
+
+    Round 0 in self/co-evolve depends on K but not on the M sweep value, so its
+    generated candidates and execution results can be reused across multiple M
+    runs that only diverge from iteration 1 onward.
+    """
+    problems = Pool.initialize_problems(data)
+    logger.info(f"[Shared Round 0] Preparing reusable initial state for {len(problems)} problems")
+    problems = evolve.run_iteration(
+        problems=problems,
+        K=args.K,
+        M=shared_M,
+        temperature=args.temperature,
+        max_tokens=args.max_tokens,
+        iteration=0,
+        T=args.T,
+        seed=args.seed,
+    )
+    return problems
 
 
 def run_grid_eval(
@@ -95,8 +165,22 @@ def run_grid_eval(
     Supports --chunk-size for memory-efficient processing (model loaded once).
     """
     chunk_size = getattr(args, 'chunk_size', None)
+    share_round0 = (
+        not args.eval_only
+        and not args.resume
+        and len(M_values) > 1
+        and args.T > 1
+        and getattr(args, 'method', None) in {'self-evolve', 'co-evolve'}
+    )
+    shared_M = M_values[0] if M_values else 1
 
     if not args.eval_only:
+        if share_round0:
+            logger.info(
+                f"[Shared Round 0] Reusing iteration 0 across M={M_values}; "
+                f"round 0 runs once, per-M runs resume from iteration 1"
+            )
+        shared_round0_states = {}
         for M in M_values:
             output_dir = args.output if len(M_values) == 1 else os.path.join(args.output, f'M{M}')
             m_suffix = f'_M{M}' if len(M_values) > 1 else ''
@@ -114,10 +198,28 @@ def run_grid_eval(
                     chunk_dir = os.path.join(output_dir, f'chunk_{ci}')
 
                     logger.info(f"── Chunk {ci+1}/{num_chunks}: problems [{start}, {end}) ({len(chunk)} items)")
-                    result_file = _run_evolve_on_data(
-                        args, evolve, chunk, M, chunk_dir, m_suffix,
-                        time_logger, logger, print_config=(ci == 0),
-                    )
+                    if share_round0:
+                        if ci not in shared_round0_states:
+                            shared_round0_states[ci] = _prepare_shared_round0_state(
+                                args=args,
+                                evolve=evolve,
+                                data=chunk,
+                                shared_M=shared_M,
+                                time_logger=time_logger,
+                                logger=logger,
+                            )
+                        shared_initial = _clone_problems(shared_round0_states[ci])
+                        Pool.save_all(shared_initial, os.path.join(chunk_dir, 'checkpoints'), 0)
+                        result_file = _run_evolve_on_data(
+                            args, evolve, chunk, M, chunk_dir, m_suffix,
+                            time_logger, logger, print_config=(ci == 0),
+                            initial_problems=shared_initial, start_iter_override=1,
+                        )
+                    else:
+                        result_file = _run_evolve_on_data(
+                            args, evolve, chunk, M, chunk_dir, m_suffix,
+                            time_logger, logger, print_config=(ci == 0),
+                        )
                     chunk_results.append(result_file)
                     logger.info(f"── Chunk {ci+1}/{num_chunks} done")
 
@@ -148,10 +250,28 @@ def run_grid_eval(
             else:
                 logger.subsection(f"M={M} Experiment")
                 logger.info(f"Output: {output_dir}")
-                _run_evolve_on_data(
-                    args, evolve, dataset, M, output_dir, m_suffix,
-                    time_logger, logger,
-                )
+                if share_round0:
+                    if 'full' not in shared_round0_states:
+                        shared_round0_states['full'] = _prepare_shared_round0_state(
+                            args=args,
+                            evolve=evolve,
+                            data=dataset,
+                            shared_M=shared_M,
+                            time_logger=time_logger,
+                            logger=logger,
+                        )
+                    shared_initial = _clone_problems(shared_round0_states['full'])
+                    Pool.save_all(shared_initial, os.path.join(output_dir, 'checkpoints'), 0)
+                    _run_evolve_on_data(
+                        args, evolve, dataset, M, output_dir, m_suffix,
+                        time_logger, logger,
+                        initial_problems=shared_initial, start_iter_override=1,
+                    )
+                else:
+                    _run_evolve_on_data(
+                        args, evolve, dataset, M, output_dir, m_suffix,
+                        time_logger, logger,
+                    )
                 logger.info(f"M={M} completed, results saved to: {output_dir}")
     else:
         logger.info("Eval-only mode: skipping inference")
@@ -166,7 +286,16 @@ def run_grid_eval(
 
     if args.T == 1 and M_values == [1]:
         logger.subsection("Single-Turn Evaluation")
-        pred_file = os.path.join(args.output, f'{args.dataset}_self_evolve_results.json')
+        checkpoint_file = os.path.join(args.output, 'checkpoints', 'problems_iter_0.pkl')
+        pred_file = resolve_single_turn_pred_file(args.output, args.dataset)
+
+        if not os.path.exists(pred_file):
+            if not os.path.exists(checkpoint_file):
+                raise FileNotFoundError(
+                    f"Missing single-turn checkpoint: {checkpoint_file}"
+                )
+            extract_checkpoint(checkpoint_file, pred_file, max_candidates=args.K)
+            logger.info(f"Extracted single-turn results to: {pred_file}")
 
         with time_logger.time('evaluation'):
             if args.dataset == 'bird':
@@ -195,7 +324,7 @@ def run_grid_eval(
                     limit=args.limit,
                 )
     else:
-        eval_K_values = [int(k.strip()) for k in args.eval_K_values.split(',')]
+        eval_K_values = build_eval_k_values(args.K)
         run_grid_search_evaluation(
             base_dir=args.output,
             dataset=args.dataset,
@@ -350,7 +479,7 @@ def run_grid_search_evaluation(
     database_path: Optional[str],
     M_values: List[int],
     T: int,
-    K_values: List[int] = [4, 8, 16],
+    K_values: Optional[List[int]] = None,
     logger: Optional[Any] = None,
     limit: Optional[int] = None,
     num_workers: int = DEFAULT_NUM_WORKERS,
@@ -374,6 +503,11 @@ def run_grid_search_evaluation(
     """
     if logger:
         logger.subsection("Grid Search Evaluation")
+
+    if K_values is None:
+        K_values = [16, 8, 4]
+
+    metric_ks = sorted(set(K_values), reverse=True)
 
     # Phase 1: Load gold data and execute gold SQLs ONCE
     if logger:
@@ -439,8 +573,14 @@ def run_grid_search_evaluation(
     if logger:
         logger.info("Phase 3: Evaluating all configurations...")
 
-    results_csv = os.path.join(base_dir, 'grid_search_results.csv')
-    all_results = []
+    results_csv_map = {
+        'strict': os.path.join(base_dir, 'grid_search_results_strict.csv'),
+        'permute': os.path.join(base_dir, 'grid_search_results_permute.csv'),
+    }
+    all_results_by_mode = {
+        'strict': [],
+        'permute': [],
+    }
 
     for M in M_values:
         exp_dir = base_dir if len(M_values) == 1 else os.path.join(base_dir, f'M{M}')
@@ -466,62 +606,104 @@ def run_grid_search_evaluation(
                         cached_gold_results=cached_gold_results,
                     )
 
-                    result = {
-                        'T': t, 'M': M, 'K': K,
-                        'greedy': results.get('greedy', 'N/A'),
-                        'maj@4': results.get('major_voting_4', 'N/A') if K >= 4 else 'N/A',
-                        'maj@8': results.get('major_voting_8', 'N/A') if K >= 8 else 'N/A',
-                        'maj@16': results.get('major_voting_16', 'N/A') if K >= 16 else 'N/A',
-                        'pass@4': results.get('pass_at_4', 'N/A') if K >= 4 else 'N/A',
-                        'pass@8': results.get('pass_at_8', 'N/A') if K >= 8 else 'N/A',
-                        'pass@16': results.get('pass_at_16', 'N/A') if K >= 16 else 'N/A',
-                        'success': True,
-                    }
-                    all_results.append(result)
+                    for mode_name in ['strict', 'permute']:
+                        mode_metrics = get_metrics_for_mode(results, mode_name)
+                        result = {
+                            'T': t, 'M': M, 'K': K,
+                            'greedy': mode_metrics.get('greedy', 'N/A'),
+                            'success': True,
+                        }
+                        for k_val in metric_ks:
+                            result[f'maj@{k_val}'] = (
+                                mode_metrics.get(f'major_voting_{k_val}', 'N/A')
+                                if K >= k_val else 'N/A'
+                            )
+                            result[f'pass@{k_val}'] = (
+                                mode_metrics.get(f'pass_at_{k_val}', 'N/A')
+                                if K >= k_val else 'N/A'
+                            )
+                        all_results_by_mode[mode_name].append(result)
 
                     if logger:
-                        greedy = results['greedy']
-                        pass_k = results.get(f'pass_at_{K}', 'N/A')
-                        greedy_str = f"{greedy:.4f}" if isinstance(greedy, float) else str(greedy)
-                        pass_k_str = f"{pass_k:.4f}" if isinstance(pass_k, float) else str(pass_k)
-                        logger.info(f"  T={t}, M={M}, K={K}: greedy={greedy_str}, pass@{K}={pass_k_str}")
+                        strict_metrics = get_metrics_for_mode(results, 'strict')
+                        permute_metrics = get_metrics_for_mode(results, 'permute')
+                        strict_greedy = strict_metrics.get('greedy', 'N/A')
+                        strict_pass_k = strict_metrics.get(f'pass_at_{K}', 'N/A')
+                        permute_greedy = permute_metrics.get('greedy', 'N/A')
+                        permute_pass_k = permute_metrics.get(f'pass_at_{K}', 'N/A')
+                        strict_greedy_str = f"{strict_greedy:.4f}" if isinstance(strict_greedy, float) else str(strict_greedy)
+                        strict_pass_k_str = f"{strict_pass_k:.4f}" if isinstance(strict_pass_k, float) else str(strict_pass_k)
+                        permute_greedy_str = f"{permute_greedy:.4f}" if isinstance(permute_greedy, float) else str(permute_greedy)
+                        permute_pass_k_str = f"{permute_pass_k:.4f}" if isinstance(permute_pass_k, float) else str(permute_pass_k)
+                        logger.info(
+                            f"  T={t}, M={M}, K={K}: "
+                            f"strict(greedy={strict_greedy_str}, pass@{K}={strict_pass_k_str}) | "
+                            f"permute(greedy={permute_greedy_str}, pass@{K}={permute_pass_k_str})"
+                        )
 
                 except Exception as e:
-                    all_results.append({
-                        'T': t, 'M': M, 'K': K,
-                        'greedy': 'N/A', 'maj@4': 'N/A', 'maj@8': 'N/A', 'maj@16': 'N/A',
-                        'pass@4': 'N/A', 'pass@8': 'N/A', 'pass@16': 'N/A',
-                        'success': False, 'error': str(e),
-                    })
+                    for mode_name in ['strict', 'permute']:
+                        failed_result = {
+                            'T': t, 'M': M, 'K': K,
+                            'greedy': 'N/A',
+                            'success': False, 'error': str(e),
+                        }
+                        for k_val in metric_ks:
+                            failed_result[f'maj@{k_val}'] = 'N/A'
+                            failed_result[f'pass@{k_val}'] = 'N/A'
+                        all_results_by_mode[mode_name].append(failed_result)
                     if logger:
                         logger.warning(f"  T={t}, M={M}, K={K}: Failed - {e}")
 
-    # Sort and save results
-    all_results.sort(key=lambda x: (x['M'], x['T'], x['K']))
+    for mode_name, mode_results in all_results_by_mode.items():
+        mode_results.sort(key=lambda x: (x['M'], x['T'], x['K']))
 
-    if all_results:
-        csv_fields = ['M', 'T', 'K', 'greedy', 'maj@4', 'maj@8', 'maj@16', 'pass@4', 'pass@8', 'pass@16']
-        csv_rows = [{k: r.get(k, 'N/A') for k in csv_fields} for r in all_results]
+        if mode_results:
+            csv_fields = ['M', 'T', 'K', 'greedy']
+            for k_val in metric_ks:
+                csv_fields.append(f'maj@{k_val}')
+            for k_val in metric_ks:
+                csv_fields.append(f'pass@{k_val}')
+            csv_rows = [{k: r.get(k, 'N/A') for k in csv_fields} for r in mode_results]
 
-        with open(results_csv, 'w', newline='') as f:
-            writer = csv.DictWriter(f, fieldnames=csv_fields)
-            writer.writeheader()
-            writer.writerows(csv_rows)
+            with open(results_csv_map[mode_name], 'w', newline='') as f:
+                writer = csv.DictWriter(f, fieldnames=csv_fields)
+                writer.writeheader()
+                writer.writerows(csv_rows)
 
-        if logger:
-            logger.info(f"Results saved to: {results_csv}")
+            if logger:
+                logger.info(f"{mode_name} results saved to: {results_csv_map[mode_name]}")
 
-        print_grid_search_results(all_results)
+            print_grid_search_results(
+                mode_results,
+                metric_ks,
+                title=(
+                    "Grid Search Results - Strict (Column Order Sensitive)"
+                    if mode_name == 'strict'
+                    else "Grid Search Results - Permute (Column Permutation Allowed)"
+                ),
+            )
 
-    return all_results
+    return all_results_by_mode
 
 
-def print_grid_search_results(results: List[Dict[str, Any]]):
+def print_grid_search_results(
+    results: List[Dict[str, Any]],
+    metric_ks: Optional[List[int]] = None,
+    title: str = "Grid Search Results",
+):
     """Print formatted grid search results table."""
+    if metric_ks is None:
+        metric_ks = [16, 8, 4]
+
+    headers = ['M', 'T', 'K', 'greedy']
+    headers.extend([f'maj@{k}' for k in metric_ks])
+    headers.extend([f'pass@{k}' for k in metric_ks])
+
     print("\n" + "=" * 120)
-    print("Grid Search Results")
+    print(title)
     print("=" * 120)
-    print(f"{'M':<4} {'T':<4} {'K':<6} {'greedy':<10} {'maj@4':<10} {'maj@8':<10} {'maj@16':<10} {'pass@4':<10} {'pass@8':<10} {'pass@16':<10}")
+    print(" ".join(f"{header:<10}" for header in headers))
     print("-" * 120)
 
     def fmt(v):
@@ -530,6 +712,14 @@ def print_grid_search_results(results: List[Dict[str, Any]]):
         return str(v) if v != 'N/A' else '-'
 
     for row in results:
-        print(f"{row['M']:<4} {row['T']:<4} {row['K']:<6} {fmt(row['greedy']):<10} {fmt(row['maj@4']):<10} {fmt(row['maj@8']):<10} {fmt(row['maj@16']):<10} {fmt(row['pass@4']):<10} {fmt(row['pass@8']):<10} {fmt(row['pass@16']):<10}")
+        values = [
+            f"{row['M']:<10}",
+            f"{row['T']:<10}",
+            f"{row['K']:<10}",
+            f"{fmt(row['greedy']):<10}",
+        ]
+        values.extend(f"{fmt(row.get(f'maj@{k}', 'N/A')):<10}" for k in metric_ks)
+        values.extend(f"{fmt(row.get(f'pass@{k}', 'N/A')):<10}" for k in metric_ks)
+        print(" ".join(values))
 
     print("=" * 120)

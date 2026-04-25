@@ -6,10 +6,10 @@ from memory.score import (
     compute_confidence,
     compute_consistency_bonuses,
     compute_utility,
-    compute_ucb_score,
     update_candidate_scores,
 )
 from memory.selection import (
+    sample_top_k_candidates,
     softmax_sampling,
     uniform_select,
 )
@@ -22,8 +22,8 @@ __all__ = [
     'compute_confidence',
     'compute_consistency_bonuses',
     'compute_utility',
-    'compute_ucb_score',
     'update_candidate_scores',
+    'sample_top_k_candidates',
     'softmax_sampling',
     'uniform_select',
     'execute_to_pool',
