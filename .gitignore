@@ -93,8 +93,6 @@ temp/
 .temp/
 *.tmp
 *.whl
-verl*/
-!configs/verl/
 **/checkpoints/
 !sh/**/checkpoints/
 sh/old_inference/
