@@ -1,0 +1,16 @@
+# Logging configuration for training and experiment tracking.
+# Secrets such as WANDB_API_KEY stay in the ignored project .env file.
+
+logging:
+  trainer:
+    logger:
+      - wandb
+      - file
+
+  wandb:
+    project_name: TTS2-SDPO
+    mode: online
+    dir: ${PROJECT_ROOT}/wandb
+    cache_dir: ${PROJECT_ROOT}/.cache/wandb
+    config_dir: ${PROJECT_ROOT}/.cache/wandb-config
+    data_dir: ${PROJECT_ROOT}/.cache/wandb-data

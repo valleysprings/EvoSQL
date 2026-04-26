@@ -1,0 +1,55 @@
+sdpo:
+  semantic:
+    execution_feedback:
+      timeout_seconds: 30
+      preview_row_limit: 10
+      preview_cell_limit: 160
+
+  policy:
+    loss_mode: sdpo
+    actor_use_kl_loss: false
+
+  algorithm:
+    adv_estimator: grpo
+    norm_adv_by_std_in_grpo: false
+    rollout_is_mode: token
+    rollout_is_threshold: 2.0
+
+  reward:
+    manager_source: importlib
+    manager_name: SDPOInfoRewardManager
+    manager_module_path: src/trainer/reward_managers/sdpo_info.py
+    model_use_reward_loop: false
+
+  stages:
+    stage1:
+      prompt_key: prompt_stage1
+      custom_reward_function_name: compute_score
+      custom_reward_function_path: pkg://trainer.rewards.sdpo_exec_teacher
+      teacher_signal: rollout-conditioned execution result
+    stage2:
+      prompt_key: prompt_stage2
+      custom_reward_function_name: compute_score
+      custom_reward_function_path: pkg://trainer.rewards.sdpo_noop
+      teacher_signal: ground-truth SQL + ground-truth execution result
+
+  distillation:
+    full_logit_distillation: true
+    include_environment_feedback: true
+    environment_feedback_only_without_solution: true
+    dont_reprompt_on_self_success: true
+    stage2_reject_clipped_responses: true
+    stage2_max_non_answer_prefix_chars: -1
+    stage2_max_non_answer_suffix_chars: -1
+    success_reward_threshold: 0.5
+    reprompt_truncation: right
+    reprompt_template: "{prompt}{feedback}"
+    solution_template: "{successful_previous_attempt}"
+    feedback_template: "{feedback_raw}"
+    distillation_topk: 100
+    distillation_add_tail: true
+    alpha: 0.0
+    is_clip: 2.0
+    max_reprompt_len: 28672
+    teacher_regularization: ema
+    teacher_update_rate: 0.05

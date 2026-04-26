@@ -56,7 +56,7 @@ export VLLM_USE_FLASHINFER_SAMPLER=0
 # ============================================================
 # CUDA Configuration (for dev machines without system CUDA)
 # ============================================================
-if [ -n "$CONDA_PREFIX" ]; then
+if [ -n "${CONDA_PREFIX:-}" ]; then
     # Set CUDA_HOME for nvcc
     export CUDA_HOME="$CONDA_PREFIX"
     export CUDA_PATH="$CONDA_PREFIX"

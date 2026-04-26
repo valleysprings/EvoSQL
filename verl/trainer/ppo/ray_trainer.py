@@ -847,7 +847,22 @@ class RayPPOTrainer:
         sql_body_end = response_text.find("```", sql_body_start)
         if sql_body_end < 0 or sql_body_end > answer_end:
             return None, False
+        if not response_text[sql_body_start:sql_body_end].strip():
+            return None, False
         return (sql_body_start, sql_body_end), True
+
+    @staticmethod
+    def _stage2_target_rejection_reason(
+        response_text: str,
+        valid_length: int,
+        max_response_length: int,
+        self_distillation_cfg: Any,
+    ) -> Optional[str]:
+        if self_distillation_cfg.get("stage2_reject_clipped_responses", True):
+            if max_response_length > 0 and valid_length >= max_response_length:
+                return "clipped_response"
+
+        return None
 
     def _decode_token_ids(self, token_ids: Sequence[int]) -> str:
         try:
@@ -964,6 +979,8 @@ class RayPPOTrainer:
         sdpo_target_masks: list[torch.Tensor] = []
         stage1_found: list[bool] = []
         stage2_found: list[bool] = []
+        stage2_clipped_rejected = 0
+        stage2_verbose_rejected = 0
         for i in range(batch_size):
             stage = self._infer_sdpo_stage(prompt_key, prompt_texts[i])
             span = None
@@ -974,6 +991,20 @@ class RayPPOTrainer:
                 stage2_found.append(False)
             elif stage == "stage2":
                 span, found = self._find_answer_sql_body_span(response_texts[i])
+                if found:
+                    rejection_reason = self._stage2_target_rejection_reason(
+                        response_text=response_texts[i],
+                        valid_length=response_lengths[i],
+                        max_response_length=response_mask.size(-1),
+                        self_distillation_cfg=self_distillation_cfg,
+                    )
+                    if rejection_reason is not None:
+                        span = None
+                        found = False
+                        if rejection_reason == "clipped_response":
+                            stage2_clipped_rejected += 1
+                        else:
+                            stage2_verbose_rejected += 1
                 stage1_found.append(False)
                 stage2_found.append(found)
             else:
@@ -1012,6 +1043,8 @@ class RayPPOTrainer:
             "sdpo_target_mask/empty_sample_fraction": (target_tokens_per_sample == 0).float().mean().item(),
             "sdpo_target_mask/stage1_execution_span_found_fraction": sum(stage1_found) / batch_size,
             "sdpo_target_mask/stage2_sql_span_found_fraction": sum(stage2_found) / batch_size,
+            "sdpo_target_mask/stage2_clipped_rejected_fraction": stage2_clipped_rejected / batch_size,
+            "sdpo_target_mask/stage2_verbose_rejected_fraction": stage2_verbose_rejected / batch_size,
         }
         return DataProto.from_dict(tensors={
             "teacher_input_ids": teacher_input_ids,

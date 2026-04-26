@@ -124,6 +124,15 @@ self_distillation:
   # Requires include_environment_feedback=True to have any effect
   environment_feedback_only_without_solution: True
 
+  # Skip stage2 samples that reached max response length before closing cleanly
+  stage2_reject_clipped_responses: True
+
+  # Max non-target characters allowed before <answer> in stage2; negative disables
+  stage2_max_non_answer_prefix_chars: 2048
+
+  # Max non-target characters allowed after </answer> in stage2; negative disables
+  stage2_max_non_answer_suffix_chars: 128
+
   # IS clip for loss; null disables IS weighting
   is_clip: 2
 

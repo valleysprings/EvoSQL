@@ -110,10 +110,10 @@ Teacher-only semantic status:
 if _thinking_enabled():
     SDPO_STAGE1_OUTPUT_FORMAT = """Return the result in this format:
 <think>brief reasoning</think>
-<execution>predicted execution outcome of your revised SQL</execution>
 <answer>```sql
 SELECT ...
-```</answer>"""
+```</answer>
+<execution>predicted execution outcome of your revised SQL</execution>"""
 
     SDPO_STAGE2_OUTPUT_FORMAT = """Return the result in this format:
 <think>brief reasoning</think><answer>```sql
@@ -121,10 +121,10 @@ SELECT ...
 ```</answer>"""
 else:
     SDPO_STAGE1_OUTPUT_FORMAT = """Return the result in this format:
-<execution>predicted execution outcome of your revised SQL</execution>
 <answer>```sql
 SELECT ...
-```</answer>"""
+```</answer>
+<execution>predicted execution outcome of your revised SQL</execution>"""
 
     SDPO_STAGE2_OUTPUT_FORMAT = """Return the result in this format:
 <answer>```sql
@@ -134,8 +134,8 @@ SELECT ...
 SDPO_STAGE1_ROUND0_PROMPT_TEMPLATE = """{base_prompt}
 
 ## Stage Objective
-First predict what execution outcome your revised SQL is likely to produce.
-Then provide an improved SQL query.
+First provide an improved SQL query.
+Then predict what execution outcome that SQL is likely to produce.
 
 ## Output Format
 {output_format}
@@ -150,16 +150,16 @@ Write the final target SQL for this task.
 {output_format}
 """
 
-SDPO_STAGE1_EXEC_TEACHER_BLOCK_TEMPLATE = """## Teacher-Only Execution Result
+SDPO_STAGE1_EXEC_TEACHER_BLOCK_TEMPLATE = """## Teacher-Only Privileged Execution Feedback
 {execution_result}
 """
 
-SDPO_STAGE2_GT_TEACHER_BLOCK_TEMPLATE = """## Teacher-Only Ground Truth
+SDPO_STAGE2_GT_TEACHER_BLOCK_TEMPLATE = """## Teacher-Only Privileged Ground Truth
 ```sql
 {gold_sql}
 ```
 """
 
-SDPO_STAGE2_GT_EXEC_TEACHER_BLOCK_TEMPLATE = """## Teacher-Only Ground-Truth Execution Result
+SDPO_STAGE2_GT_EXEC_TEACHER_BLOCK_TEMPLATE = """## Teacher-Only Privileged Ground-Truth Execution Feedback
 {gold_execution_result}
 """

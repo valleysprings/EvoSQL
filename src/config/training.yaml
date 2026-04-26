@@ -1,7 +1,5 @@
-sdpo:
+training:
   runtime:
-    python_bin: /mnt/shared-storage-user/zhoujiawei/miniconda3/envs/sdpo/bin/python
-    project_name: TTS2-SDPO
     nnodes: 1
     num_gpus_per_node: 2
     gpu_env: 2GPU
@@ -38,11 +36,10 @@ sdpo:
   model:
     enable_activation_offload: false
 
-  algorithm:
-    adv_estimator: grpo
-    norm_adv_by_std_in_grpo: false
-    rollout_is_mode: token
-    rollout_is_threshold: 2.0
+  lora:
+    rank: 0
+    alpha: 16
+    target_modules: all-linear
 
   actor:
     use_dynamic_bsz: false
@@ -73,145 +70,3 @@ sdpo:
     log_prob_micro_batch_size: 4
     agent_num_workers_per_gpu: 2
     attn_implementation: flash_attention_2
-
-  distillation:
-    full_logit_distillation: true
-    include_environment_feedback: true
-    environment_feedback_only_without_solution: true
-    dont_reprompt_on_self_success: true
-    reprompt_template: "{prompt}{feedback}"
-    feedback_template: "{feedback_raw}"
-    distillation_topk: 100
-    distillation_add_tail: true
-    alpha: 0.0
-    is_clip: 2.0
-    max_reprompt_len: 28672
-    teacher_regularization: ema
-    teacher_update_rate: 0.05
-
-  model_profiles:
-    qwen2.5-coder-3b:
-      data:
-        train_batch_size: 16
-        val_batch_size: 16
-      model:
-        enable_activation_offload: false
-      actor:
-        ppo_mini_batch_size: 8
-        ppo_micro_batch_size_per_gpu: 1
-        fsdp_param_offload: false
-        fsdp_optimizer_offload: false
-      ref:
-        fsdp_param_offload: false
-      rollout:
-        gpu_memory_utilization: 0.65
-        max_num_batched_tokens: 16384
-        max_num_seqs: 512
-        n: 2
-        log_prob_micro_batch_size: 8
-        agent_num_workers_per_gpu: 2
-
-    qwen2.5-coder-7b:
-      data:
-        train_batch_size: 16
-        val_batch_size: 16
-      model:
-        enable_activation_offload: false
-      actor:
-        ppo_mini_batch_size: 8
-        ppo_micro_batch_size_per_gpu: 1
-        fsdp_param_offload: false
-        fsdp_optimizer_offload: false
-      ref:
-        fsdp_param_offload: false
-      rollout:
-        gpu_memory_utilization: 0.50
-        max_num_batched_tokens: 16384
-        max_num_seqs: 512
-        n: 2
-        log_prob_micro_batch_size: 4
-        agent_num_workers_per_gpu: 2
-
-    qwen3-4b-think:
-      data:
-        train_batch_size: 12
-        val_batch_size: 12
-      model:
-        enable_activation_offload: false
-      actor:
-        ppo_mini_batch_size: 2
-        ppo_micro_batch_size_per_gpu: 1
-        fsdp_param_offload: false
-        fsdp_optimizer_offload: false
-      ref:
-        fsdp_param_offload: false
-      rollout:
-        gpu_memory_utilization: 0.6
-        max_num_batched_tokens: 32768
-        max_num_seqs: 512
-        n: 2
-        log_prob_micro_batch_size: 4
-        agent_num_workers_per_gpu: 2
-
-    qwen3-4b-nothink:
-      data:
-        train_batch_size: 12
-        val_batch_size: 12
-      model:
-        enable_activation_offload: false
-      actor:
-        ppo_mini_batch_size: 2
-        ppo_micro_batch_size_per_gpu: 1
-        fsdp_param_offload: false
-        fsdp_optimizer_offload: false
-      ref:
-        fsdp_param_offload: false
-      rollout:
-        gpu_memory_utilization: 0.6
-        max_num_batched_tokens: 32768
-        max_num_seqs: 512
-        n: 2
-        log_prob_micro_batch_size: 4
-        agent_num_workers_per_gpu: 2
-
-    qwen3-8b-think:
-      data:
-        train_batch_size: 16
-        val_batch_size: 16
-      model:
-        enable_activation_offload: false
-      actor:
-        ppo_mini_batch_size: 2
-        ppo_micro_batch_size_per_gpu: 1
-        fsdp_param_offload: false
-        fsdp_optimizer_offload: false
-      ref:
-        fsdp_param_offload: false
-      rollout:
-        gpu_memory_utilization: 0.50
-        max_num_batched_tokens: 16384
-        max_num_seqs: 512
-        n: 2
-        log_prob_micro_batch_size: 4
-        agent_num_workers_per_gpu: 4
-
-    qwen3-8b-nothink:
-      data:
-        train_batch_size: 16
-        val_batch_size: 16
-      model:
-        enable_activation_offload: false
-      actor:
-        ppo_mini_batch_size: 2
-        ppo_micro_batch_size_per_gpu: 1
-        fsdp_param_offload: false
-        fsdp_optimizer_offload: false
-      ref:
-        fsdp_param_offload: false
-      rollout:
-        gpu_memory_utilization: 0.50
-        max_num_batched_tokens: 16384
-        max_num_seqs: 512
-        n: 2
-        log_prob_micro_batch_size: 4
-        agent_num_workers_per_gpu: 4

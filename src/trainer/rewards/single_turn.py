@@ -106,11 +106,14 @@ def validate_response_structure(answer_str: str, processed_str: str):
     if has_think_tags or has_answer_tags:
         validation_passed = True
         tags = {
-            'think_start': ('<think>', 1),
-            'think_end': ('</think>', 1),
             'answer_start': ('<answer>', 1),
-            'answer_end': ('</answer>', 1)
+            'answer_end': ('</answer>', 1),
         }
+        if has_think_tags:
+            tags.update({
+                'think_start': ('<think>', 1),
+                'think_end': ('</think>', 1),
+            })
 
         positions = {}
         for tag_name, (tag_str, expected_count) in tags.items():
@@ -119,9 +122,12 @@ def validate_response_structure(answer_str: str, processed_str: str):
             if count != expected_count:
                 validation_passed = False
 
-        if (positions['think_start'] > positions['think_end'] or
-            positions['think_end'] > positions['answer_start'] or
-            positions['answer_start'] > positions['answer_end']):
+        if positions['answer_start'] > positions['answer_end']:
+            validation_passed = False
+        if has_think_tags and (
+            positions['think_start'] > positions['think_end'] or
+            positions['think_end'] > positions['answer_start']
+        ):
             validation_passed = False
 
         if validation_passed and answer_str:

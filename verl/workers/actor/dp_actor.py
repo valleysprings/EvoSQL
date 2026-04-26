@@ -171,6 +171,40 @@ class DataParallelPPOActor(BasePPOActor):
                 return True
         return False
 
+    def _distributed_world_size(self) -> int:
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            return torch.distributed.get_world_size()
+        return 1
+
+    def _global_sdpo_target_token_count(
+        self,
+        response_mask: torch.Tensor,
+        self_distillation_mask: Optional[torch.Tensor] = None,
+        sdpo_target_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        effective_mask = response_mask.to(dtype=torch.float32)
+        if self_distillation_mask is not None:
+            effective_mask = effective_mask * self_distillation_mask.to(
+                device=response_mask.device,
+                dtype=torch.float32,
+            ).unsqueeze(1)
+        if sdpo_target_mask is not None:
+            effective_mask = effective_mask * sdpo_target_mask.to(
+                device=response_mask.device,
+                dtype=torch.float32,
+            )
+
+        local_count = effective_mask.sum().detach()
+        device = (
+            torch.device(self.device_name, get_device_id())
+            if self.device_name != "cpu"
+            else torch.device("cpu")
+        )
+        global_count = local_count.to(device=device, dtype=torch.float32)
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.all_reduce(global_count, op=torch.distributed.ReduceOp.SUM)
+        return global_count
+
     def _forward_micro_batch(
         self,
         micro_batch: dict[str, torch.Tensor],
@@ -180,6 +214,7 @@ class DataParallelPPOActor(BasePPOActor):
         distill_topk: Optional[int] = None,
         topk_indices: Optional[torch.Tensor] = None,
         module: Optional[nn.Module] = None,
+        response_token_mask: Optional[torch.Tensor] = None,
     ) -> dict[str, torch.Tensor]:
         """
         Returns:
@@ -339,6 +374,150 @@ class DataParallelPPOActor(BasePPOActor):
                 else:
                     logits_rmpad = output.logits.squeeze(0)  # (total_nnz, vocab_size)
                     logits_rmpad.div_(temperature)
+                    if not self.use_ulysses_sp and not compute_all_logps:
+                        response_start = seqlen - response_length - 1
+                        response_end = seqlen - 1
+                        response_logit_mask = torch.zeros(
+                            (batch_size, seqlen),
+                            device=input_ids.device,
+                            dtype=torch.bool,
+                        )
+                        response_logit_mask[:, response_start:response_end] = attention_mask[
+                            :, response_start:response_end
+                        ].bool()
+                        if response_token_mask is not None:
+                            response_logit_mask[:, response_start:response_end] &= response_token_mask.to(
+                                device=input_ids.device,
+                                dtype=torch.bool,
+                            )
+
+                        rmpad_response_mask = response_logit_mask.reshape(-1).index_select(0, indices)
+                        selected_flat_indices = indices[rmpad_response_mask]
+                        selected_batch_indices = torch.div(
+                            selected_flat_indices,
+                            seqlen,
+                            rounding_mode="floor",
+                        ).long()
+                        selected_response_indices = (
+                            selected_flat_indices - selected_batch_indices * seqlen - response_start
+                        ).long()
+
+                        output_dtype = torch.float32
+                        grad_anchor = logits_rmpad.sum() * 0.0 if torch.is_grad_enabled() else None
+                        log_probs = torch.zeros(
+                            (batch_size, response_length),
+                            device=logits_rmpad.device,
+                            dtype=output_dtype,
+                        )
+                        if calculate_entropy:
+                            entropy = torch.zeros(
+                                (batch_size, response_length),
+                                device=logits_rmpad.device,
+                                dtype=output_dtype,
+                            )
+                        if calculate_sum_pi_squared:
+                            sum_pi_squared = torch.zeros(
+                                (batch_size, response_length),
+                                device=logits_rmpad.device,
+                                dtype=output_dtype,
+                            )
+                        if use_topk:
+                            topk = (
+                                topk_indices.size(-1)
+                                if topk_indices is not None
+                                else min(distill_topk, logits_rmpad.size(-1))
+                            )
+                            topk_logps = torch.zeros(
+                                (batch_size, response_length, topk),
+                                device=logits_rmpad.device,
+                                dtype=output_dtype,
+                            )
+                            if return_topk_indices:
+                                topk_indices_out = torch.zeros(
+                                    (batch_size, response_length, topk),
+                                    device=input_ids.device,
+                                    dtype=torch.long,
+                                )
+
+                        if grad_anchor is not None:
+                            log_probs = log_probs + grad_anchor
+                            if calculate_entropy:
+                                entropy = entropy + grad_anchor
+                            if calculate_sum_pi_squared:
+                                sum_pi_squared = sum_pi_squared + grad_anchor
+                            if use_topk:
+                                topk_logps = topk_logps + grad_anchor
+
+                        if selected_flat_indices.numel() > 0:
+                            selected_logits = logits_rmpad[rmpad_response_mask]
+                            selected_labels = input_ids_rmpad_rolled[rmpad_response_mask]
+                            inplace_backward = not calculate_entropy
+                            selected_log_probs = logprobs_from_logits(
+                                logits=selected_logits,
+                                labels=selected_labels,
+                                inplace_backward=inplace_backward,
+                            )
+                            log_probs[selected_batch_indices, selected_response_indices] = selected_log_probs
+
+                            if calculate_entropy:
+                                selected_entropy = (
+                                    self.compute_entropy_from_logits(selected_logits)
+                                    if not self.config.entropy_checkpointing
+                                    else torch.utils.checkpoint.checkpoint(
+                                        self.compute_entropy_from_logits,
+                                        selected_logits,
+                                    )
+                                )
+                                entropy[selected_batch_indices, selected_response_indices] = selected_entropy
+
+                            if use_topk:
+                                if topk_indices is None:
+                                    selected_topk_logits, selected_topk_indices = torch.topk(
+                                        selected_logits,
+                                        topk,
+                                        dim=-1,
+                                    )
+                                else:
+                                    selected_topk_indices = topk_indices[
+                                        selected_batch_indices,
+                                        selected_response_indices,
+                                    ].to(device=selected_logits.device)
+                                    selected_topk_logits = torch.gather(
+                                        selected_logits,
+                                        dim=-1,
+                                        index=selected_topk_indices,
+                                    )
+                                selected_logsumexp = torch.logsumexp(selected_logits, dim=-1, keepdim=True)
+                                selected_topk_logps = selected_topk_logits - selected_logsumexp
+                                topk_logps[selected_batch_indices, selected_response_indices] = selected_topk_logps
+                                if return_topk_indices:
+                                    topk_indices_out[
+                                        selected_batch_indices,
+                                        selected_response_indices,
+                                    ] = selected_topk_indices
+
+                            if calculate_sum_pi_squared:
+                                selected_sum_pi_squared = (
+                                    self.calculate_sum_pi_squared_from_logits(selected_logits)
+                                    if not sum_pi_squared_checkpointing
+                                    else torch.utils.checkpoint.checkpoint(
+                                        self.calculate_sum_pi_squared_from_logits,
+                                        selected_logits,
+                                    )
+                                )
+                                sum_pi_squared[selected_batch_indices, selected_response_indices] = selected_sum_pi_squared
+
+                        outputs = {"log_probs": log_probs}
+                        if calculate_entropy:
+                            outputs["entropys"] = entropy
+                        if calculate_sum_pi_squared:
+                            outputs["sum_pi_squared"] = sum_pi_squared
+                        if use_topk:
+                            outputs["topk_logps"] = topk_logps
+                            if return_topk_indices:
+                                outputs["topk_indices"] = topk_indices_out
+                        return outputs
+
                     all_logps_rmpad = torch.log_softmax(logits_rmpad, dim=-1) if compute_all_logps else None
 
                     # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
@@ -749,7 +928,36 @@ class DataParallelPPOActor(BasePPOActor):
                     )
                     micro_batches = mini_batch.split(self.config.ppo_micro_batch_size_per_gpu)
 
+                sdpo_global_mini_target_tokens = None
+                if self_distillation_enabled:
+                    mini_batch_keys = set(mini_batch.batch.keys())
+                    mini_self_distillation_mask = (
+                        mini_batch.batch["self_distillation_mask"]
+                        if "self_distillation_mask" in mini_batch_keys
+                        else None
+                    )
+                    mini_sdpo_target_mask = (
+                        mini_batch.batch["sdpo_target_mask"]
+                        if "sdpo_target_mask" in mini_batch_keys
+                        else None
+                    )
+                    sdpo_global_mini_target_tokens = self._global_sdpo_target_token_count(
+                        response_mask=mini_batch.batch["response_mask"],
+                        self_distillation_mask=mini_self_distillation_mask,
+                        sdpo_target_mask=mini_sdpo_target_mask,
+                    )
+                    if sdpo_global_mini_target_tokens.item() == 0:
+                        append_to_dict(
+                            metrics,
+                            {
+                                "self_distillation/empty_target_batch": True,
+                                "self_distillation/empty_target_mini_batch": True,
+                            },
+                        )
+                        continue
+
                 self.actor_optimizer.zero_grad()
+                mini_did_backward = False
 
                 for micro_batch in micro_batches:
                     micro_batch = micro_batch.to(get_device_id())
@@ -773,6 +981,25 @@ class DataParallelPPOActor(BasePPOActor):
                     else:
                         loss_scale_factor = 1 / self.gradient_accumulation
 
+                    if self_distillation_enabled:
+                        sdpo_global_micro_target_tokens = self._global_sdpo_target_token_count(
+                            response_mask=response_mask,
+                            self_distillation_mask=self_distillation_mask,
+                            sdpo_target_mask=sdpo_target_mask,
+                        )
+                        if sdpo_global_micro_target_tokens.item() == 0:
+                            micro_batch_metrics["self_distillation/empty_target_batch"] = True
+                            append_to_dict(metrics, micro_batch_metrics)
+                            continue
+                    else:
+                        sdpo_global_micro_target_tokens = None
+
+                    backward_loss_scale_factor = (
+                        1.0
+                        if self_distillation_enabled and sdpo_global_mini_target_tokens is not None
+                        else loss_scale_factor
+                    )
+
                     teacher_regularization = self_distillation_cfg.get("teacher_regularization", "ema")
                     if teacher_regularization == "trust-region" and self.use_fused_kernels:
                         raise ValueError("trust-region teacher requires disabling fused kernels to access logits.")
@@ -785,6 +1012,7 @@ class DataParallelPPOActor(BasePPOActor):
                         calculate_entropy=calculate_entropy,
                         return_all_logps=return_all_logps,
                         distill_topk=distill_topk,
+                        response_token_mask=sdpo_target_mask,
                     )
                     log_prob = outputs["log_probs"]
                     entropy = outputs["entropys"] if calculate_entropy else None
@@ -828,6 +1056,7 @@ class DataParallelPPOActor(BasePPOActor):
                                 distill_topk=distill_topk,
                                 topk_indices=student_topk_indices,
                                 module=teacher_model,
+                                response_token_mask=sdpo_target_mask,
                             )
                         teacher_log_prob = teacher_outputs["log_probs"]
                         teacher_all_logps = teacher_outputs.get("all_logps") if return_all_logps else None
@@ -846,14 +1075,21 @@ class DataParallelPPOActor(BasePPOActor):
                             sdpo_target_mask=sdpo_target_mask,
                             loss_agg_mode=loss_agg_mode,
                             rollout_is_weights=rollout_is_weights,
+                            batch_num_tokens=sdpo_global_mini_target_tokens,
+                            dp_size=self._distributed_world_size(),
                         )
 
-                        effective_distill_mask = response_mask
-                        if self_distillation_mask is not None:
-                            effective_distill_mask = effective_distill_mask * self_distillation_mask.unsqueeze(1)
-                        if sdpo_target_mask is not None:
-                            effective_distill_mask = effective_distill_mask * sdpo_target_mask
-                        pg_metrics["self_distillation/empty_target_batch"] = effective_distill_mask.sum().item() == 0
+                        pg_metrics["self_distillation/empty_target_batch"] = False
+                        pg_metrics["self_distillation/global_micro_target_tokens"] = (
+                            sdpo_global_micro_target_tokens.item()
+                            if sdpo_global_micro_target_tokens is not None
+                            else 0.0
+                        )
+                        pg_metrics["self_distillation/global_mini_target_tokens"] = (
+                            sdpo_global_mini_target_tokens.item()
+                            if sdpo_global_mini_target_tokens is not None
+                            else 0.0
+                        )
                         micro_batch_metrics.update(pg_metrics)
                     else:
                         # gpg -> verl.trainer.ppo.core_algos.compute_policy_loss_gpg
@@ -907,16 +1143,21 @@ class DataParallelPPOActor(BasePPOActor):
 
                     if self.config.use_dynamic_bsz:
                         # relative to the dynamic bsz
-                        loss = policy_loss * loss_scale_factor
+                        loss = policy_loss * backward_loss_scale_factor
                     else:
-                        loss = policy_loss * loss_scale_factor
+                        loss = policy_loss * backward_loss_scale_factor
                     if self.scaler is not None:
                         self.scaler.scale(loss).backward()
                     else:
                         loss.backward()
+                    mini_did_backward = True
 
-                    metrics["actor/pg_loss"] += pg_loss.detach().item() * loss_scale_factor
+                    metrics["actor/pg_loss"] += pg_loss.detach().item() * backward_loss_scale_factor
                     append_to_dict(metrics, micro_batch_metrics)
+
+                if not mini_did_backward:
+                    self.actor_optimizer.zero_grad()
+                    continue
 
                 grad_norm = self._optimizer_step()
                 if torch.isfinite(grad_norm).item():

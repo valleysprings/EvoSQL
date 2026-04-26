@@ -85,13 +85,13 @@ Stage 1 and stage 2 both launch from `sh/training/sdpo/` using the SDPO VERL tra
 export PYTHONPATH="$PWD/src:$PYTHONPATH"
 
 # Self-Evolve
-VERSION=self-evolve PROMPT_STYLE=no_exec bash sh/multi_turn/self-evolve/bird_full.sh
+VERSION=self-evolve PROMPT_STYLE=no_exec bash sh/multi_turn/self-evolve/base/bird_full.sh
 
 # Co-Evolve (Recommended)
-VERSION=co-evolve bash sh/multi_turn/co-evolve/bird_full.sh
+VERSION=co-evolve bash sh/multi_turn/co-evolve/base/bird_full.sh
 
 # With sample limit (for quick testing)
-LIMIT=100 VERSION=co-evolve bash sh/multi_turn/co-evolve/bird_full.sh
+LIMIT=100 VERSION=co-evolve bash sh/multi_turn/co-evolve/base/bird_full.sh
 ```
 
 ## Project Structure
@@ -126,9 +126,9 @@ TTS2/
 │       └── logger/                   # Logging utilities
 ├── sh/
 │   ├── multi_turn/               # Multi-turn experiments
-│   │   ├── self-evolve/             # Self-evolve launch scripts
-│   │   ├── co-evolve/               # Co-evolve launch scripts
-│   │   ├── co-evolve-gold/          # Gold-assisted teacher scripts
+│   │   ├── self-evolve/             # Self-evolve launch scripts under base/
+│   │   ├── co-evolve/               # Co-evolve base/ and training/ launch scripts
+│   │   ├── co-evolve-gold/          # Gold-assisted teacher scripts under base/
 │   │   ├── standard/                # Standard evaluation entry points
 │   │   └── training/                # Training scripts
 │   └── single_turn/              # Single-turn experiments

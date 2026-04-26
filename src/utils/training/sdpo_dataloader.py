@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import random
-import sqlite3
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from prompt.sdpo import (
@@ -18,17 +17,7 @@ from prompt.sdpo import (
 )
 from utils.preprocess.schema_cache import ensure_cache
 from utils.preprocess.schema_linking import get_input_seq
-
-
-def normalize_sql(sql: str) -> str:
-    return " ".join((sql or "").strip().split())
-
-
-def truncate_text(text: str, limit: int = 800) -> str:
-    text = str(text or "").strip()
-    if len(text) <= limit:
-        return text
-    return text[: limit - 3] + "..."
+from utils.training.sql_execution_feedback import format_sql_execution_result, normalize_sql
 
 
 def extract_base_prompt(prompt_data: Any) -> str:
@@ -42,26 +31,6 @@ def extract_base_prompt(prompt_data: Any) -> str:
     if isinstance(prompt_data, dict):
         return str(prompt_data.get("content", "")).strip()
     return str(prompt_data or "").strip()
-
-
-def format_sql_execution_result(db_path: str, sql: str) -> str:
-    sql = normalize_sql(sql)
-    if not sql:
-        return "No SQL provided."
-    if not os.path.isfile(db_path):
-        return f"Database file not found: {db_path}"
-
-    conn = sqlite3.connect(db_path)
-    try:
-        cursor = conn.cursor()
-        cursor.execute(sql)
-        rows = cursor.fetchall()
-        preview = truncate_text(json.dumps(rows[:3], ensure_ascii=False), limit=300)
-        return f"Executable with {len(rows)} row(s). Preview: {preview}"
-    except Exception as exc:
-        return f"Execution error: {exc}"
-    finally:
-        conn.close()
 
 
 def build_stage1_prompt(base_prompt: str) -> str:

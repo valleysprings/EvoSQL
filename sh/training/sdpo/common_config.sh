@@ -3,12 +3,104 @@
 SDPO_COMMON_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SDPO_COMMON_DIR}/../../.." && pwd)"
 TRAINING_CONFIG_PATH="${PROJECT_ROOT}/src/config/training.yaml"
-DEFAULT_CONFIG_PYTHON="/mnt/shared-storage-user/zhoujiawei/miniconda3/envs/sdpo/bin/python"
-CONFIG_PYTHON_BIN="${CONFIG_PYTHON_BIN:-$DEFAULT_CONFIG_PYTHON}"
+SDPO_CONFIG_PATH="${PROJECT_ROOT}/src/config/sdpo.yaml"
+MODEL_TRAINING_CONFIG_PATH="${PROJECT_ROOT}/src/config/model_training.yaml"
+LOG_CONFIG_PATH="${PROJECT_ROOT}/src/config/log.yaml"
 
-if [ ! -x "$CONFIG_PYTHON_BIN" ]; then
-  CONFIG_PYTHON_BIN="${CONFIG_PYTHON_BIN_FALLBACK:-python3}"
-fi
+load_project_env() {
+  local env_file="${PROJECT_ROOT}/.env"
+  if [ ! -f "$env_file" ]; then
+    return 0
+  fi
+
+  set -a
+  # shellcheck source=/dev/null
+  source "$env_file"
+  set +a
+}
+
+log_exports() {
+  python - "$LOG_CONFIG_PATH" "$PROJECT_ROOT" <<'PY'
+import shlex
+import sys
+import yaml
+
+config_path = sys.argv[1]
+project_root = sys.argv[2]
+
+
+def read_yaml(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            loaded = yaml.safe_load(f) or {}
+    except FileNotFoundError:
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def get(mapping, path, default=None):
+    cur = mapping
+    for key in path.split("."):
+        if not isinstance(cur, dict) or key not in cur:
+            return default
+        cur = cur[key]
+    return cur
+
+
+def norm(value):
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return ""
+    if isinstance(value, list):
+        return "[" + ",".join(repr(str(item)) for item in value) + "]"
+    return str(value).replace("${PROJECT_ROOT}", project_root)
+
+
+cfg = read_yaml(config_path).get("logging", {}) or {}
+project_name = get(cfg, "wandb.project_name")
+
+pairs = {
+    "TRAINER_LOGGER": get(cfg, "trainer.logger"),
+    "PROJECT_NAME": project_name,
+    "WANDB_PROJECT": project_name,
+    "WANDB_MODE": get(cfg, "wandb.mode"),
+    "WANDB_ENTITY": get(cfg, "wandb.entity"),
+    "WANDB_DIR": get(cfg, "wandb.dir"),
+    "WANDB_CACHE_DIR": get(cfg, "wandb.cache_dir"),
+    "WANDB_CONFIG_DIR": get(cfg, "wandb.config_dir"),
+    "WANDB_DATA_DIR": get(cfg, "wandb.data_dir"),
+    "WANDB_BASE_URL": get(cfg, "wandb.base_url"),
+    "WANDB_SILENT": get(cfg, "wandb.silent"),
+    "WANDB_CONSOLE": get(cfg, "wandb.console"),
+}
+
+for key, value in pairs.items():
+    rendered = shlex.quote(norm(value))
+    if value is not None:
+        print(f'if [ -z "${{{key}:-}}" ]; then export {key}={rendered}; fi')
+PY
+}
+
+load_log_config() {
+  eval "$(log_exports)"
+  TRAINER_LOGGER="${TRAINER_LOGGER:-['wandb','file']}"
+  export TRAINER_LOGGER
+}
+
+ensure_wandb_dirs() {
+  local var path
+  for var in WANDB_DIR WANDB_CACHE_DIR WANDB_CONFIG_DIR WANDB_DATA_DIR; do
+    path="${!var:-}"
+    if [ -n "$path" ]; then
+      mkdir -p "$path"
+    fi
+  done
+}
+
+load_project_env
+load_log_config
+ensure_wandb_dirs
 
 export PYTHONPATH="${PROJECT_ROOT}/src:${PYTHONPATH:-}"
 export TOKENIZERS_PARALLELISM="${TOKENIZERS_PARALLELISM:-false}"
@@ -70,16 +162,41 @@ print_supported_models() {
 }
 
 yaml_exports() {
-  "$CONFIG_PYTHON_BIN" - "$TRAINING_CONFIG_PATH" <<'PY'
+  python - "$TRAINING_CONFIG_PATH" "$SDPO_CONFIG_PATH" <<'PY'
 import shlex
 import sys
 import yaml
 
 config_path = sys.argv[1]
-with open(config_path, "r", encoding="utf-8") as f:
-    root = yaml.safe_load(f) or {}
+sdpo_config_path = sys.argv[2]
 
-cfg = root.get("sdpo", {})
+
+def read_yaml(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            loaded = yaml.safe_load(f) or {}
+    except FileNotFoundError:
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def deep_update(base, override):
+    merged = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = deep_update(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+root = read_yaml(config_path)
+sdpo_root = read_yaml(sdpo_config_path)
+base_cfg = root.get("training", {}) or root.get("sdpo", {}) or {}
+sdpo_cfg = sdpo_root.get("sdpo", {}) or sdpo_root.get("training", {}) or {}
+if "semantic" in sdpo_root and "semantic" not in sdpo_cfg:
+    sdpo_cfg = deep_update({"semantic": sdpo_root["semantic"]}, sdpo_cfg)
+cfg = deep_update(base_cfg, sdpo_cfg)
 
 def get(path, default=None):
     cur = cfg
@@ -97,7 +214,6 @@ def norm(value):
     return str(value)
 
 pairs = {
-    "PYTHON_BIN": get("runtime.python_bin"),
     "PROJECT_NAME": get("runtime.project_name"),
     "NNODES": get("runtime.nnodes"),
     "NUM_GPUS_PER_NODE": get("runtime.num_gpus_per_node"),
@@ -122,12 +238,31 @@ pairs = {
     "MAX_PROMPT_LENGTH": get("data.max_prompt_length"),
     "MAX_RESPONSE_LENGTH": get("data.max_response_length"),
     "ENABLE_ACTIVATION_OFFLOAD": get("model.enable_activation_offload"),
+    "LORA_PROFILE": get("lora.profile"),
+    "SDPO_THROUGHPUT_PROFILE": get("throughput.profile"),
+    "LORA_RANK": get("lora.rank"),
+    "LORA_ALPHA": get("lora.alpha"),
+    "LORA_TARGET_MODULES": get("lora.target_modules"),
     "ROLLOUT_PROMPT_LENGTH": get("rollout.prompt_length"),
     "ROLLOUT_RESPONSE_LENGTH": get("rollout.response_length"),
+    "SDPO_POLICY_LOSS_MODE": get("policy.loss_mode"),
+    "SDPO_ACTOR_USE_KL_LOSS": get("policy.actor_use_kl_loss"),
     "ADV_ESTIMATOR": get("algorithm.adv_estimator"),
     "NORM_ADV_BY_STD_IN_GRPO": get("algorithm.norm_adv_by_std_in_grpo"),
     "ROLLOUT_IS_MODE": get("algorithm.rollout_is_mode"),
     "ROLLOUT_IS_THRESHOLD": get("algorithm.rollout_is_threshold"),
+    "SDPO_REWARD_MANAGER_SOURCE": get("reward.manager_source"),
+    "SDPO_REWARD_MANAGER_NAME": get("reward.manager_name"),
+    "SDPO_REWARD_MANAGER_MODULE_PATH": get("reward.manager_module_path"),
+    "SDPO_REWARD_MODEL_USE_REWARD_LOOP": get("reward.model_use_reward_loop"),
+    "SDPO_STAGE1_PROMPT_KEY": get("stages.stage1.prompt_key"),
+    "SDPO_STAGE1_CUSTOM_REWARD_FUNCTION_NAME": get("stages.stage1.custom_reward_function_name"),
+    "SDPO_STAGE1_CUSTOM_REWARD_FUNCTION_PATH": get("stages.stage1.custom_reward_function_path"),
+    "SDPO_STAGE1_TEACHER_SIGNAL": get("stages.stage1.teacher_signal"),
+    "SDPO_STAGE2_PROMPT_KEY": get("stages.stage2.prompt_key"),
+    "SDPO_STAGE2_CUSTOM_REWARD_FUNCTION_NAME": get("stages.stage2.custom_reward_function_name"),
+    "SDPO_STAGE2_CUSTOM_REWARD_FUNCTION_PATH": get("stages.stage2.custom_reward_function_path"),
+    "SDPO_STAGE2_TEACHER_SIGNAL": get("stages.stage2.teacher_signal"),
     "USE_DYNAMIC_BSZ": get("actor.use_dynamic_bsz"),
     "PPO_MINI_BATCH_SIZE": get("actor.ppo_mini_batch_size"),
     "PPO_MICRO_BATCH_SIZE_PER_GPU": get("actor.ppo_micro_batch_size_per_gpu"),
@@ -154,7 +289,13 @@ pairs = {
     "INCLUDE_ENVIRONMENT_FEEDBACK": get("distillation.include_environment_feedback"),
     "ENVIRONMENT_FEEDBACK_ONLY_WITHOUT_SOLUTION": get("distillation.environment_feedback_only_without_solution"),
     "DONT_REPROMPT_ON_SELF_SUCCESS": get("distillation.dont_reprompt_on_self_success"),
+    "STAGE2_REJECT_CLIPPED_RESPONSES": get("distillation.stage2_reject_clipped_responses"),
+    "STAGE2_MAX_NON_ANSWER_PREFIX_CHARS": get("distillation.stage2_max_non_answer_prefix_chars"),
+    "STAGE2_MAX_NON_ANSWER_SUFFIX_CHARS": get("distillation.stage2_max_non_answer_suffix_chars"),
+    "SELF_DISTILLATION_SUCCESS_REWARD_THRESHOLD": get("distillation.success_reward_threshold"),
+    "SELF_DISTILLATION_REPROMPT_TRUNCATION": get("distillation.reprompt_truncation"),
     "REPROMPT_TEMPLATE": get("distillation.reprompt_template"),
+    "SOLUTION_TEMPLATE": get("distillation.solution_template"),
     "FEEDBACK_TEMPLATE": get("distillation.feedback_template"),
     "SELF_DISTILLATION_TOPK": get("distillation.distillation_topk"),
     "SELF_DISTILLATION_ADD_TAIL": get("distillation.distillation_add_tail"),
@@ -178,18 +319,38 @@ MODEL_SELECTOR="${MODEL_SELECTOR:-${MODEL:-}}"
 
 model_profile_exports() {
   local selector="$1"
-  "$CONFIG_PYTHON_BIN" - "$TRAINING_CONFIG_PATH" "$selector" <<'PY'
+  python - "$MODEL_TRAINING_CONFIG_PATH" "$TRAINING_CONFIG_PATH" "$selector" <<'PY'
 import shlex
 import sys
 import yaml
 
-config_path = sys.argv[1]
-selector = sys.argv[2]
+model_training_config_path = sys.argv[1]
+training_config_path = sys.argv[2]
+selector = sys.argv[3]
 
-with open(config_path, "r", encoding="utf-8") as f:
-    root = yaml.safe_load(f) or {}
 
-profile = (((root.get("sdpo") or {}).get("model_profiles") or {}).get(selector) or {})
+def read_yaml(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            loaded = yaml.safe_load(f) or {}
+    except FileNotFoundError:
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def profile_map(root):
+    return (
+        ((root.get("model_training") or {}).get("model_profiles") or {})
+        or ((root.get("training") or {}).get("model_profiles") or {})
+        or ((root.get("sdpo") or {}).get("model_profiles") or {})
+    )
+
+
+profile = (
+    profile_map(read_yaml(model_training_config_path)).get(selector)
+    or profile_map(read_yaml(training_config_path)).get(selector)
+    or {}
+)
 
 if not profile:
     raise SystemExit(0)
@@ -216,6 +377,7 @@ pairs = {
     "USE_DYNAMIC_BSZ": get("actor.use_dynamic_bsz"),
     "PPO_MINI_BATCH_SIZE": get("actor.ppo_mini_batch_size"),
     "PPO_MICRO_BATCH_SIZE_PER_GPU": get("actor.ppo_micro_batch_size_per_gpu"),
+    "ENABLE_GRADIENT_CHECKPOINTING": get("actor.enable_gradient_checkpointing"),
     "ACTOR_FSDP_PARAM_OFFLOAD": get("actor.fsdp_param_offload"),
     "ACTOR_FSDP_OPTIMIZER_OFFLOAD": get("actor.fsdp_optimizer_offload"),
     "REF_FSDP_PARAM_OFFLOAD": get("ref.fsdp_param_offload"),
@@ -225,9 +387,6 @@ pairs = {
     "ROLLOUT_N": get("rollout.n"),
     "LOG_PROB_MICRO_BATCH_SIZE": get("rollout.log_prob_micro_batch_size"),
     "ROLLOUT_AGENT_NUM_WORKERS_PER_GPU": get("rollout.agent_num_workers_per_gpu"),
-    "FULL_LOGIT_DISTILLATION": get("distillation.full_logit_distillation"),
-    "SELF_DISTILLATION_TOPK": get("distillation.distillation_topk"),
-    "SELF_DISTILLATION_ADD_TAIL": get("distillation.distillation_add_tail"),
 }
 
 for key, value in pairs.items():
@@ -240,6 +399,166 @@ PY
 apply_model_profile() {
   local selector="$1"
   eval "$(model_profile_exports "$selector")"
+}
+
+lora_profile_exports() {
+  local profile_name="$1"
+  python - "$MODEL_TRAINING_CONFIG_PATH" "$SDPO_CONFIG_PATH" "$profile_name" <<'PY'
+import shlex
+import sys
+import yaml
+
+model_training_config_path = sys.argv[1]
+sdpo_config_path = sys.argv[2]
+profile_name = sys.argv[3]
+
+
+def read_yaml(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            loaded = yaml.safe_load(f) or {}
+    except FileNotFoundError:
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def profile_map(root):
+    return (
+        ((root.get("model_training") or {}).get("lora_profiles") or {})
+        or ((root.get("training") or {}).get("lora_profiles") or {})
+    )
+
+
+profiles = profile_map(read_yaml(model_training_config_path)) or profile_map(read_yaml(sdpo_config_path))
+profile = profiles.get(profile_name) or {}
+
+if not profile:
+    available = ", ".join(sorted(profiles))
+    raise SystemExit(f"Unknown LORA_PROFILE={profile_name}. Available profiles: {available}")
+
+def get(path, default=None):
+    cur = profile
+    for key in path.split("."):
+        if not isinstance(cur, dict) or key not in cur:
+            return default
+        cur = cur[key]
+    return cur
+
+def norm(value):
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return ""
+    return str(value)
+
+pairs = {
+    "LORA_RANK": get("lora.rank"),
+    "LORA_ALPHA": get("lora.alpha"),
+    "LORA_TARGET_MODULES": get("lora.target_modules"),
+}
+
+for key, value in pairs.items():
+    if value is None:
+        continue
+    print(f"{key}={shlex.quote(norm(value))}")
+PY
+}
+
+apply_lora_profile() {
+  local profile_name="${LORA_PROFILE:-}"
+  if [ -z "$profile_name" ]; then
+    return 0
+  fi
+  eval "$(lora_profile_exports "$profile_name")"
+}
+
+throughput_profile_exports() {
+  local profile_name="$1"
+  python - "$MODEL_TRAINING_CONFIG_PATH" "$SDPO_CONFIG_PATH" "$profile_name" <<'PY'
+import shlex
+import sys
+import yaml
+
+model_training_config_path = sys.argv[1]
+sdpo_config_path = sys.argv[2]
+profile_name = sys.argv[3]
+
+
+def read_yaml(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            loaded = yaml.safe_load(f) or {}
+    except FileNotFoundError:
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def profile_map(root):
+    return (
+        ((root.get("model_training") or {}).get("throughput_profiles") or {})
+        or ((root.get("training") or {}).get("throughput_profiles") or {})
+    )
+
+
+profiles = profile_map(read_yaml(model_training_config_path)) or profile_map(read_yaml(sdpo_config_path))
+profile = profiles.get(profile_name) or {}
+
+if not profile:
+    available = ", ".join(sorted(profiles))
+    raise SystemExit(f"Unknown SDPO_THROUGHPUT_PROFILE={profile_name}. Available profiles: {available}")
+
+def get(path, default=None):
+    cur = profile
+    for key in path.split("."):
+        if not isinstance(cur, dict) or key not in cur:
+            return default
+        cur = cur[key]
+    return cur
+
+def norm(value):
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return ""
+    return str(value)
+
+pairs = {
+    "TRAIN_BATCH_SIZE": get("data.train_batch_size"),
+    "VAL_BATCH_SIZE": get("data.val_batch_size"),
+    "DATALOADER_NUM_WORKERS": get("trainer.dataloader_num_workers"),
+    "REWARD_MANAGER_NUM_PROCESSES": get("trainer.reward_manager_num_processes"),
+    "TOTAL_EPOCHS": get("trainer.total_epochs"),
+    "SAVE_FREQ": get("trainer.save_freq"),
+    "TEST_FREQ": get("trainer.test_freq"),
+    "ENABLE_ACTIVATION_OFFLOAD": get("model.enable_activation_offload"),
+    "USE_DYNAMIC_BSZ": get("actor.use_dynamic_bsz"),
+    "PPO_MINI_BATCH_SIZE": get("actor.ppo_mini_batch_size"),
+    "PPO_MICRO_BATCH_SIZE_PER_GPU": get("actor.ppo_micro_batch_size_per_gpu"),
+    "ENABLE_GRADIENT_CHECKPOINTING": get("actor.enable_gradient_checkpointing"),
+    "ACTOR_FSDP_PARAM_OFFLOAD": get("actor.fsdp_param_offload"),
+    "ACTOR_FSDP_OPTIMIZER_OFFLOAD": get("actor.fsdp_optimizer_offload"),
+    "REF_FSDP_PARAM_OFFLOAD": get("ref.fsdp_param_offload"),
+    "ROLLOUT_GPU_MEMORY_UTILIZATION": get("rollout.gpu_memory_utilization"),
+    "ROLLOUT_MAX_NUM_BATCHED_TOKENS": get("rollout.max_num_batched_tokens"),
+    "ROLLOUT_MAX_NUM_SEQS": get("rollout.max_num_seqs"),
+    "ROLLOUT_N": get("rollout.n"),
+    "LOG_PROB_MICRO_BATCH_SIZE": get("rollout.log_prob_micro_batch_size"),
+    "ROLLOUT_AGENT_NUM_WORKERS_PER_GPU": get("rollout.agent_num_workers_per_gpu"),
+}
+
+for key, value in pairs.items():
+    if value is None:
+        continue
+    print(f"{key}={shlex.quote(norm(value))}")
+PY
+}
+
+apply_throughput_profile() {
+  local profile_name="${SDPO_THROUGHPUT_PROFILE:-}"
+  if [ -z "$profile_name" ]; then
+    return 0
+  fi
+  eval "$(throughput_profile_exports "$profile_name")"
 }
 
 resolve_model_spec() {
@@ -361,15 +680,22 @@ compute_agent_loop_workers() {
   echo "$workers"
 }
 
-ensure_training_runtime() {
-  if [ ! -x "$PYTHON_BIN" ]; then
-    echo "Python runtime not found: $PYTHON_BIN" >&2
-    return 1
-  fi
+short_model_tag() {
+  case "$1" in
+    qwen2.5-coder-3b) echo "q25c3" ;;
+    qwen2.5-coder-7b) echo "q25c7" ;;
+    qwen3-4b-think) echo "q34t" ;;
+    qwen3-4b-nothink) echo "q34n" ;;
+    qwen3-8b-think) echo "q38t" ;;
+    qwen3-8b-nothink) echo "q38n" ;;
+    *) echo "$1" | tr -cd '[:alnum:]' | cut -c1-8 ;;
+  esac
+}
 
+ensure_training_runtime() {
   (
     cd "$PROJECT_ROOT"
-    "$PYTHON_BIN" - <<'PY'
+    python - <<'PY'
 import flash_attn
 import ray
 import torch
@@ -392,14 +718,39 @@ ensure_seed_dataset() {
   resolve_dataset_config
 
   if [ -f "$TRAIN_FILE" ] && [ -f "$EVAL_FILE" ]; then
-    return 0
+    if (
+      cd "$PROJECT_ROOT"
+      python - "$TRAIN_FILE" "$EVAL_FILE" <<'PY'
+import sys
+
+import pandas as pd
+from prompt.sdpo import SDPO_STAGE2_GT_EXEC_TEACHER_BLOCK_TEMPLATE
+
+EXEC_HEADER = SDPO_STAGE2_GT_EXEC_TEACHER_BLOCK_TEMPLATE.format(gold_execution_result="").strip()
+
+for path in sys.argv[1:]:
+    df = pd.read_parquet(path)
+    if "extra_info" not in df.columns:
+        raise SystemExit(1)
+    for extra_info in df["extra_info"]:
+        if not isinstance(extra_info, dict):
+            raise SystemExit(1)
+        block = str(extra_info.get("stage2_teacher_gt_exec_block", "")).strip()
+        if not block or block == EXEC_HEADER:
+            raise SystemExit(1)
+PY
+    ); then
+      return 0
+    fi
+
+    echo "Existing SDPO seed dataset for ${DATASET} is missing stage2 golden execution results; rebuilding ..."
   fi
 
   echo "Building missing SDPO seed dataset for ${DATASET} ..."
   mkdir -p "$(dirname "$TRAIN_FILE")"
 
   local cmd=(
-    "$PYTHON_BIN" src/utils/training/sdpo_seed_dataset.py
+    python src/utils/training/sdpo_seed_dataset.py
     --dataset-source "$SEED_DATASET_SOURCE"
     --data-dir "$SEED_DATA_DIR"
     --split "$SEED_SPLIT"
@@ -445,12 +796,55 @@ find_latest_actor_ckpt() {
   fi
 }
 
+find_latest_lora_adapter() {
+  local checkpoint_root="$1"
+  if [ ! -d "$checkpoint_root" ]; then
+    return 1
+  fi
+
+  local latest_step_dir
+  latest_step_dir="$(find "$checkpoint_root" -maxdepth 2 -type d -name 'global_step_*' | sort -V | tail -n 1)"
+  if [ -z "$latest_step_dir" ]; then
+    return 1
+  fi
+
+  if [ -f "${latest_step_dir}/actor/lora_adapter/adapter_config.json" ] && [ -f "${latest_step_dir}/actor/lora_adapter/adapter_model.safetensors" ]; then
+    echo "${latest_step_dir}/actor/lora_adapter"
+    return 0
+  fi
+
+  local adapter_dir
+  adapter_dir="$(find "$latest_step_dir" -maxdepth 4 -type d -name lora_adapter | sort -V | tail -n 1)"
+  if [ -n "$adapter_dir" ] && [ -f "${adapter_dir}/adapter_config.json" ] && [ -f "${adapter_dir}/adapter_model.safetensors" ]; then
+    echo "$adapter_dir"
+    return 0
+  fi
+
+  return 1
+}
+
 prepare_run_context() {
   local selector="$1"
   resolve_model_spec "$selector"
   resolve_dataset_config
   apply_model_profile "$selector"
+  apply_lora_profile
+  apply_throughput_profile
 
+  if [ -z "${SDPO_CHECKPOINT_FLAVOR:-}" ]; then
+    if [ "${LORA_RANK:-0}" -gt 0 ] 2>/dev/null || [ -n "${LORA_ADAPTER_PATH:-}" ]; then
+      SDPO_CHECKPOINT_FLAVOR="lora"
+    else
+      SDPO_CHECKPOINT_FLAVOR="full"
+    fi
+  fi
+  SDPO_CHECKPOINT_ROOT="${SDPO_CHECKPOINT_ROOT:-${PROJECT_ROOT}/checkpoints/training/sdpo/${SDPO_CHECKPOINT_FLAVOR}}"
+  SDPO_LOG_FLAVOR="${SDPO_LOG_FLAVOR:-$SDPO_CHECKPOINT_FLAVOR}"
+  if [ -n "${SDPO_LOG_STAGE:-}" ]; then
+    SDPO_LOG_ROOT="${SDPO_LOG_ROOT:-${PROJECT_ROOT}/logs/training/sdpo/${SDPO_LOG_FLAVOR}/${SDPO_LOG_STAGE}}"
+  else
+    SDPO_LOG_ROOT="${SDPO_LOG_ROOT:-${PROJECT_ROOT}/logs/training/sdpo/${SDPO_LOG_FLAVOR}}"
+  fi
   MODEL_PATH="${MODEL_PATH:-$BASE_MODEL_PATH}"
   RUN_ASYNC="${RUN_ASYNC:-false}"
   DELAY="${DELAY:-0}"
@@ -462,11 +856,40 @@ prepare_run_context() {
   export MODEL_PATH
   export BASE_MODEL_PATH
   export REMOVE_THINKING_FROM_DEMONSTRATION
+  export SDPO_CHECKPOINT_FLAVOR
+  export SDPO_CHECKPOINT_ROOT
+  export SDPO_LOG_FLAVOR
+  export SDPO_LOG_STAGE
+  export SDPO_LOG_ROOT
   export TRAIN_FILE
   export EVAL_FILE
+  export SDPO_POLICY_LOSS_MODE
+  export SDPO_ACTOR_USE_KL_LOSS
+  export SDPO_REWARD_MANAGER_SOURCE
+  export SDPO_REWARD_MANAGER_NAME
+  export SDPO_REWARD_MANAGER_MODULE_PATH
+  export SDPO_REWARD_MODEL_USE_REWARD_LOOP
+  export SDPO_STAGE1_PROMPT_KEY
+  export SDPO_STAGE1_CUSTOM_REWARD_FUNCTION_NAME
+  export SDPO_STAGE1_CUSTOM_REWARD_FUNCTION_PATH
+  export SDPO_STAGE1_TEACHER_SIGNAL
+  export SDPO_STAGE2_PROMPT_KEY
+  export SDPO_STAGE2_CUSTOM_REWARD_FUNCTION_NAME
+  export SDPO_STAGE2_CUSTOM_REWARD_FUNCTION_PATH
+  export SDPO_STAGE2_TEACHER_SIGNAL
   export TRAIN_BATCH_SIZE
   export VAL_BATCH_SIZE
+  export DATALOADER_NUM_WORKERS
+  export REWARD_MANAGER_NUM_PROCESSES
+  export TOTAL_EPOCHS
+  export SAVE_FREQ
+  export TEST_FREQ
   export ENABLE_ACTIVATION_OFFLOAD
+  export LORA_PROFILE
+  export SDPO_THROUGHPUT_PROFILE
+  export LORA_RANK
+  export LORA_ALPHA
+  export LORA_TARGET_MODULES
   export PPO_MINI_BATCH_SIZE
   export PPO_MICRO_BATCH_SIZE_PER_GPU
   export ACTOR_FSDP_PARAM_OFFLOAD
@@ -479,6 +902,25 @@ prepare_run_context() {
   export LOG_PROB_MICRO_BATCH_SIZE
   export ROLLOUT_AGENT_NUM_WORKERS_PER_GPU
   export AGENT_LOOP_NUM_WORKERS
+  export FULL_LOGIT_DISTILLATION
+  export INCLUDE_ENVIRONMENT_FEEDBACK
+  export ENVIRONMENT_FEEDBACK_ONLY_WITHOUT_SOLUTION
+  export DONT_REPROMPT_ON_SELF_SUCCESS
+  export STAGE2_REJECT_CLIPPED_RESPONSES
+  export STAGE2_MAX_NON_ANSWER_PREFIX_CHARS
+  export STAGE2_MAX_NON_ANSWER_SUFFIX_CHARS
+  export SELF_DISTILLATION_SUCCESS_REWARD_THRESHOLD
+  export SELF_DISTILLATION_REPROMPT_TRUNCATION
+  export REPROMPT_TEMPLATE
+  export SOLUTION_TEMPLATE
+  export FEEDBACK_TEMPLATE
+  export SELF_DISTILLATION_TOPK
+  export SELF_DISTILLATION_ADD_TAIL
+  export SELF_DISTILLATION_ALPHA
+  export SELF_DISTILLATION_IS_CLIP
+  export SELF_DISTILLATION_MAX_REPROMPT_LEN
+  export SELF_DISTILLATION_TEACHER_REG
+  export SELF_DISTILLATION_TEACHER_UPDATE_RATE
 }
 
 get_parallel_gpu_groups() {
@@ -522,10 +964,21 @@ launch_parallel_model_jobs() {
     return 1
   fi
 
-  local launcher_log_dir="${PROJECT_ROOT}/logs/training/sdpo/launcher"
-  mkdir -p "$launcher_log_dir"
+  local launcher_log_flavor="${SDPO_LOG_FLAVOR:-${SDPO_CHECKPOINT_FLAVOR:-}}"
+  if [ -z "$launcher_log_flavor" ]; then
+    if [ "${LORA_RANK:-0}" -gt 0 ] 2>/dev/null || [ -n "${LORA_PROFILE:-}" ] || [ -n "${LORA_ADAPTER_PATH:-}" ]; then
+      launcher_log_flavor="lora"
+    else
+      launcher_log_flavor="full"
+    fi
+  fi
   local timestamp
   timestamp="$(date +"%Y%m%d_%H%M%S")"
+  local launcher_stage="${SDPO_LOG_STAGE:-$stage_name}"
+  local launcher_log_root="${SDPO_LOG_ROOT:-${PROJECT_ROOT}/logs/training/sdpo/${launcher_log_flavor}/${launcher_stage}}"
+  local launcher_run_tag="${RUN_TAG:-${stage_name}_${DATASET}_${timestamp}}"
+  local launcher_log_dir="${LAUNCHER_DIR:-${launcher_log_root}/${launcher_run_tag}/launcher}"
+  mkdir -p "$launcher_log_dir"
   local launcher_log="${launcher_log_dir}/${stage_name}_${DATASET}_${timestamp}.log"
 
   echo "========================================================================" | tee "$launcher_log"
@@ -546,7 +999,7 @@ launch_parallel_model_jobs() {
     echo "Launching ${selector} on GPUs ${gpu_group}" | tee -a "$launcher_log"
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
-      printf 'CUDA_VISIBLE_DEVICES=%q SDPO_PARALLEL_CHILD=1 MODEL_SELECTOR=%q DATASET=%q NUM_GPUS_PER_NODE=%q GPU_ENV=%q bash %q ' \
+      printf 'CUDA_VISIBLE_DEVICES=%q SDPO_PARALLEL_CHILD=1 MODELS= MODEL_SELECTOR=%q DATASET=%q NUM_GPUS_PER_NODE=%q GPU_ENV=%q bash %q ' \
         "$gpu_group" "$selector" "$DATASET" "$NUM_GPUS_PER_NODE" "$GPU_ENV" "$entry_script" | tee -a "$launcher_log"
       printf '%q ' "$@" | tee -a "$launcher_log"
       echo | tee -a "$launcher_log"
@@ -556,6 +1009,7 @@ launch_parallel_model_jobs() {
     env \
       CUDA_VISIBLE_DEVICES="$gpu_group" \
       SDPO_PARALLEL_CHILD=1 \
+      MODELS= \
       MODEL_SELECTOR="$selector" \
       DATASET="$DATASET" \
       NUM_GPUS_PER_NODE="$NUM_GPUS_PER_NODE" \

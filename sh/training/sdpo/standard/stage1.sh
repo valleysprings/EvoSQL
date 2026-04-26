@@ -8,18 +8,20 @@ run_single_model() {
   local selector="$1"
   shift
 
+  SDPO_LOG_STAGE="${SDPO_LOG_STAGE:-stage1}"
+  export SDPO_LOG_STAGE
   prepare_run_context "$selector"
 
-  local output_dir="${OUTPUT_DIR:-checkpoints/training/sdpo/stage1_exec/$DATASET/$MODEL_ENV}"
+  local output_dir="${OUTPUT_DIR:-$SDPO_CHECKPOINT_ROOT/stage1_exec/$DATASET/$MODEL_ENV}"
   local run_id="${RUN_ID:-SDPO-Stage1-ElicitExec-$DATASET}"
   local experiment_name="${EXPERIMENT_NAME:-$GPU_ENV-$MODEL_ENV-$run_id}"
-  local log_dir="${LOG_DIR:-logs/training/sdpo/$MODEL_ENV}"
+  local log_dir="${LOG_DIR:-${SDPO_LOG_ROOT:-$PROJECT_ROOT/logs/training/sdpo/$SDPO_CHECKPOINT_FLAVOR}/$MODEL_ENV}"
 
   echo "========================================================================"
   echo "Stage1 SDPO | model=${MODEL_ENV} | dataset=${DATASET}"
-  echo "Student prompt: prompt_stage1"
-  echo "Teacher-only signal: rollout-conditioned execution result"
-  echo "Profile: train_batch=${TRAIN_BATCH_SIZE} rollout_n=${ROLLOUT_N} ppo_mini=${PPO_MINI_BATCH_SIZE} ppo_micro=${PPO_MICRO_BATCH_SIZE_PER_GPU} rollout_mem=${ROLLOUT_GPU_MEMORY_UTILIZATION} batched_tokens=${ROLLOUT_MAX_NUM_BATCHED_TOKENS} max_seqs=${ROLLOUT_MAX_NUM_SEQS} activation_offload=${ENABLE_ACTIVATION_OFFLOAD} actor_offload=${ACTOR_FSDP_PARAM_OFFLOAD}/${ACTOR_FSDP_OPTIMIZER_OFFLOAD} ref_offload=${REF_FSDP_PARAM_OFFLOAD}"
+  echo "Student prompt: ${SDPO_STAGE1_PROMPT_KEY}"
+  echo "Teacher-only signal: ${SDPO_STAGE1_TEACHER_SIGNAL}"
+  echo "Profile: model=${MODEL_SELECTOR} lora_profile=${LORA_PROFILE:-none} throughput_profile=${SDPO_THROUGHPUT_PROFILE:-none} train_batch=${TRAIN_BATCH_SIZE} rollout_n=${ROLLOUT_N} ppo_mini=${PPO_MINI_BATCH_SIZE} ppo_micro=${PPO_MICRO_BATCH_SIZE_PER_GPU} rollout_mem=${ROLLOUT_GPU_MEMORY_UTILIZATION} batched_tokens=${ROLLOUT_MAX_NUM_BATCHED_TOKENS} max_seqs=${ROLLOUT_MAX_NUM_SEQS} thinking=${ENABLE_THINKING} lora=${LORA_RANK}/${LORA_ALPHA} activation_offload=${ENABLE_ACTIVATION_OFFLOAD} actor_offload=${ACTOR_FSDP_PARAM_OFFLOAD}/${ACTOR_FSDP_OPTIMIZER_OFFLOAD} ref_offload=${REF_FSDP_PARAM_OFFLOAD}"
   echo "========================================================================"
 
   if [ "$DELAY" -gt 0 ] 2>/dev/null; then
@@ -27,33 +29,45 @@ run_single_model() {
   fi
 
   mkdir -p "$output_dir" "$log_dir"
-  local timestamp
-  timestamp=$(date +"%Y%m%d_%H%M%S")
-  local main_log="${log_dir}/SDPO_STAGE1_EXEC_${timestamp}.log"
-  local rollout_data_dir="${ROLLOUT_DATA_DIR:-$log_dir/llm/${timestamp}_stage1_exec}"
-  export VERL_FILE_LOGGER_PATH=${VERL_FILE_LOGGER_PATH:-$log_dir/$experiment_name.jsonl}
-  mkdir -p "$rollout_data_dir"
+	  local timestamp
+	  timestamp=$(date +"%Y%m%d_%H%M%S")
+	  local main_log="${log_dir}/SDPO_STAGE1_EXEC_${timestamp}.log"
+	  local rollout_data_dir="${ROLLOUT_DATA_DIR:-$log_dir/llm/${timestamp}_stage1_exec}"
+	  local ray_model_tag
+	  ray_model_tag="$(short_model_tag "$MODEL_ENV")"
+	  local ray_time_tag="${timestamp##*_}"
+	  local ray_temp_dir="${RAY_TEMP_DIR:-${PROJECT_ROOT}/.cache/ray/rs_${ray_model_tag}_s1_${ray_time_tag}_$$}"
+	  export VERL_FILE_LOGGER_PATH=${VERL_FILE_LOGGER_PATH:-$log_dir/$experiment_name.jsonl}
+	  mkdir -p "$rollout_data_dir" "$ray_temp_dir"
+	  echo "Ray: include_dashboard=false temp_dir=${ray_temp_dir}"
 
   local common_args=(
-    "$PYTHON_BIN"
+    python
     -m
     verl.trainer.main_ppo
     hydra.run.dir=.
     hydra.output_subdir=null
-    trainer.use_legacy_worker_impl=enable
-    algorithm.adv_estimator=$ADV_ESTIMATOR
+	    trainer.use_legacy_worker_impl=enable
+	    ++ray_kwargs.ray_init.include_dashboard=False
+	    ++ray_kwargs.ray_init._temp_dir=$ray_temp_dir
+	    ++ray_kwargs.ray_init.num_gpus=$NUM_GPUS_PER_NODE
+	    algorithm.adv_estimator=$ADV_ESTIMATOR
     algorithm.norm_adv_by_std_in_grpo=$NORM_ADV_BY_STD_IN_GRPO
     algorithm.rollout_correction.rollout_is=$ROLLOUT_IS_MODE
     algorithm.rollout_correction.rollout_is_threshold=$ROLLOUT_IS_THRESHOLD
     data.train_files=$TRAIN_FILE
     data.val_files=$EVAL_FILE
-    data.prompt_key=prompt_stage1
+    data.prompt_key=$SDPO_STAGE1_PROMPT_KEY
     data.train_batch_size=$TRAIN_BATCH_SIZE
     data.val_batch_size=$VAL_BATCH_SIZE
     data.dataloader_num_workers=$DATALOADER_NUM_WORKERS
     data.max_prompt_length=$MAX_PROMPT_LENGTH
     data.max_response_length=$MAX_RESPONSE_LENGTH
+    ++data.apply_chat_template_kwargs.enable_thinking=$ENABLE_THINKING
     actor_rollout_ref.model.path=$MODEL_PATH
+    actor_rollout_ref.model.lora_rank=$LORA_RANK
+    actor_rollout_ref.model.lora_alpha=$LORA_ALPHA
+    actor_rollout_ref.model.target_modules=$LORA_TARGET_MODULES
     actor_rollout_ref.model.use_remove_padding=True
     actor_rollout_ref.model.enable_gradient_checkpointing=$ENABLE_GRADIENT_CHECKPOINTING
     actor_rollout_ref.model.enable_activation_offload=$ENABLE_ACTIVATION_OFFLOAD
@@ -62,14 +76,20 @@ run_single_model() {
     actor_rollout_ref.actor.ppo_mini_batch_size=$PPO_MINI_BATCH_SIZE
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=$PPO_MICRO_BATCH_SIZE_PER_GPU
     actor_rollout_ref.actor.optim.lr=$LEARNING_RATE
-    actor_rollout_ref.actor.use_kl_loss=False
-    actor_rollout_ref.actor.policy_loss.loss_mode=sdpo
+    actor_rollout_ref.actor.use_kl_loss=$SDPO_ACTOR_USE_KL_LOSS
+    actor_rollout_ref.actor.policy_loss.loss_mode=$SDPO_POLICY_LOSS_MODE
     actor_rollout_ref.actor.self_distillation.full_logit_distillation=$FULL_LOGIT_DISTILLATION
     actor_rollout_ref.actor.self_distillation.include_environment_feedback=$INCLUDE_ENVIRONMENT_FEEDBACK
     actor_rollout_ref.actor.self_distillation.environment_feedback_only_without_solution=$ENVIRONMENT_FEEDBACK_ONLY_WITHOUT_SOLUTION
     actor_rollout_ref.actor.self_distillation.dont_reprompt_on_self_success=$DONT_REPROMPT_ON_SELF_SUCCESS
+    actor_rollout_ref.actor.self_distillation.stage2_reject_clipped_responses=$STAGE2_REJECT_CLIPPED_RESPONSES
+    actor_rollout_ref.actor.self_distillation.stage2_max_non_answer_prefix_chars=$STAGE2_MAX_NON_ANSWER_PREFIX_CHARS
+    actor_rollout_ref.actor.self_distillation.stage2_max_non_answer_suffix_chars=$STAGE2_MAX_NON_ANSWER_SUFFIX_CHARS
     actor_rollout_ref.actor.self_distillation.remove_thinking_from_demonstration=$REMOVE_THINKING_FROM_DEMONSTRATION
+    actor_rollout_ref.actor.self_distillation.success_reward_threshold=$SELF_DISTILLATION_SUCCESS_REWARD_THRESHOLD
+    actor_rollout_ref.actor.self_distillation.reprompt_truncation=$SELF_DISTILLATION_REPROMPT_TRUNCATION
     "actor_rollout_ref.actor.self_distillation.reprompt_template='$REPROMPT_TEMPLATE'"
+    "actor_rollout_ref.actor.self_distillation.solution_template='$SOLUTION_TEMPLATE'"
     "actor_rollout_ref.actor.self_distillation.feedback_template='$FEEDBACK_TEMPLATE'"
     actor_rollout_ref.actor.self_distillation.distillation_topk=$SELF_DISTILLATION_TOPK
     actor_rollout_ref.actor.self_distillation.distillation_add_tail=$SELF_DISTILLATION_ADD_TAIL
@@ -105,7 +125,7 @@ run_single_model() {
     ++actor_rollout_ref.ref.override_config.attn_implementation=$ATTN_IMPLEMENTATION
     trainer.project_name=$PROJECT_NAME
     trainer.experiment_name=$experiment_name
-    trainer.logger=['wandb','file']
+    "trainer.logger=${TRAINER_LOGGER}"
     trainer.n_gpus_per_node=$NUM_GPUS_PER_NODE
     trainer.nnodes=$NNODES
     trainer.default_local_dir=$output_dir
@@ -117,19 +137,25 @@ run_single_model() {
     trainer.test_freq=$TEST_FREQ
     trainer.total_epochs=$TOTAL_EPOCHS
     trainer.critic_warmup=0
-    reward_manager.source=importlib
-    reward_manager.name=SDPOInfoRewardManager
-    reward_manager.module.path=src/trainer/reward_managers/sdpo_info.py
-    reward_model.use_reward_loop=False
+    reward_manager.source=$SDPO_REWARD_MANAGER_SOURCE
+    reward_manager.name=$SDPO_REWARD_MANAGER_NAME
+    reward_manager.module.path=$SDPO_REWARD_MANAGER_MODULE_PATH
+    reward_model.use_reward_loop=$SDPO_REWARD_MODEL_USE_REWARD_LOOP
     ++reward_model.reward_kwargs.num_processes=$REWARD_MANAGER_NUM_PROCESSES
-    custom_reward_function.name=compute_score
-    custom_reward_function.path=pkg://trainer.rewards.sdpo_exec_teacher
+    custom_reward_function.name=$SDPO_STAGE1_CUSTOM_REWARD_FUNCTION_NAME
+    custom_reward_function.path=$SDPO_STAGE1_CUSTOM_REWARD_FUNCTION_PATH
   )
 
   if [ -n "${RESUME_CKPT:-}" ]; then
     common_args+=(
       trainer.resume_training=True
       trainer.resume_from_checkpoint=${RESUME_CKPT}
+    )
+  fi
+
+  if [ -n "${LORA_ADAPTER_PATH:-}" ]; then
+    common_args+=(
+      actor_rollout_ref.model.lora_adapter_path=$LORA_ADAPTER_PATH
     )
   fi
 

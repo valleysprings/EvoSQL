@@ -106,3 +106,10 @@ analysis*/
 *.pdf
 .codex
 =10.1
+
+# Keep vendored verl source tracked even though this repo ignores generic
+# package markers and model/data directory names elsewhere.
+!verl/
+!verl/**
+verl/**/__pycache__/
+verl/**/*.py[cod]

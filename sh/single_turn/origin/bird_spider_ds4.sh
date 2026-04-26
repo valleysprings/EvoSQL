@@ -17,8 +17,6 @@ DEBUG=${DEBUG:-1}
 DELAY=${DELAY:-0}
 DATASET=${DATASET:-}
 MODEL_TAG=${MODEL_TAG:-ds4}
-PYTHON_BIN_DEFAULT="/mnt/shared-storage-user/zhoujiawei/miniconda3/envs/sqlr2/bin/python"
-PYTHON_BIN=${PYTHON_BIN:-}
 export LIMIT K TP_SIZE=1 CHUNK_SIZE DEBUG DELAY DATASET
 
 if [ "$LIMIT" -gt 0 ] 2>/dev/null; then
@@ -37,14 +35,6 @@ if [ -f ".env" ]; then
 fi
 
 OPENAI_MODEL_NAME=${OPENAI_MODEL_NAME:-${OPENAI_MODEL:-deepseek-v4-flash}}
-
-if [ -z "${PYTHON_BIN}" ]; then
-    if [ -x "${PYTHON_BIN_DEFAULT}" ]; then
-        PYTHON_BIN="${PYTHON_BIN_DEFAULT}"
-    else
-        PYTHON_BIN="python"
-    fi
-fi
 
 export LLM_BACKEND=openai
 export PYTHONPATH="$PWD/src:$PWD:${PYTHONPATH:-}"
@@ -67,7 +57,7 @@ echo "LIMIT_PREFIX: ${LIMIT_PREFIX}"
 echo "DEBUG: ${DEBUG}"
 echo "DELAY: ${DELAY}s"
 echo "Model tag: ${MODEL_TAG} | OpenAI model: ${OPENAI_MODEL_NAME}"
-echo "Device: CPU | Python: ${PYTHON_BIN}"
+echo "Device: CPU | Python: python"
 echo "========================================================================"
 
 trap '' HUP
@@ -81,7 +71,7 @@ run_dataset() {
     mkdir -p "${output_dir}" "${log_dir}"
 
     local cmd=(
-        "${PYTHON_BIN}" src/run.py
+        python src/run.py
         --method single
         --model "${OPENAI_MODEL_NAME}"
         --model-tag "${MODEL_TAG}"

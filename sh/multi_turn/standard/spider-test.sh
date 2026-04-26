@@ -69,7 +69,7 @@ if [ -n "$CHUNK_SIZE" ] && [ "$CHUNK_SIZE" -gt 0 ] 2>/dev/null; then
     SHARD_ARGS="$SHARD_ARGS --chunk-size $CHUNK_SIZE"
 fi
 echo "Running M=${EXP_M_LIST} T=${EXP_T}, K=${K} (${VERSION}) - loading model once..."
-"${PYTHON_BIN:-python}" src/run.py \
+python src/run.py \
     --model "$MODEL_PATH" --dataset "$DATASET" --split test \
     $MODEL_TAG_ARG \
     --output "${BASE_DIR}" $LIMIT_ARG $RESUME_ARG $DEBUG_ARG \

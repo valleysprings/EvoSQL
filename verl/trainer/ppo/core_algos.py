@@ -1096,6 +1096,8 @@ def compute_self_distillation_loss(
     sdpo_target_mask: Optional[torch.Tensor] = None,
     loss_agg_mode: str = "token-mean",
     rollout_is_weights: Optional[torch.Tensor] = None,
+    batch_num_tokens: Optional[torch.Tensor] = None,
+    dp_size: int = 1,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
 
     metrics = {}
@@ -1182,11 +1184,27 @@ def compute_self_distillation_loss(
     if rollout_is_weights is not None:
         per_token_loss = per_token_loss * rollout_is_weights
 
+    if loss_mask.sum().item() == 0:
+        for anchor_tensor in (student_topk_log_probs, student_all_log_probs, student_log_probs):
+            if anchor_tensor is not None and anchor_tensor.requires_grad:
+                return anchor_tensor.sum() * 0.0, metrics
+        return per_token_loss.sum() * 0.0, metrics
+
+    if batch_num_tokens is None:
+        batch_num_tokens = loss_mask.sum().clamp(min=1.0)
+    else:
+        batch_num_tokens = torch.as_tensor(
+            batch_num_tokens,
+            device=per_token_loss.device,
+            dtype=per_token_loss.dtype,
+        ).clamp(min=1.0)
+
     loss = agg_loss(
         loss_mat=per_token_loss,
         loss_mask=loss_mask,
         loss_agg_mode=loss_agg_mode,
-        batch_num_tokens=loss_mask.sum().clamp(min=1.0),
+        dp_size=dp_size,
+        batch_num_tokens=batch_num_tokens,
     )
     return loss, metrics
 

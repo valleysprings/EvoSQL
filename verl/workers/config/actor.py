@@ -58,6 +58,9 @@ class SelfDistillationConfig(BaseConfig):
         feedback_template (str): Template for formatting feedback section. Uses {feedback_raw} placeholder.
         include_environment_feedback (bool): Whether to include environment feedback in reprompting for wrong attempts.
         environment_feedback_only_without_solution (bool): If True, only use feedback when no solution is available (ignore feedback when solution exists).
+        stage2_reject_clipped_responses (bool): Whether to skip SDPO targets from stage2 responses that hit max response length.
+        stage2_max_non_answer_prefix_chars (int): Max non-target text before <answer> for stage2 target masking; negative disables.
+        stage2_max_non_answer_suffix_chars (int): Max non-target text after </answer> for stage2 target masking; negative disables.
         reprompt_template_feedback (str): Template for reprompting with feedback but no solution.
         reprompt_template_feedback_solution (str): Template for reprompting with both feedback and solution.
     """
@@ -90,6 +93,9 @@ class SelfDistillationConfig(BaseConfig):
     )
     include_environment_feedback: bool = False
     environment_feedback_only_without_solution: bool = False
+    stage2_reject_clipped_responses: bool = True
+    stage2_max_non_answer_prefix_chars: int = 2048
+    stage2_max_non_answer_suffix_chars: int = 128
 
     def __post_init__(self):
         if not 0.0 <= self.alpha <= 1.0:
