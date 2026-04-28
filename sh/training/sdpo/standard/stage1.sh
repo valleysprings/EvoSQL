@@ -1,6 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && while [ ! -f sh/aux/launcher_common.sh ] && [ "$PWD" != "/" ]; do cd ..; done; pwd)/sh/aux/launcher_common.sh"
+ensure_8gpu_launcher "${BASH_SOURCE[0]}" "$@"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/../common_config.sh"
 
@@ -36,7 +39,7 @@ run_single_model() {
 	  local ray_model_tag
 	  ray_model_tag="$(short_model_tag "$MODEL_ENV")"
 	  local ray_time_tag="${timestamp##*_}"
-	  local ray_temp_dir="${RAY_TEMP_DIR:-${PROJECT_ROOT}/.cache/ray/rs_${ray_model_tag}_s1_${ray_time_tag}_$$}"
+	  local ray_temp_dir="${RAY_TEMP_DIR:-/tmp/tts2_ray/rs_${ray_model_tag}_s1_${ray_time_tag}_$$}"
 	  export VERL_FILE_LOGGER_PATH=${VERL_FILE_LOGGER_PATH:-$log_dir/$experiment_name.jsonl}
 	  mkdir -p "$rollout_data_dir" "$ray_temp_dir"
 	  echo "Ray: include_dashboard=false temp_dir=${ray_temp_dir}"

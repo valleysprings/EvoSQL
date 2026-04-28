@@ -1,5 +1,13 @@
-export WANDB_API_KEY=a2f19d964ec329346619a286b81eeca20e6b0089
-export WANDB_MODE=offline
+#!/bin/bash
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && while [ ! -f sh/aux/launcher_common.sh ] && [ "$PWD" != "/" ]; do cd ..; done; pwd)/sh/aux/launcher_common.sh"
+ensure_8gpu_launcher "${BASH_SOURCE[0]}" "$@"
+
+if [ -f .env ]; then
+  set -a
+  source .env
+  set +a
+fi
+export WANDB_MODE="${WANDB_MODE:-offline}"
 
 # CUDA environment setup for flashinfer JIT compilation
 # export CUDA_HOME=/usr/local/cuda-12.8
@@ -173,4 +181,3 @@ if [ -n "$RESUME_CKPT" ]; then
 fi
 export TORCH_COMPILE_DISABLE=1
 python -m verl.trainer.main_ppo "${COMMON_ARGS[@]}" $@ >> logs/training/$MODEL_ENV/${ALGO}_${TIMESTAMP}.log 2>&1 &
-

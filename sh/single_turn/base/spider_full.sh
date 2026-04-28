@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================================================
-# Single-Turn: Spider Origin (8 models on GPU 0-7, for dev and test)
+# Single-Turn: Spider Base (8 models on GPU 0-7, for dev and test)
 # ============================================================================
 # Usage: LIMIT=200 bash spider.sh
 # ============================================================================
@@ -22,7 +22,7 @@ export PYTHONPATH="$PWD/src:$PWD:$PYTHONPATH"
 source sh/single_turn/common_config.sh
 
 echo "========================================================================"
-echo "Single-Turn: Spider Origin (8 models on GPU 0-7)"
+echo "Single-Turn: Spider Base (8 models on GPU 0-7)"
 echo "========================================================================"
 echo "LIMIT: ${LIMIT} (0 = full dataset)"
 echo "LIMIT_PREFIX: ${LIMIT_PREFIX}"
@@ -49,13 +49,13 @@ run_on_gpu() {
     if [ "$DELAY" -gt 0 ] 2>/dev/null; then
         ( sleep "$DELAY" && CUDA_VISIBLE_DEVICES=$gpu LIMIT=$LIMIT EVAL_ONLY=${EVAL_ONLY:-0} DEBUG=$DEBUG bash -c "
             source sh/single_turn/common_config.sh
-            run_single_turn $model $dataset origin
+            run_single_turn $model $dataset base
         " ) > "$log" 2>&1 &
         echo "  GPU $gpu: $model on $dataset (PID: $!) [delayed ${DELAY}s]"
     else
         CUDA_VISIBLE_DEVICES=$gpu LIMIT=$LIMIT EVAL_ONLY=${EVAL_ONLY:-0} DEBUG=$DEBUG bash -c "
             source sh/single_turn/common_config.sh
-            run_single_turn $model $dataset origin
+            run_single_turn $model $dataset base
         " > "$log" 2>&1 &
         echo "  GPU $gpu: $model on $dataset (PID: $!)"
     fi
@@ -66,7 +66,7 @@ for DATASET in spider-test; do
 # for DATASET in spider-dev spider-test; do
 
     echo ""
-    echo "Starting ${DATASET} origin experiments (8 models on GPU 0-7)..."
+    echo "Starting ${DATASET} base experiments (8 models on GPU 0-7)..."
 
     # Run each model on a separate GPU
     for i in "${!MODELS[@]}"; do
@@ -80,8 +80,8 @@ for DATASET in spider-test; do
     echo "Monitor: tail -f logs/single_turn/${LIMIT_PREFIX}${DATASET}/*/shell.log"
     echo "Waiting for ${DATASET} experiments to complete..."
     wait
-    echo "${DATASET} Origin completed!"
+    echo "${DATASET} Base completed!"
 done
 
 echo ""
-echo "All Spider Origin experiments completed!"
+echo "All Spider Base experiments completed!"

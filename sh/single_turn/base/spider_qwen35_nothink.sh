@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================================================
-# Single-Turn: Spider Origin Qwen3.5 (thinking off): 2b + 122a10, Tp=2, GPU 4-7
+# Single-Turn: Spider Base Qwen3.5 (thinking off): 2b + 122a10, Tp=2, GPU 4-7
 # ============================================================================
 # Usage: LIMIT=200 bash spider_qwen35_nothink.sh
 # ============================================================================
@@ -23,7 +23,7 @@ export PYTHONPATH="$PWD/src:$PWD:$PYTHONPATH"
 source sh/single_turn/common_config.sh
 
 echo "========================================================================"
-echo "Single-Turn: Spider Origin Qwen3.5 (thinking off): 2b + 122a10, Tp=2"
+echo "Single-Turn: Spider Base Qwen3.5 (thinking off): 2b + 122a10, Tp=2"
 echo "========================================================================"
 echo "LIMIT: ${LIMIT} (0 = full dataset)"
 echo "DEBUG: ${DEBUG}"
@@ -40,13 +40,13 @@ run_on_gpu() {
     if [ "$DELAY" -gt 0 ] 2>/dev/null; then
         ( sleep "$DELAY" && CUDA_VISIBLE_DEVICES=$gpus TP_SIZE=2 CHUNK_SIZE=$CHUNK_SIZE LIMIT=$LIMIT DEBUG=$DEBUG bash -c "
             source sh/single_turn/common_config.sh
-            run_single_turn $model $dataset origin
+            run_single_turn $model $dataset base
         " ) > "$log" 2>&1 &
         echo "  GPU $gpus: $model on $dataset (PID: $!) [delayed ${DELAY}s]"
     else
         CUDA_VISIBLE_DEVICES=$gpus TP_SIZE=2 CHUNK_SIZE=$CHUNK_SIZE LIMIT=$LIMIT DEBUG=$DEBUG bash -c "
             source sh/single_turn/common_config.sh
-            run_single_turn $model $dataset origin
+            run_single_turn $model $dataset base
         " > "$log" 2>&1 &
         echo "  GPU $gpus: $model on $dataset (PID: $!)"
     fi
@@ -55,7 +55,7 @@ run_on_gpu() {
 for DATASET in spider-dev spider-test; do
 
     echo ""
-    echo "Starting ${DATASET} origin experiments (Qwen3.5, thinking off)..."
+    echo "Starting ${DATASET} base experiments (Qwen3.5, thinking off)..."
 
     for i in "${!MODELS[@]}"; do
         model="${MODELS[$i]}"
@@ -68,8 +68,8 @@ for DATASET in spider-dev spider-test; do
     echo "Monitor: tail -f logs/single_turn/${LIMIT_PREFIX}${DATASET}/*/shell.log"
     echo "Waiting for ${DATASET} experiments to complete..."
     wait
-    echo "${DATASET} Origin Qwen3.5 (thinking off) completed!"
+    echo "${DATASET} Base Qwen3.5 (thinking off) completed!"
 done
 
 echo ""
-echo "All Spider Origin Qwen3.5 (thinking off) experiments completed!"
+echo "All Spider Base Qwen3.5 (thinking off) experiments completed!"

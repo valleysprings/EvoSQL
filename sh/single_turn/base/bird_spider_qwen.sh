@@ -3,10 +3,10 @@
 # Single-Turn: Single Dataset Qwen Family Sweep (8 jobs, 1 GPU each)
 # ============================================================================
 # Usage:
-#   bash sh/single_turn/origin/bird_spider_qwen.sh
-#   DATASET=bird bash sh/single_turn/origin/bird_spider_qwen.sh
-#   DATASET=spider-dev bash sh/single_turn/origin/bird_spider_qwen.sh
-#   DATASET=spider-test bash sh/single_turn/origin/bird_spider_qwen.sh
+#   bash sh/single_turn/base/bird_spider_qwen.sh
+#   DATASET=bird bash sh/single_turn/base/bird_spider_qwen.sh
+#   DATASET=spider-dev bash sh/single_turn/base/bird_spider_qwen.sh
+#   DATASET=spider-test bash sh/single_turn/base/bird_spider_qwen.sh
 # ============================================================================
 set -euo pipefail
 

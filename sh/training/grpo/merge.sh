@@ -1,5 +1,8 @@
 #!/bin/bash
 
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && while [ ! -f sh/aux/launcher_common.sh ] && [ "$PWD" != "/" ]; do cd ..; done; pwd)/sh/aux/launcher_common.sh"
+ensure_8gpu_launcher "${BASH_SOURCE[0]}" "$@"
+
 # Merge step_15, step_30, and step_90 checkpoints for all models
 # This merges the key checkpoints you mentioned for inference
 

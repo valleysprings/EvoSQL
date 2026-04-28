@@ -16,6 +16,7 @@ except ImportError:  # pragma: no cover - dependency may be absent in lightweigh
         return func(*args, **kwargs)
 
 from prompt.sdpo import SDPO_STAGE1_EXEC_TEACHER_BLOCK_TEMPLATE
+from trainer.rewards.sdpo_noop import _compute_validation_ex
 from trainer.rewards.single_turn import extract_solution, validate_response_structure
 from utils.training.sql_execution_feedback import (
     execute_sql_for_feedback,
@@ -45,9 +46,10 @@ def compute_score(
     **kwargs,
 ) -> Dict[str, Any]:
     """Return neutral scalar reward plus a teacher-only execution block."""
-    del data_source, ground_truth, kwargs
+    del kwargs
 
     extra_info = extra_info or {}
+    ground_truth = ground_truth or {}
     db_path = extra_info.get("db_path")
 
     pred_sql, format_correct = extract_pred_sql(solution_str or "")
@@ -68,6 +70,20 @@ def compute_score(
     world_model_exec_block = SDPO_STAGE1_EXEC_TEACHER_BLOCK_TEMPLATE.format(
         execution_result=_format_exec_result(exec_result)
     ).strip()
+
+    if bool(extra_info.get("validate", False)):
+        gold_sql = normalize_sql(ground_truth.get("sql", ""))
+        val_result = _compute_validation_ex(
+            data_source or "",
+            solution_str or "",
+            gold_sql,
+            ground_truth,
+            extra_info,
+        )
+        val_result["feedback"] = world_model_exec_block
+        val_result["world_model_exec_block"] = world_model_exec_block
+        val_result["world_model_exec_status"] = exec_result.get("status", "UNKNOWN")
+        return val_result
 
     return {
         "score": 0.0,

@@ -8,9 +8,18 @@ logging:
       - file
 
   wandb:
-    project_name: TTS2-SDPO
-    mode: online
-    dir: ${PROJECT_ROOT}/wandb
+    project_name: tts2-sdpo
+    entity: personal-agents
+    mode: offline
+    # W&B creates a "wandb/" subdirectory under WANDB_DIR. Point WANDB_DIR at
+    # the project root so offline runs land in ${PROJECT_ROOT}/wandb/run-*.
+    dir: ${PROJECT_ROOT}
     cache_dir: ${PROJECT_ROOT}/.cache/wandb
     config_dir: ${PROJECT_ROOT}/.cache/wandb-config
     data_dir: ${PROJECT_ROOT}/.cache/wandb-data
+
+  inference_wandb:
+    project_name: tts2-inference
+    entity: personal-agents
+    mode: offline
+    log_config_path: ${PROJECT_ROOT}/src/config/log.yaml

@@ -2,18 +2,21 @@
 # Merge SDPO LoRA adapters into standalone HuggingFace models for multi-turn evaluation.
 #
 # Usage:
-#   bash sh/multi_turn/co-evolve/training/merge_lora.sh
-#   MODEL_GROUP=large bash sh/multi_turn/co-evolve/training/merge_lora.sh
-#   MODELS=qwen2.5-coder-3b,qwen3-4b-nothink bash sh/multi_turn/co-evolve/training/merge_lora.sh
-#   MODEL_SELECTOR=qwen2.5-coder-3b STEP=200 bash sh/multi_turn/co-evolve/training/merge_lora.sh
+#   bash sh/training/merge_lora/merge_lora.sh
+#   MODEL_GROUP=large bash sh/training/merge_lora/merge_lora.sh
+#   MODELS=qwen2.5-coder-3b,qwen3-4b-nothink bash sh/training/merge_lora/merge_lora.sh
+#   MODEL_SELECTOR=qwen2.5-coder-3b STEP=200 bash sh/training/merge_lora/merge_lora.sh
 #
 # MODEL_GROUP=small: qwen2.5-coder-3b, qwen3-4b-nothink
 # MODEL_GROUP=large: qwen2.5-coder-7b, qwen3-8b-nothink
 
 set -euo pipefail
 
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && while [ ! -f sh/aux/launcher_common.sh ] && [ "$PWD" != "/" ]; do cd ..; done; pwd)/sh/aux/launcher_common.sh"
+ensure_8gpu_launcher "${BASH_SOURCE[0]}" "$@"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 
 TRAIN_DATASET=${TRAIN_DATASET:-bird}
 STAGE_DIR=${STAGE_DIR:-stage2_gt}

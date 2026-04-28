@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================================================
-# Single-Turn: BIRD Origin Qwen3.5 (thinking off): 2b + 122a10, Tp=2, GPU 4-7
+# Single-Turn: BIRD Base Qwen3.5 (thinking off): 2b + 122a10, Tp=2, GPU 4-7
 # ============================================================================
 # Usage: LIMIT=200 bash bird_qwen35_nothink.sh
 # ============================================================================
@@ -23,7 +23,7 @@ export PYTHONPATH="$PWD/src:$PWD:$PYTHONPATH"
 source sh/single_turn/common_config.sh
 
 echo "========================================================================"
-echo "Single-Turn: BIRD Origin Qwen3.5 (thinking off): 2b + 122a10, Tp=2"
+echo "Single-Turn: BIRD Base Qwen3.5 (thinking off): 2b + 122a10, Tp=2"
 echo "========================================================================"
 echo "LIMIT: ${LIMIT} (0 = full dataset)"
 echo "DEBUG: ${DEBUG}"
@@ -40,19 +40,19 @@ run_on_gpu() {
     if [ "$DELAY" -gt 0 ] 2>/dev/null; then
         ( sleep "$DELAY" && CUDA_VISIBLE_DEVICES=$gpus TP_SIZE=2 CHUNK_SIZE=$CHUNK_SIZE LIMIT=$LIMIT DEBUG=$DEBUG bash -c "
             source sh/single_turn/common_config.sh
-            run_single_turn $model bird origin
+            run_single_turn $model bird base
         " ) > "$log" 2>&1 &
         echo "  GPU $gpus: $model (PID: $!) [delayed ${DELAY}s]"
     else
         CUDA_VISIBLE_DEVICES=$gpus TP_SIZE=2 CHUNK_SIZE=$CHUNK_SIZE LIMIT=$LIMIT DEBUG=$DEBUG bash -c "
             source sh/single_turn/common_config.sh
-            run_single_turn $model bird origin
+            run_single_turn $model bird base
         " > "$log" 2>&1 &
         echo "  GPU $gpus: $model (PID: $!)"
     fi
 }
 
-echo "Starting BIRD origin experiments (Qwen3.5, thinking off)..."
+echo "Starting BIRD base experiments (Qwen3.5, thinking off)..."
 
 for i in "${!MODELS[@]}"; do
     model="${MODELS[$i]}"
@@ -65,4 +65,4 @@ echo ""
 echo "Monitor: tail -f logs/single_turn/${LIMIT_PREFIX}bird/*/shell.log"
 echo "Waiting for all experiments to complete..."
 wait
-echo "BIRD Origin Qwen3.5 (thinking off) completed!"
+echo "BIRD Base Qwen3.5 (thinking off) completed!"

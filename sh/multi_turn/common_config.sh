@@ -10,6 +10,56 @@
 #   source "${SCRIPT_DIR}/common_config.sh"
 # ============================================================
 
+_TTS2_MULTI_COMMON_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_TTS2_PROJECT_ROOT="$(cd "${_TTS2_MULTI_COMMON_DIR}/../.." && pwd)"
+
+_tts2_export_if_set() {
+    local env_name
+    for env_name in "$@"; do
+        if [ -n "${!env_name+x}" ]; then
+            export "$env_name"
+        fi
+    done
+}
+
+_tts2_auto_rlaunch_from_common() {
+    local caller_script="${1:-}"
+    shift || true
+
+    if [ "${BAKA_RLAUNCH_JOB:-0}" = "1" ]; then
+        return 0
+    fi
+    if [ -z "$caller_script" ] || [ "$caller_script" = "${BASH_SOURCE[0]}" ] || [ ! -f "$caller_script" ]; then
+        return 0
+    fi
+
+    local is_training_entry=0
+    case "$caller_script" in
+        */training/*) is_training_entry=1 ;;
+    esac
+
+    # Default: submit inference scripts to rlaunch. Use LOCAL_DEBUG=1 or
+    # TTS2_AUTO_RLAUNCH=0 when intentionally debugging on the current machine.
+    # Training entrypoints always submit unless already inside an rlaunch job.
+    if [ "$is_training_entry" != "1" ]; then
+        case "${TTS2_AUTO_RLAUNCH:-1}" in
+            0|false|False|FALSE|no|No|NO|off|Off|OFF)
+                return 0
+                ;;
+        esac
+        case "${TTS2_LOCAL_DEBUG:-${LOCAL_DEBUG:-0}}" in
+            1|true|True|TRUE|yes|Yes|YES|on|On|ON)
+                return 0
+                ;;
+        esac
+    fi
+
+    # Centralized default for inference and training entrypoints.
+    # shellcheck disable=SC1091
+    source "${_TTS2_PROJECT_ROOT}/sh/aux/launcher_common.sh"
+    ensure_8gpu_launcher "$caller_script" "$@"
+}
+
 # ============================================================
 # VERSION SELECTOR - 在这里统一选择版本
 # ============================================================
@@ -33,7 +83,7 @@ VERSION=${VERSION:-co-evolve}
 # ============================================================
 # Set defaults only if not already set (allows scripts to override before sourcing)
 : ${LIMIT:=9}        # 样本数限制 (0 = full dataset)
-: ${K:=8}           # 候选数
+: ${K:=16}           # 候选数
 : ${DELAY:=0}          # 延迟启动秒数
 : ${RESUME:=0}        # 断点续跑 (1 = resume from checkpoint)
 : ${DEBUG:=0}          # 调试模式 (1 = enable debug)
@@ -68,6 +118,11 @@ fi
 
 # Export for child processes
 export VERSION LIMIT K DELAY RESUME DEBUG EXP_T EXP_M_LIST CHUNK_SIZE PROMPT_STYLE TEACHER_MODE
+_tts2_export_if_set \
+    TTS2_AUTO_RLAUNCH TTS2_LOCAL_DEBUG TTS2_RLAUNCH_FORWARD_ENV LOCAL_DEBUG RUN_FAMILY TP_SIZE DATASET LOG_SUFFIX ENABLE_THINKING \
+    TRAIN_DATASET STAGE_DIR MODEL_GROUP MODEL_SELECTOR MODEL MODELS STEP GPU_GROUPS AUTO_MERGE \
+    SDPO_CHECKPOINT_BASE FULL_CHECKPOINT_ROOT LORA_CHECKPOINT_ROOT CHECKPOINT_ROOT MERGED_ROOT DTYPE DEVICE_MAP OVERWRITE
+_tts2_auto_rlaunch_from_common "${BASH_SOURCE[1]:-}" "$@"
 
 VERSION_CANONICAL="$VERSION"
 export VERSION_CANONICAL

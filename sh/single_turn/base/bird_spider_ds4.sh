@@ -3,10 +3,10 @@
 # Single-Turn: Bird + Spider DS4 via OpenAI-compatible endpoint
 # ============================================================================
 # Usage:
-#   bash sh/single_turn/origin/bird_spider_ds4.sh
-#   DATASET=bird bash sh/single_turn/origin/bird_spider_ds4.sh
-#   DATASET=spider-dev bash sh/single_turn/origin/bird_spider_ds4.sh
-#   DATASET=spider-test bash sh/single_turn/origin/bird_spider_ds4.sh
+#   bash sh/single_turn/base/bird_spider_ds4.sh
+#   DATASET=bird bash sh/single_turn/base/bird_spider_ds4.sh
+#   DATASET=spider-dev bash sh/single_turn/base/bird_spider_ds4.sh
+#   DATASET=spider-test bash sh/single_turn/base/bird_spider_ds4.sh
 # ============================================================================
 set -euo pipefail
 

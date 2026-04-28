@@ -828,39 +828,76 @@ class RayPPOTrainer:
 
     @staticmethod
     def _find_answer_sql_body_span(response_text: str) -> tuple[Optional[tuple[int, int]], bool]:
-        answer_start_tag = "<answer>"
-        answer_end_tag = "</answer>"
-        answer_start = response_text.find(answer_start_tag)
-        if answer_start < 0:
-            return None, False
-        answer_body_start = answer_start + len(answer_start_tag)
-        answer_end = response_text.find(answer_end_tag, answer_body_start)
-        if answer_end < 0:
+        parsed_sql = ""
+        try:
+            from trainer.rewards.single_turn import extract_solution, validate_response_structure
+            from utils.parser.llm import extract_sql_from_response, extract_sql_from_response_fallback
+
+            answer_text, _think_text, processed_text = extract_solution(response_text or "")
+            strict_sql, _format_correct = validate_response_structure(answer_text, processed_text)
+            parsed_sql = (
+                strict_sql
+                or extract_sql_from_response(response_text or "")
+                or extract_sql_from_response_fallback(response_text or "")
+            )
+        except Exception:
+            parsed_sql = ""
+
+        parsed_sql = str(parsed_sql or "").strip()
+        if not parsed_sql:
             return None, False
 
-        answer_body = response_text[answer_body_start:answer_end]
-        fence_open = re.search(r"```[ \t]*sql[ \t]*(?:\r?\n)?", answer_body, flags=re.IGNORECASE)
-        if fence_open is None:
-            return None, False
+        def normalize_for_match(text: str) -> str:
+            return re.sub(r"\s+", " ", str(text or "").strip()).rstrip(";").lower()
 
-        sql_body_start = answer_body_start + fence_open.end()
-        sql_body_end = response_text.find("```", sql_body_start)
-        if sql_body_end < 0 or sql_body_end > answer_end:
-            return None, False
-        if not response_text[sql_body_start:sql_body_end].strip():
-            return None, False
-        return (sql_body_start, sql_body_end), True
+        parsed_norm = normalize_for_match(parsed_sql)
+        fence_pattern = re.compile(r"```[ \t]*(?:sql)?[ \t]*(?:\r?\n)?(.*?)```", re.IGNORECASE | re.DOTALL)
+        fallback_span = None
+        for match in fence_pattern.finditer(response_text or ""):
+            body = match.group(1)
+            body_start, _body_end = match.span(1)
+            left_trim = len(body) - len(body.lstrip())
+            right_trimmed_len = len(body.rstrip())
+            span = (body_start + left_trim, body_start + right_trimmed_len)
+            if span[0] >= span[1]:
+                continue
+            body_norm = normalize_for_match(response_text[span[0]:span[1]])
+            if body_norm and body_norm == parsed_norm:
+                return span, True
+            fallback_span = span
+
+        if fallback_span is not None:
+            return fallback_span, True
+
+        span = RayPPOTrainer._find_whitespace_insensitive_span(response_text or "", parsed_sql)
+        return span, span is not None
 
     @staticmethod
-    def _stage2_target_rejection_reason(
-        response_text: str,
-        valid_length: int,
-        max_response_length: int,
-        self_distillation_cfg: Any,
-    ) -> Optional[str]:
-        if self_distillation_cfg.get("stage2_reject_clipped_responses", True):
-            if max_response_length > 0 and valid_length >= max_response_length:
-                return "clipped_response"
+    def _find_whitespace_insensitive_span(text: str, needle: str) -> Optional[tuple[int, int]]:
+        target = [char.lower() for char in str(needle or "").strip() if not char.isspace()]
+        if not target:
+            return None
+
+        source = str(text or "")
+        for start in range(len(source)):
+            if source[start].isspace() or source[start].lower() != target[0]:
+                continue
+
+            pos = start
+            target_idx = 0
+            while pos < len(source) and target_idx < len(target):
+                if source[pos].isspace():
+                    pos += 1
+                    continue
+                if source[pos].lower() != target[target_idx]:
+                    break
+                pos += 1
+                target_idx += 1
+
+            if target_idx == len(target):
+                while pos > start and source[pos - 1].isspace():
+                    pos -= 1
+                return (start, pos)
 
         return None
 
@@ -979,8 +1016,6 @@ class RayPPOTrainer:
         sdpo_target_masks: list[torch.Tensor] = []
         stage1_found: list[bool] = []
         stage2_found: list[bool] = []
-        stage2_clipped_rejected = 0
-        stage2_verbose_rejected = 0
         for i in range(batch_size):
             stage = self._infer_sdpo_stage(prompt_key, prompt_texts[i])
             span = None
@@ -991,20 +1026,6 @@ class RayPPOTrainer:
                 stage2_found.append(False)
             elif stage == "stage2":
                 span, found = self._find_answer_sql_body_span(response_texts[i])
-                if found:
-                    rejection_reason = self._stage2_target_rejection_reason(
-                        response_text=response_texts[i],
-                        valid_length=response_lengths[i],
-                        max_response_length=response_mask.size(-1),
-                        self_distillation_cfg=self_distillation_cfg,
-                    )
-                    if rejection_reason is not None:
-                        span = None
-                        found = False
-                        if rejection_reason == "clipped_response":
-                            stage2_clipped_rejected += 1
-                        else:
-                            stage2_verbose_rejected += 1
                 stage1_found.append(False)
                 stage2_found.append(found)
             else:
@@ -1023,12 +1044,6 @@ class RayPPOTrainer:
         sdpo_target_mask = torch.stack(sdpo_target_masks, dim=0).to(device=device, dtype=torch.float32)
 
         feedback_used = [feedback_list[i] is not None for i in range(batch_size)]
-        self_distillation_mask = torch.tensor(
-            feedback_used,
-            dtype=torch.float32,
-            device=device
-        )
-
         num_with_feedback_available = sum(1 for f in feedback_list if f is not None)
         num_with_feedback_used = sum(1 for f in feedback_used if f)
         response_mask_float = response_mask.to(dtype=torch.float32)
@@ -1038,19 +1053,15 @@ class RayPPOTrainer:
         metrics = {
             "self_distillation/feedback_available_fraction": num_with_feedback_available / batch_size,
             "self_distillation/feedback_used_fraction": num_with_feedback_used / batch_size,
-            "self_distillation/reprompt_sample_fraction": self_distillation_mask.float().mean().item(),
             "sdpo_target_mask/active_token_fraction": active_target_fraction,
             "sdpo_target_mask/empty_sample_fraction": (target_tokens_per_sample == 0).float().mean().item(),
             "sdpo_target_mask/stage1_execution_span_found_fraction": sum(stage1_found) / batch_size,
             "sdpo_target_mask/stage2_sql_span_found_fraction": sum(stage2_found) / batch_size,
-            "sdpo_target_mask/stage2_clipped_rejected_fraction": stage2_clipped_rejected / batch_size,
-            "sdpo_target_mask/stage2_verbose_rejected_fraction": stage2_verbose_rejected / batch_size,
         }
         return DataProto.from_dict(tensors={
             "teacher_input_ids": teacher_input_ids,
             "teacher_attention_mask": teacher_attention_mask,
             "teacher_position_ids": teacher_position_ids,
-            "self_distillation_mask": self_distillation_mask,
             "sdpo_target_mask": sdpo_target_mask,
         }), metrics
 
@@ -2126,6 +2137,11 @@ class RayPPOTrainer:
                             if is_last_step:
                                 last_val_metrics = val_metrics
                         metrics.update(val_metrics)
+                        if is_last_step and val_metrics:
+                            logger.log(
+                                data={"training/global_step": self.global_steps, **val_metrics},
+                                step=self.global_steps,
+                            )
 
                     # Check if the ESI (Elastic Server Instance)/training plan is close to expiration.
                     esi_close_to_expiration = should_save_ckpt_esi(

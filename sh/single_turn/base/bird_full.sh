@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================================================
-# Single-Turn: BIRD Origin (8 models on GPU 0-7)
+# Single-Turn: BIRD Base (8 models on GPU 0-7)
 # ============================================================================
 # Usage: LIMIT=200 bash bird.sh
 # ============================================================================
@@ -22,7 +22,7 @@ export PYTHONPATH="$PWD/src:$PWD:$PYTHONPATH"
 source sh/single_turn/common_config.sh
 
 echo "========================================================================"
-echo "Single-Turn: BIRD Origin (8 models on GPU 0-7)"
+echo "Single-Turn: BIRD Base (8 models on GPU 0-7)"
 echo "========================================================================"
 echo "LIMIT: ${LIMIT} (0 = full dataset)"
 echo "LIMIT_PREFIX: ${LIMIT_PREFIX}"
@@ -49,19 +49,19 @@ run_on_gpu() {
     if [ "$DELAY" -gt 0 ] 2>/dev/null; then
         ( sleep "$DELAY" && CUDA_VISIBLE_DEVICES=$gpu LIMIT=$LIMIT DEBUG=$DEBUG bash -c "
             source sh/single_turn/common_config.sh
-            run_single_turn $model bird origin
+            run_single_turn $model bird base
         " ) > "$log" 2>&1 &
         echo "  GPU $gpu: $model (PID: $!) [delayed ${DELAY}s]"
     else
         CUDA_VISIBLE_DEVICES=$gpu LIMIT=$LIMIT DEBUG=$DEBUG bash -c "
             source sh/single_turn/common_config.sh
-            run_single_turn $model bird origin
+            run_single_turn $model bird base
         " > "$log" 2>&1 &
         echo "  GPU $gpu: $model (PID: $!)"
     fi
 }
 
-echo "Starting BIRD origin experiments (8 models on GPU 0-7)..."
+echo "Starting BIRD base experiments (8 models on GPU 0-7)..."
 
 # Run each model on a separate GPU
 for i in "${!MODELS[@]}"; do
@@ -75,4 +75,4 @@ echo ""
 echo "Monitor: tail -f logs/single_turn/${LIMIT_PREFIX}bird/*/shell.log"
 echo "Waiting for all experiments to complete..."
 wait
-echo "BIRD Origin completed!"
+echo "BIRD Base completed!"

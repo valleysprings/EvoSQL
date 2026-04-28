@@ -9,6 +9,12 @@ outputs/
 results/
 wandb*/
 # sh/
+sh/8gpu_luancher.sh
+sh/test/
+sh/aux/
+sh/launcher_common.sh
+sh/wandb_*.sh
+sh/log/
 openr1_ckpts/
 baseline/
 *.wandb

@@ -1,6 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && while [ ! -f sh/aux/launcher_common.sh ] && [ "$PWD" != "/" ]; do cd ..; done; pwd)/sh/aux/launcher_common.sh"
+ensure_8gpu_launcher "${BASH_SOURCE[0]}" "$@"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SDPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 PROJECT_ROOT="$(cd "${SDPO_DIR}/../../.." && pwd)"
@@ -98,6 +101,36 @@ build_extra_args() {
 
   if [ "$FAST_BYPASS_ROLLOUT_LOGPROBS" = "1" ]; then
     EXTRA_PROFILE_ARGS+=("algorithm.rollout_correction.bypass_mode=true")
+  fi
+}
+
+sync_previous_wandb_once() {
+  if [ "${WANDB_SYNC_PREVIOUS_ON_LAUNCH:-1}" != "1" ]; then
+    return 0
+  fi
+
+  local sync_log="${LAUNCHER_DIR}/${RUN_TAG}.wandb_previous_sync.log"
+  if [ "${DRY_RUN:-0}" = "1" ]; then
+    echo "DRY_RUN: would sync previous W&B offline runs via sh/aux/wandb_sync_previous.sh" | tee -a "$DRIVER_LOG"
+    return 0
+  fi
+
+  if [ "${WANDB_SYNC_PREVIOUS_BACKGROUND:-1}" = "1" ]; then
+    (
+      cd "$PROJECT_ROOT"
+      PROJECT_ROOT="$PROJECT_ROOT" bash sh/aux/wandb_sync_previous.sh
+    ) >> "$sync_log" 2>&1 &
+    echo "[$(date --iso-8601=seconds)] W&B previous-run sync started pid=$! log=${sync_log}" | tee -a "$DRIVER_LOG"
+  else
+    echo "[$(date --iso-8601=seconds)] W&B previous-run sync started log=${sync_log}" | tee -a "$DRIVER_LOG"
+    if (
+      cd "$PROJECT_ROOT"
+      PROJECT_ROOT="$PROJECT_ROOT" bash sh/aux/wandb_sync_previous.sh
+    ) >> "$sync_log" 2>&1; then
+      echo "[$(date --iso-8601=seconds)] W&B previous-run sync done log=${sync_log}" | tee -a "$DRIVER_LOG"
+    else
+      echo "[$(date --iso-8601=seconds)] W&B previous-run sync failed log=${sync_log}" | tee -a "$DRIVER_LOG"
+    fi
   fi
 }
 
@@ -219,6 +252,8 @@ run_group() {
   done
   return "$status"
 }
+
+sync_previous_wandb_once
 
 overall=0
 case "$GROUP" in

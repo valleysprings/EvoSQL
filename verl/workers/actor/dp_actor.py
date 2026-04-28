@@ -179,15 +179,9 @@ class DataParallelPPOActor(BasePPOActor):
     def _global_sdpo_target_token_count(
         self,
         response_mask: torch.Tensor,
-        self_distillation_mask: Optional[torch.Tensor] = None,
         sdpo_target_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         effective_mask = response_mask.to(dtype=torch.float32)
-        if self_distillation_mask is not None:
-            effective_mask = effective_mask * self_distillation_mask.to(
-                device=response_mask.device,
-                dtype=torch.float32,
-            ).unsqueeze(1)
         if sdpo_target_mask is not None:
             effective_mask = effective_mask * sdpo_target_mask.to(
                 device=response_mask.device,
@@ -867,7 +861,6 @@ class DataParallelPPOActor(BasePPOActor):
                 "teacher_input_ids",
                 "teacher_attention_mask",
                 "teacher_position_ids",
-                "self_distillation_mask",
                 "sdpo_target_mask",
             }
             assert self_distillation_required_keys.issubset(set(data.batch.keys())), f"Missing required keys: {self_distillation_required_keys - set(data.batch.keys())}"
@@ -931,11 +924,6 @@ class DataParallelPPOActor(BasePPOActor):
                 sdpo_global_mini_target_tokens = None
                 if self_distillation_enabled:
                     mini_batch_keys = set(mini_batch.batch.keys())
-                    mini_self_distillation_mask = (
-                        mini_batch.batch["self_distillation_mask"]
-                        if "self_distillation_mask" in mini_batch_keys
-                        else None
-                    )
                     mini_sdpo_target_mask = (
                         mini_batch.batch["sdpo_target_mask"]
                         if "sdpo_target_mask" in mini_batch_keys
@@ -943,7 +931,6 @@ class DataParallelPPOActor(BasePPOActor):
                     )
                     sdpo_global_mini_target_tokens = self._global_sdpo_target_token_count(
                         response_mask=mini_batch.batch["response_mask"],
-                        self_distillation_mask=mini_self_distillation_mask,
                         sdpo_target_mask=mini_sdpo_target_mask,
                     )
                     if sdpo_global_mini_target_tokens.item() == 0:
@@ -971,7 +958,6 @@ class DataParallelPPOActor(BasePPOActor):
                     loss_agg_mode = self.config.loss_agg_mode
 
                     calculate_entropy = self.config.calculate_entropy or (entropy_coeff != 0)
-                    self_distillation_mask = model_inputs.get("self_distillation_mask") if self_distillation_enabled else None
                     sdpo_target_mask = model_inputs.get("sdpo_target_mask") if self_distillation_enabled else None
                     if self_distillation_enabled:
                         assert not has_multi_modal_inputs, "Multi-modal inputs are not supported for distillation"
@@ -984,7 +970,6 @@ class DataParallelPPOActor(BasePPOActor):
                     if self_distillation_enabled:
                         sdpo_global_micro_target_tokens = self._global_sdpo_target_token_count(
                             response_mask=response_mask,
-                            self_distillation_mask=self_distillation_mask,
                             sdpo_target_mask=sdpo_target_mask,
                         )
                         if sdpo_global_micro_target_tokens.item() == 0:
@@ -1071,7 +1056,6 @@ class DataParallelPPOActor(BasePPOActor):
                             teacher_all_log_probs=teacher_all_logps,
                             student_topk_log_probs=student_topk_logps,
                             teacher_topk_log_probs=teacher_topk_logps,
-                            self_distillation_mask=self_distillation_mask,
                             sdpo_target_mask=sdpo_target_mask,
                             loss_agg_mode=loss_agg_mode,
                             rollout_is_weights=rollout_is_weights,

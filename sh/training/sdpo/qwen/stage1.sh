@@ -1,9 +1,23 @@
 #!/bin/bash
 set -euo pipefail
 
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && while [ ! -f sh/aux/launcher_common.sh ] && [ "$PWD" != "/" ]; do cd ..; done; pwd)/sh/aux/launcher_common.sh"
+ensure_8gpu_launcher "${BASH_SOURCE[0]}" "$@"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SDPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 source "${SDPO_DIR}/common_config.sh"
+
+LORA_RANK="${LORA_RANK:-128}"
+LORA_ALPHA="${LORA_ALPHA:-128}"
+if [ -z "${LORA_PROFILE+x}" ]; then
+  if [ "${LORA_RANK:-0}" -gt 0 ] 2>/dev/null; then
+    LORA_PROFILE="lora${LORA_RANK}"
+  else
+    LORA_PROFILE=""
+  fi
+fi
+export LORA_PROFILE LORA_RANK LORA_ALPHA
 
 QWEN_DEFAULT_MODELS=(
   "qwen2.5-coder-3b"

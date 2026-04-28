@@ -1092,7 +1092,6 @@ def compute_self_distillation_loss(
     teacher_all_log_probs: Optional[torch.Tensor] = None,
     student_topk_log_probs: Optional[torch.Tensor] = None,
     teacher_topk_log_probs: Optional[torch.Tensor] = None,
-    self_distillation_mask: Optional[torch.Tensor] = None,
     sdpo_target_mask: Optional[torch.Tensor] = None,
     loss_agg_mode: str = "token-mean",
     rollout_is_weights: Optional[torch.Tensor] = None,
@@ -1103,8 +1102,6 @@ def compute_self_distillation_loss(
     metrics = {}
 
     loss_mask = response_mask
-    if self_distillation_mask is not None:
-        loss_mask = loss_mask * self_distillation_mask.unsqueeze(1)
     if sdpo_target_mask is not None:
         loss_mask = loss_mask * sdpo_target_mask
 
@@ -1206,6 +1203,11 @@ def compute_self_distillation_loss(
         dp_size=dp_size,
         batch_num_tokens=batch_num_tokens,
     )
+    if not loss.requires_grad:
+        for anchor_tensor in (student_topk_log_probs, student_all_log_probs, student_log_probs):
+            if anchor_tensor is not None and anchor_tensor.requires_grad:
+                loss = loss + anchor_tensor.sum() * 0.0
+                break
     return loss, metrics
 
 

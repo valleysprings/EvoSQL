@@ -5,16 +5,70 @@
 # Usage: source this file, then call run_single_turn MODEL DATASET ALGO
 # Example:
 #   source sh/single_turn/common_config.sh
-#   run_single_turn qwen3-4b bird origin
+#   run_single_turn qwen3-4b bird base
 #
 # Now uses unified run.py with --method single (tensor parallel)
 # ============================================================================
+
+_TTS2_SINGLE_COMMON_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_TTS2_PROJECT_ROOT="$(cd "${_TTS2_SINGLE_COMMON_DIR}/../.." && pwd)"
+
+_tts2_export_if_set() {
+    local env_name
+    for env_name in "$@"; do
+        if [ -n "${!env_name+x}" ]; then
+            export "$env_name"
+        fi
+    done
+}
+
+_tts2_auto_rlaunch_from_common() {
+    local caller_script="${1:-}"
+    shift || true
+
+    if [ "${BAKA_RLAUNCH_JOB:-0}" = "1" ]; then
+        return 0
+    fi
+    if [ -z "$caller_script" ] || [ "$caller_script" = "${BASH_SOURCE[0]}" ] || [ ! -f "$caller_script" ]; then
+        return 0
+    fi
+
+    local is_training_entry=0
+    case "$caller_script" in
+        */training/*) is_training_entry=1 ;;
+    esac
+
+    # Default: submit inference scripts to rlaunch. Use LOCAL_DEBUG=1 or
+    # TTS2_AUTO_RLAUNCH=0 when intentionally debugging on the current machine.
+    # Training entrypoints always submit unless already inside an rlaunch job.
+    if [ "$is_training_entry" != "1" ]; then
+        case "${TTS2_AUTO_RLAUNCH:-1}" in
+            0|false|False|FALSE|no|No|NO|off|Off|OFF)
+                return 0
+                ;;
+        esac
+        case "${TTS2_LOCAL_DEBUG:-${LOCAL_DEBUG:-0}}" in
+            1|true|True|TRUE|yes|Yes|YES|on|On|ON)
+                return 0
+                ;;
+        esac
+    fi
+
+    # Centralized default for inference and training entrypoints.
+    # shellcheck disable=SC1091
+    source "${_TTS2_PROJECT_ROOT}/sh/aux/launcher_common.sh"
+    ensure_8gpu_launcher "$caller_script" "$@"
+}
 
 # Environment defaults
 export LIMIT=${LIMIT:-0}
 export K=${K:-16}                    # Number of candidates (was N)
 export TP_SIZE=${TP_SIZE:-1}         # Tensor parallel size
 export DEBUG=${DEBUG:-1}
+_tts2_export_if_set \
+    TTS2_AUTO_RLAUNCH TTS2_LOCAL_DEBUG TTS2_RLAUNCH_FORWARD_ENV LOCAL_DEBUG CHUNK_SIZE DELAY DATASET EVAL_ONLY \
+    LOG_SUFFIX ENABLE_THINKING TRAIN_DATASET STAGE_DIR MODEL_GROUP MODEL_SELECTOR MODEL MODELS STEP GPU_GROUPS AUTO_MERGE \
+    SDPO_CHECKPOINT_BASE FULL_CHECKPOINT_ROOT LORA_CHECKPOINT_ROOT CHECKPOINT_ROOT MERGED_ROOT DTYPE DEVICE_MAP OVERWRITE
 
 # Disable flashinfer to avoid CUDA version compatibility issues
 export VLLM_USE_FLASHINFER=0
@@ -28,6 +82,8 @@ export TRANSFORMERS_OFFLINE=1
 
 # Set PYTHONPATH for src module imports
 export PYTHONPATH="$PWD/src:${PYTHONPATH:-}"
+
+_tts2_auto_rlaunch_from_common "${BASH_SOURCE[1]:-}" "$@"
 
 # Compute limit prefix for output path (with trailing slash)
 if [ "$LIMIT" -gt 0 ] 2>/dev/null; then
@@ -44,17 +100,17 @@ get_model_path() {
     local algo="$2"
 
     case "${model}-${algo}" in
-        # Origin models
-        qwen3-4b-origin)   echo "models/qwen3-4b" ;;
-        qwen3b-origin)     echo "models/qwen2.5-coder-3b" ;;
-        qwen7b-origin)     echo "models/qwen2.5-coder-7b" ;;
-        qwen3-30b-origin)  echo "models/qwen3-30b" ;;
-        qwen3.5-27b-origin) echo "models/qwen3.5-27b" ;;
-        qwen3.5-122a10-origin) echo "models/qwen3.5-122a10" ;;
-        sql-r1-3b-origin)  echo "models/sql-r1-3b" ;;
-        sql-r1-7b-origin)  echo "models/sql-r1-7b" ;;
-        omni7b-origin)     echo "models/omnisql-7b" ;;
-        gptoss20b-origin)  echo "models/gpt-oss-20b" ;;
+        # Base models
+        qwen3-4b-base)   echo "models/qwen3-4b" ;;
+        qwen3b-base)     echo "models/qwen2.5-coder-3b" ;;
+        qwen7b-base)     echo "models/qwen2.5-coder-7b" ;;
+        qwen3-30b-base)  echo "models/qwen3-30b" ;;
+        qwen3.5-27b-base) echo "models/qwen3.5-27b" ;;
+        qwen3.5-122a10-base) echo "models/qwen3.5-122a10" ;;
+        sql-r1-3b-base)  echo "models/sql-r1-3b" ;;
+        sql-r1-7b-base)  echo "models/sql-r1-7b" ;;
+        omni7b-base)     echo "models/omnisql-7b" ;;
+        gptoss20b-base)  echo "models/gpt-oss-20b" ;;
 
         # GRPO models (step 15)
         qwen3-4b-grpo)     echo "checkpoints/8GPU-qwen3-4b-GRPO-BASE/global_step_15_merged" ;;
@@ -86,14 +142,14 @@ get_model_path() {
 run_single_turn() {
     local MODEL="$1"    # e.g., qwen3-4b
     local DATASET="$2"  # bird, spider-dev, spider-test
-    local ALGO="$3"     # origin, grpo, dapo, drgrpo
+    local ALGO="$3"     # base, grpo, dapo, drgrpo
 
     # Validate inputs
     if [ -z "$MODEL" ] || [ -z "$DATASET" ] || [ -z "$ALGO" ]; then
         echo "Usage: run_single_turn MODEL DATASET ALGO"
         echo "  MODEL:   qwen3-4b, qwen3b, qwen7b, qwen3-30b, sql3b, sql7b, omni7b, gptoss20b"
         echo "  DATASET: bird, spider-dev, spider-test"
-        echo "  ALGO:    origin, grpo, dapo, drgrpo"
+        echo "  ALGO:    base, grpo, dapo, drgrpo"
         return 1
     fi
 

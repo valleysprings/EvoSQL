@@ -38,7 +38,7 @@ sdpo:
     include_environment_feedback: true
     environment_feedback_only_without_solution: true
     dont_reprompt_on_self_success: true
-    stage2_reject_clipped_responses: true
+    stage2_reject_clipped_responses: false
     stage2_max_non_answer_prefix_chars: -1
     stage2_max_non_answer_suffix_chars: -1
     success_reward_threshold: 0.5
