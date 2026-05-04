@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================================================
-# Single-Turn: Single Dataset Qwen Family Sweep (8 jobs, 1 GPU each)
+# Single-Turn: Bird + Spider 4-GPU sweep (4 jobs, 1 GPU each)
 # ============================================================================
 # Usage:
 #   bash sh/single_turn/base/bird_spider_qwen.sh
@@ -10,30 +10,50 @@
 # ============================================================================
 set -euo pipefail
 
-LIMIT=${LIMIT:-200}
+LIMIT=${LIMIT:-0}
 K=${K:-16}
-CHUNK_SIZE=${CHUNK_SIZE:-200}
+CHUNK_SIZE=${CHUNK_SIZE:-400}
 DEBUG=${DEBUG:-1}
 DELAY=${DELAY:-0}
 DATASET=${DATASET:-}
-export LIMIT K TP_SIZE=1 CHUNK_SIZE DEBUG DELAY DATASET
+export TTS2_AUTO_RLAUNCH=${TTS2_AUTO_RLAUNCH:-1}
+export LOCAL_DEBUG=${LOCAL_DEBUG:-0}
+export LIMIT K TP_SIZE=1 CHUNK_SIZE DEBUG DELAY DATASET TTS2_AUTO_RLAUNCH LOCAL_DEBUG
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR/../../.."
+export GPU_LAUNCHER="${GPU_LAUNCHER:-$PWD/sh/4gpu_luancher.sh}"
+
+if [ "${BAKA_RLAUNCH_JOB:-0}" = "1" ]; then
+    mkdir -p "logs/single_turn/preflight"
+    exec > >(tee -a "logs/single_turn/preflight/bird_spider_qwen_${HOSTNAME:-unknown}.log") 2>&1
+    echo "[$(date '+%F %T')] entered rlaunch worker: $(hostname)"
+    echo "PWD=$PWD"
+    echo "CONDA_DEFAULT_ENV=${CONDA_DEFAULT_ENV:-}"
+fi
 
 source sh/single_turn/common_config.sh
 
 export PYTHONPATH="$PWD/src:$PWD:${PYTHONPATH:-}"
 export PYTHONUNBUFFERED=1
 
+mkdir -p "logs/single_turn/${LIMIT_PREFIX}"
+LAUNCHER_LOG="logs/single_turn/${LIMIT_PREFIX}bird_spider_qwen_launcher.log"
+if [ "${BAKA_RLAUNCH_JOB:-0}" != "1" ]; then
+    exec > >(tee -a "$LAUNCHER_LOG") 2>&1
+else
+    echo "[$(date '+%F %T')] common_config loaded; LIMIT_PREFIX=${LIMIT_PREFIX}"
+fi
+
 if [ -n "$DATASET" ]; then
     DATASETS=("$DATASET")
 else
-    DATASETS=("bird" "spider-dev" "spider-test")
+    # DATASETS=("bird" "spider-dev" "spider-test")
+    DATASETS=("spider-dev")
 fi
 
 echo "========================================================================"
-echo "Single-Turn: Bird + Spider Qwen Family Sweep (8 jobs, 1 GPU each, chunk=${CHUNK_SIZE})"
+echo "Single-Turn: Bird + Spider 4-GPU sweep (4 jobs, 1 GPU each, chunk=${CHUNK_SIZE})"
 echo "========================================================================"
 echo "DATASETS: ${DATASETS[*]}"
 echo "LIMIT: ${LIMIT} (0 = full dataset)"
@@ -44,16 +64,12 @@ echo "========================================================================"
 
 trap '' HUP
 
-GPU_IDS=("0" "1" "2" "3" "4" "5" "6" "7")
+GPU_IDS=("0" "1" "2" "3")
 CASES=(
-    "qwen3-4b-think|models/qwen3-4b|true"
-    "qwen3-4b-nothink|models/qwen3-4b|false"
-    "qwen3-8b-think|models/qwen3-8b|true"
-    "qwen3-8b-nothink|models/qwen3-8b|false"
     "qwen25-coder-3b|models/qwen2.5-coder-3b|"
     "qwen25-coder-7b|models/qwen2.5-coder-7b|"
     "sql-r1-7b|models/sql-r1-7b|"
-    "omni7b|models/omnisql-7b|"
+    "qwen3-4b|models/qwen3-4b|"
 )
 
 run_on_gpu() {
@@ -104,18 +120,18 @@ run_on_gpu() {
 
 for dataset in "${DATASETS[@]}"; do
     echo ""
-    echo "Starting ${dataset} qwen family experiments (8 models, GPU 0-7)..."
+    echo "Starting ${dataset} 4-GPU experiments (4 models, GPU 0-3)..."
     for i in "${!CASES[@]}"; do
         IFS='|' read -r name model_path enable_thinking <<< "${CASES[$i]}"
         run_on_gpu "${GPU_IDS[$i]}" "$name" "$model_path" "$enable_thinking" "$dataset"
     done
 
     echo ""
-    echo "Monitor: tail -f logs/single_turn/${LIMIT_PREFIX}${dataset}/*/shell.log"
+    echo "Monitor: tail -f logs/single_turn/${LIMIT_PREFIX}${dataset}/{qwen25-coder-3b,qwen25-coder-7b,sql-r1-7b,qwen3-4b}/shell.log"
     echo "Waiting for ${dataset} experiments to complete..."
     wait
-    echo "${dataset} qwen family sweep completed!"
+    echo "${dataset} 4-GPU sweep completed!"
 done
 
 echo ""
-echo "All dataset sweeps completed!"
+echo "All 4-GPU dataset sweeps completed!"

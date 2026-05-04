@@ -14,6 +14,8 @@ import os
 import json
 import csv
 import pickle
+import hashlib
+import sys
 from typing import List, Dict, Any, Optional
 
 from utils.parser.llm import extract_sql_from_response
@@ -22,10 +24,244 @@ from utils.eval.sql_execution import (
     execute_sqls_parallel,
     print_all_metrics,
     get_metrics_for_mode,
+    compare_results,
     DEFAULT_NUM_WORKERS,
     DEFAULT_TIMEOUT,
 )
 from memory.pool import Pool
+
+csv.field_size_limit(sys.maxsize)
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() not in {"0", "false", "no", "off", ""}
+
+
+def _get_gold_cache_root() -> str:
+    return os.environ.get("TTS2_GT_EXEC_CACHE_DIR", os.path.join("eval_tmp", "gold_exec_cache"))
+
+
+def _gold_cache_manifest(
+    dataset: str,
+    db_files: List[str],
+    gold_sqls: List[str],
+    timeout: int,
+) -> Dict[str, Any]:
+    items = []
+    for db_file, sql in zip(db_files, gold_sqls):
+        abs_db_file = os.path.abspath(db_file)
+        try:
+            stat = os.stat(abs_db_file)
+            db_stat = {
+                "mtime_ns": stat.st_mtime_ns,
+                "size": stat.st_size,
+            }
+        except OSError:
+            db_stat = {
+                "mtime_ns": None,
+                "size": None,
+            }
+        items.append({
+            "db_file": abs_db_file,
+            "sql": sql,
+            **db_stat,
+        })
+
+    return {
+        "version": 1,
+        "dataset": dataset,
+        "timeout": timeout,
+        "items": items,
+    }
+
+
+def _gold_cache_paths(
+    dataset: str,
+    db_files: List[str],
+    gold_sqls: List[str],
+    timeout: int,
+):
+    manifest = _gold_cache_manifest(dataset, db_files, gold_sqls, timeout)
+    manifest_blob = json.dumps(manifest, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    cache_key = hashlib.sha256(manifest_blob).hexdigest()
+    cache_root = _get_gold_cache_root()
+    safe_dataset = dataset.replace("/", "_")
+    cache_file = os.path.join(cache_root, f"{safe_dataset}_{cache_key}.json")
+    lock_file = os.path.join(cache_root, f"{safe_dataset}_{cache_key}.lock")
+    return cache_file, lock_file, cache_key, manifest
+
+
+def _json_safe_value(value: Any):
+    if isinstance(value, bytes):
+        return {"__bytes_hex__": value.hex()}
+    if isinstance(value, tuple):
+        return [_json_safe_value(item) for item in value]
+    if isinstance(value, list):
+        return [_json_safe_value(item) for item in value]
+    return value
+
+
+def _restore_json_safe_value(value: Any):
+    if isinstance(value, dict) and set(value.keys()) == {"__bytes_hex__"}:
+        try:
+            return bytes.fromhex(value["__bytes_hex__"])
+        except ValueError:
+            return value
+    if isinstance(value, list):
+        return [_restore_json_safe_value(item) for item in value]
+    return value
+
+
+def _serialize_query_result(query_result: Any):
+    if isinstance(query_result, frozenset):
+        return [
+            _json_safe_value(list(row) if isinstance(row, tuple) else row)
+            for row in sorted(query_result, key=repr)
+        ]
+    if isinstance(query_result, tuple):
+        return _json_safe_value(list(query_result))
+    if isinstance(query_result, list):
+        return [
+            _json_safe_value(list(row) if isinstance(row, tuple) else row)
+            for row in query_result
+        ]
+    return _json_safe_value(query_result)
+
+
+def _restore_query_result(query_result: Any):
+    query_result = _restore_json_safe_value(query_result)
+    if isinstance(query_result, list):
+        try:
+            return frozenset(
+                tuple(row) if isinstance(row, list) else row
+                for row in query_result
+            )
+        except (TypeError, ValueError):
+            return query_result
+    return query_result
+
+
+def _serialize_gold_results(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    serialized = []
+    for result in results:
+        item = dict(result)
+        item["query_result"] = _serialize_query_result(item.get("query_result"))
+        serialized.append(item)
+    return serialized
+
+
+def _restore_gold_results(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    restored = []
+    for result in results:
+        item = dict(result)
+        item["query_result"] = _restore_query_result(item.get("query_result"))
+        restored.append(item)
+    return restored
+
+
+def _read_gold_exec_cache(cache_file: str, cache_key: str, expected_count: int):
+    if not os.path.exists(cache_file):
+        return None
+    try:
+        with open(cache_file, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+    except Exception:
+        return None
+
+    if payload.get("cache_key") != cache_key:
+        return None
+
+    results = payload.get("results")
+    if not isinstance(results, list) or len(results) != expected_count:
+        return None
+
+    return _restore_gold_results(results)
+
+
+def _write_gold_exec_cache(
+    cache_file: str,
+    cache_key: str,
+    manifest: Dict[str, Any],
+    results: List[Dict[str, Any]],
+):
+    payload = {
+        "cache_key": cache_key,
+        "manifest": manifest,
+        "results": _serialize_gold_results(results),
+    }
+    tmp_file = f"{cache_file}.tmp.{os.getpid()}"
+    with open(tmp_file, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False)
+    os.replace(tmp_file, cache_file)
+
+
+def _acquire_cache_lock(lock_file: str):
+    lock_fh = open(lock_file, "w")
+    try:
+        import fcntl
+        fcntl.flock(lock_fh, fcntl.LOCK_EX)
+    except Exception:
+        pass
+    return lock_fh
+
+
+def _release_cache_lock(lock_fh):
+    try:
+        import fcntl
+        fcntl.flock(lock_fh, fcntl.LOCK_UN)
+    except Exception:
+        pass
+    lock_fh.close()
+
+
+def load_or_execute_gold_results(
+    dataset: str,
+    db_files: List[str],
+    gold_sqls: List[str],
+    num_workers: int = DEFAULT_NUM_WORKERS,
+    timeout: int = DEFAULT_TIMEOUT,
+    logger: Optional[Any] = None,
+) -> List[Dict[str, Any]]:
+    """Load cached gold SQL execution results or execute and cache them once."""
+    if _env_flag("TTS2_DISABLE_GT_EXEC_CACHE", default=False):
+        if logger:
+            logger.info("[GT Cache] Disabled; executing gold SQLs")
+        return execute_sqls_parallel(db_files, gold_sqls, num_workers, timeout)
+
+    cache_file, lock_file, cache_key, manifest = _gold_cache_paths(
+        dataset=dataset,
+        db_files=db_files,
+        gold_sqls=gold_sqls,
+        timeout=timeout,
+    )
+    os.makedirs(os.path.dirname(cache_file), exist_ok=True)
+
+    cached = _read_gold_exec_cache(cache_file, cache_key, len(gold_sqls))
+    if cached is not None:
+        if logger:
+            logger.info(f"[GT Cache] Loaded cached gold SQL results: {cache_file}")
+        return cached
+
+    lock_fh = _acquire_cache_lock(lock_file)
+    try:
+        cached = _read_gold_exec_cache(cache_file, cache_key, len(gold_sqls))
+        if cached is not None:
+            if logger:
+                logger.info(f"[GT Cache] Loaded cached gold SQL results after lock wait: {cache_file}")
+            return cached
+
+        if logger:
+            logger.info(f"[GT Cache] Miss; executing {len(gold_sqls)} gold SQLs")
+        results = execute_sqls_parallel(db_files, gold_sqls, num_workers, timeout)
+        _write_gold_exec_cache(cache_file, cache_key, manifest, results)
+        if logger:
+            logger.info(f"[GT Cache] Saved gold SQL results: {cache_file}")
+        return results
+    finally:
+        _release_cache_lock(lock_fh)
 
 
 def build_eval_k_values(max_k: int) -> List[int]:
@@ -335,6 +571,8 @@ def run_grid_eval(
             K_values=eval_K_values,
             logger=logger,
             limit=args.limit,
+            num_workers=args.num_workers,
+            problem_csv_dir=getattr(args, 'problem_csv_dir', None),
         )
 
     logger.section("COMPLETED")
@@ -458,10 +696,13 @@ def _load_pred_data(pred_file: str, limit: Optional[int]):
     pred_sql_key = "pred_sqls" if pred_results and "pred_sqls" in pred_results[0] else "responses"
     pred_sqls_list = [res.get(pred_sql_key, []) for res in pred_results]
 
-    # Extract cached exec_infos if available
+    # Extract cached exec_infos if available. Keep the raw list for CSV export
+    # even when it is not strong enough to skip evaluator re-execution.
+    raw_exec_infos_list = None
     exec_infos_list = None
     if pred_results and "exec_infos" in pred_results[0]:
-        exec_infos_list = [res.get("exec_infos", []) for res in pred_results]
+        raw_exec_infos_list = [res.get("exec_infos", []) for res in pred_results]
+        exec_infos_list = raw_exec_infos_list
         has_valid_cache = any(
             infos and any(info.get('result') is not None for info in infos)
             for infos in exec_infos_list
@@ -469,7 +710,509 @@ def _load_pred_data(pred_file: str, limit: Optional[int]):
         if not has_valid_cache:
             exec_infos_list = None
 
-    return pred_sqls_list, exec_infos_list
+    questions = [res.get("question", "") for res in pred_results]
+    return pred_sqls_list, exec_infos_list, raw_exec_infos_list, questions
+
+
+def _csv_json(value: Any) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    except TypeError:
+        return json.dumps(str(value), ensure_ascii=False)
+
+
+def _numeric_or_none(value: Any) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return value
+    return None
+
+
+def _first_numeric(mapping: Dict[str, Any], keys: List[str]) -> Optional[float]:
+    for key in keys:
+        value = _numeric_or_none(mapping.get(key))
+        if value is not None:
+            return value
+    return None
+
+
+def _format_exec_payload(
+    raw_exec_info: Optional[Dict[str, Any]] = None,
+    eval_exec_result: Optional[Dict[str, Any]] = None,
+) -> str:
+    payload: Dict[str, Any] = {}
+    if raw_exec_info:
+        for key in (
+            "syntax_valid",
+            "has_result",
+            "timeout",
+            "num_rows",
+            "row_count",
+            "error_msg",
+            "error_message",
+        ):
+            if key in raw_exec_info:
+                payload[key] = raw_exec_info.get(key)
+        if raw_exec_info.get("result_hash") is not None:
+            payload["result_hash"] = raw_exec_info.get("result_hash")
+        result = raw_exec_info.get("result")
+        if result is None and eval_exec_result:
+            result = eval_exec_result.get("query_result")
+        payload["result"] = _serialize_query_result(result)
+    elif eval_exec_result:
+        payload["valid"] = bool(eval_exec_result.get("valid"))
+        payload["result"] = _serialize_query_result(eval_exec_result.get("query_result"))
+
+    return _csv_json(payload)
+
+
+def _get_eval_exec_result(payload: Optional[Dict[str, Any]], q_idx: int, cand_idx: Optional[int]):
+    if payload is None or cand_idx is None:
+        return None
+    per_question = payload.get("results", {}).get("per_question_exec_results", [])
+    if q_idx >= len(per_question) or cand_idx >= len(per_question[q_idx]):
+        return None
+    return per_question[q_idx][cand_idx]
+
+
+def _get_raw_exec_info(payload: Optional[Dict[str, Any]], q_idx: int, cand_idx: Optional[int]):
+    if payload is None or cand_idx is None:
+        return None
+    exec_infos = payload.get("raw_exec_infos_list")
+    if not exec_infos or q_idx >= len(exec_infos) or cand_idx >= len(exec_infos[q_idx]):
+        return None
+    return exec_infos[q_idx][cand_idx]
+
+
+def _get_correct(payload: Optional[Dict[str, Any]], q_idx: int, cand_idx: Optional[int], mode: str = "strict") -> bool:
+    if payload is None or cand_idx is None:
+        return False
+    correctness = payload.get("results", {}).get("per_question_correctness_by_mode", {}).get(mode, [])
+    if q_idx >= len(correctness) or cand_idx >= len(correctness[q_idx]):
+        return False
+    return bool(correctness[q_idx][cand_idx])
+
+
+def _select_greedy(payload: Optional[Dict[str, Any]], q_idx: int) -> Dict[str, Any]:
+    if payload is None:
+        return {"index": None, "pred": "", "correct": False, "exec_result": ""}
+    sqls = payload.get("pred_sqls_list", [])
+    sqls_q = sqls[q_idx] if q_idx < len(sqls) else []
+    cand_idx = 0 if sqls_q else None
+    return {
+        "index": cand_idx,
+        "pred": sqls_q[0] if cand_idx is not None else "",
+        "correct": _get_correct(payload, q_idx, cand_idx, mode="strict"),
+        "exec_result": _format_exec_payload(
+            _get_raw_exec_info(payload, q_idx, cand_idx),
+            _get_eval_exec_result(payload, q_idx, cand_idx),
+        ),
+    }
+
+
+def _select_majority(payload: Optional[Dict[str, Any]], q_idx: int, K: int) -> Dict[str, Any]:
+    if payload is None:
+        return {"index": None, "pred": "", "correct": False, "exec_result": ""}
+
+    results = payload.get("results", {})
+    per_question_exec = results.get("per_question_exec_results", [])
+    if q_idx >= len(per_question_exec):
+        return {"index": None, "pred": "", "correct": False, "exec_result": ""}
+
+    exec_results_q = per_question_exec[q_idx][:K]
+    groups: List[Dict[str, Any]] = []
+    for cand_idx, exec_result in enumerate(exec_results_q):
+        if not exec_result.get("valid"):
+            continue
+        query_result = exec_result.get("query_result")
+        matched = None
+        for group in groups:
+            if compare_results(query_result, group["result"], permute_columns=False):
+                matched = group
+                break
+        if matched is None:
+            groups.append({
+                "votes": 1,
+                "index": cand_idx,
+                "result": query_result,
+            })
+        else:
+            matched["votes"] += 1
+
+    if not groups:
+        return {"index": None, "pred": "", "correct": False, "exec_result": ""}
+
+    best = max(groups, key=lambda item: item["votes"])
+    best_idx = best["index"]
+    gold_exec_results = results.get("gold_exec_results", [])
+    gold_result = (
+        gold_exec_results[q_idx].get("query_result")
+        if q_idx < len(gold_exec_results) and gold_exec_results[q_idx].get("valid")
+        else None
+    )
+    correct = (
+        gold_result is not None
+        and compare_results(best["result"], gold_result, permute_columns=False)
+    )
+
+    sqls = payload.get("pred_sqls_list", [])
+    sqls_q = sqls[q_idx] if q_idx < len(sqls) else []
+    return {
+        "index": best_idx,
+        "pred": sqls_q[best_idx] if best_idx < len(sqls_q) else "",
+        "correct": bool(correct),
+        "exec_result": _format_exec_payload(
+            _get_raw_exec_info(payload, q_idx, best_idx),
+            _get_eval_exec_result(payload, q_idx, best_idx),
+        ),
+    }
+
+
+def _select_first_correct(payload: Optional[Dict[str, Any]], q_idx: int, K: int) -> Dict[str, Any]:
+    """Select the first strict-correct candidate inside top-K for oracle pass@K inspection."""
+    if payload is None:
+        return {"index": "", "pred": "", "correct": False}
+
+    sqls = payload.get("pred_sqls_list", [])
+    sqls_q = sqls[q_idx] if q_idx < len(sqls) else []
+    for cand_idx, pred in enumerate(sqls_q[:K]):
+        if _get_correct(payload, q_idx, cand_idx, mode="strict"):
+            return {
+                "index": cand_idx,
+                "pred": pred,
+                "correct": True,
+            }
+
+    return {"index": "", "pred": "", "correct": False}
+
+
+def _exp_dir_for_m(base_dir: str, M_values: List[int], M: int) -> str:
+    return base_dir if len(M_values) == 1 else os.path.join(base_dir, f"M{M}")
+
+
+def _resolve_pred_config(
+    base_dir: str,
+    dataset: str,
+    M_values: List[int],
+    preferred_M: int,
+    preferred_T: int,
+) -> Optional[Dict[str, Any]]:
+    m_candidates = []
+    for m_value in [preferred_M] + list(M_values):
+        if m_value in M_values and m_value not in m_candidates:
+            m_candidates.append(m_value)
+
+    t_candidates = list(range(max(1, preferred_T), 0, -1))
+    for M in m_candidates:
+        exp_dir = _exp_dir_for_m(base_dir, M_values, M)
+        for t in t_candidates:
+            pred_file = os.path.join(exp_dir, f"{dataset}_T{t}_results.json")
+            if os.path.exists(pred_file):
+                return {
+                    "M": M,
+                    "T": t,
+                    "pred_file": pred_file,
+                    "exp_dir": exp_dir,
+                }
+    return None
+
+
+def _evaluate_payload(
+    config: Optional[Dict[str, Any]],
+    *,
+    db_files: List[str],
+    gold_sqls: List[str],
+    K: int,
+    num_workers: int,
+    cached_gold_results: List[Dict[str, Any]],
+    limit: Optional[int],
+) -> Optional[Dict[str, Any]]:
+    if not config:
+        return None
+
+    pred_sqls_list, exec_infos_list, raw_exec_infos_list, questions = _load_pred_data(
+        config["pred_file"],
+        limit,
+    )
+    results = run_all_metrics(
+        db_files=db_files,
+        pred_sqls_list=pred_sqls_list,
+        gold_sqls=gold_sqls,
+        sampling_num=K,
+        num_cpus=num_workers,
+        timeout=DEFAULT_TIMEOUT,
+        cached_exec_results=exec_infos_list,
+        cached_gold_results=cached_gold_results,
+    )
+    payload = dict(config)
+    payload.update({
+        "K": K,
+        "pred_sqls_list": pred_sqls_list,
+        "raw_exec_infos_list": raw_exec_infos_list,
+        "questions": questions,
+        "results": results,
+    })
+    return payload
+
+
+def _load_checkpoint_problems(
+    base_dir: str,
+    M_values: List[int],
+    M: int,
+    T_value: int,
+) -> List[Any]:
+    exp_dir = _exp_dir_for_m(base_dir, M_values, M)
+    checkpoint_dir = os.path.join(exp_dir, "checkpoints")
+    target_iter = max(0, T_value - 1)
+    for iteration in range(target_iter, -1, -1):
+        checkpoint_file = os.path.join(checkpoint_dir, f"problems_iter_{iteration}.pkl")
+        if os.path.exists(checkpoint_file):
+            with open(checkpoint_file, "rb") as f:
+                return pickle.load(f)
+    return []
+
+
+def _token_totals_for_problem(problem: Any, T_value: int) -> Dict[str, Any]:
+    pool = getattr(problem, "pool", None)
+    if pool is None:
+        return {"input_tokens": "", "output_tokens": ""}
+
+    try:
+        candidates = pool.get_by_iter_leq(max(0, T_value - 1), valid_only=False)
+    except Exception:
+        candidates = list(getattr(pool, "candidates", []) or [])
+
+    input_tokens = 0.0
+    output_tokens = 0.0
+    saw_input = False
+    saw_output = False
+    seen_input_requests = set()
+
+    for cand in candidates:
+        meta = getattr(cand, "llm_metadata", None) or {}
+        input_count = _first_numeric(
+            meta,
+            ["input_token_count", "prompt_token_count", "infill_token_count"],
+        )
+        if input_count is not None:
+            request_key = meta.get("request_id")
+            if request_key is None:
+                request_key = (
+                    meta.get("iteration"),
+                    meta.get("phase"),
+                    meta.get("prompt_idx"),
+                    meta.get("group_idx"),
+                )
+            if request_key not in seen_input_requests:
+                input_tokens += input_count
+                saw_input = True
+                seen_input_requests.add(request_key)
+
+        output_count = _first_numeric(
+            meta,
+            ["output_token_count", "completion_token_count"],
+        )
+        if output_count is not None:
+            output_tokens += output_count
+            saw_output = True
+
+    return {
+        "input_tokens": int(input_tokens) if saw_input and input_tokens.is_integer() else (input_tokens if saw_input else ""),
+        "output_tokens": int(output_tokens) if saw_output and output_tokens.is_integer() else (output_tokens if saw_output else ""),
+    }
+
+
+def _token_totals_by_problem(
+    base_dir: str,
+    M_values: List[int],
+    payload: Optional[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    if payload is None:
+        return []
+    problems = _load_checkpoint_problems(
+        base_dir=base_dir,
+        M_values=M_values,
+        M=payload["M"],
+        T_value=payload["T"],
+    )
+    return [_token_totals_for_problem(problem, payload["T"]) for problem in problems]
+
+
+def _write_requested_problem_csv(
+    output_files: List[str],
+    *,
+    dataset: str,
+    base_dir: str,
+    M_values: List[int],
+    target_payload: Optional[Dict[str, Any]],
+    t1_payload: Optional[Dict[str, Any]],
+    gold_sqls: List[str],
+    cached_gold_results: List[Dict[str, Any]],
+    logger: Optional[Any] = None,
+):
+    """Write the requested per-problem sidecar CSV."""
+    if target_payload is None and t1_payload is None:
+        return
+
+    target_tokens = _token_totals_by_problem(base_dir, M_values, target_payload)
+    t1_tokens = _token_totals_by_problem(base_dir, M_values, t1_payload)
+
+    questions = []
+    if target_payload:
+        questions = target_payload.get("questions", [])
+    if not questions and t1_payload:
+        questions = t1_payload.get("questions", [])
+
+    num_q = max(
+        len(gold_sqls),
+        len(questions),
+        target_payload.get("results", {}).get("num_questions", 0) if target_payload else 0,
+        t1_payload.get("results", {}).get("num_questions", 0) if t1_payload else 0,
+    )
+
+    rows = []
+    for q_idx in range(num_q):
+        target_greedy = _select_greedy(target_payload, q_idx)
+        target_oracle = (
+            _select_first_correct(target_payload, q_idx, target_payload["K"])
+            if target_payload else {"index": "", "pred": "", "correct": False}
+        )
+        t1_greedy = _select_greedy(t1_payload, q_idx)
+        t1_maj = _select_majority(t1_payload, q_idx, t1_payload["K"]) if t1_payload else {
+            "pred": "",
+            "correct": False,
+        }
+
+        target_tok = target_tokens[q_idx] if q_idx < len(target_tokens) else {}
+        t1_tok = t1_tokens[q_idx] if q_idx < len(t1_tokens) else {}
+
+        rows.append({
+            "problem_idx": q_idx,
+            "problem": questions[q_idx] if q_idx < len(questions) else "",
+            "gt": gold_sqls[q_idx] if q_idx < len(gold_sqls) else "",
+            "greedy_correct": target_greedy["correct"],
+            "greedy_pred": target_greedy["pred"],
+            "oracle_pass_correct": target_oracle["correct"],
+            "oracle_pass_first_correct_idx": target_oracle["index"],
+            "oracle_pass_first_correct_pred": target_oracle["pred"],
+            "t1_maj_correct": t1_maj["correct"],
+            "t1_maj_pred": t1_maj["pred"],
+            "t1_greedy_correct": t1_greedy["correct"],
+            "t1_greedy_pred": t1_greedy["pred"],
+            "input_tokens": target_tok.get("input_tokens", ""),
+            "output_tokens": target_tok.get("output_tokens", ""),
+            "t1_input_tokens": t1_tok.get("input_tokens", ""),
+            "t1_output_tokens": t1_tok.get("output_tokens", ""),
+        })
+
+    deduped_files = []
+    for output_file in output_files:
+        if output_file and output_file not in deduped_files:
+            deduped_files.append(output_file)
+
+    fields = list(rows[0].keys()) if rows else []
+    for output_file in deduped_files:
+        os.makedirs(os.path.dirname(output_file), exist_ok=True)
+        with open(output_file, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(rows)
+        if logger:
+            logger.info(f"  Per-problem CSV: {output_file}")
+
+
+def _compact_existing_problem_csv(
+    source_file: str,
+    output_files: List[str],
+    logger: Optional[Any] = None,
+) -> bool:
+    """Rewrite an existing verbose per-problem CSV with the compact schema."""
+    if not source_file or not os.path.exists(source_file):
+        return False
+
+    field_map = [
+        ("problem_idx", "problem_idx"),
+        ("problem", "problem"),
+        ("gt", "gt"),
+        ("t3_m4_kmax_greedy_correct", "greedy_correct"),
+        ("t3_m4_kmax_greedy_pred", "greedy_pred"),
+        ("t1_maj16_correct", "t1_maj_correct"),
+        ("t1_maj16_pred", "t1_maj_pred"),
+        ("t1_greedy_correct", "t1_greedy_correct"),
+        ("t1_greedy_pred", "t1_greedy_pred"),
+        ("input_tokens", "input_tokens"),
+        ("output_tokens", "output_tokens"),
+        ("t1_input_tokens", "t1_input_tokens"),
+        ("t1_output_tokens", "t1_output_tokens"),
+    ]
+
+    with open(source_file, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        rows = [
+            {dst: row.get(src, "") for src, dst in field_map}
+            for row in reader
+        ]
+
+    deduped_files = []
+    for output_file in output_files:
+        if output_file and output_file not in deduped_files:
+            deduped_files.append(output_file)
+
+    fields = [dst for _src, dst in field_map]
+    for output_file in deduped_files:
+        os.makedirs(os.path.dirname(output_file), exist_ok=True)
+        with open(output_file, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(rows)
+        if logger:
+            logger.info(f"  Per-problem CSV: {output_file}")
+
+    if logger:
+        logger.info(f"  Compacted from: {source_file}")
+    return True
+
+
+def _compact_existing_problem_csv_only(
+    *,
+    base_dir: str,
+    dataset: str,
+    M_values: List[int],
+    T: int,
+    K_values: List[int],
+    problem_csv_dir: Optional[str],
+    logger: Optional[Any] = None,
+) -> bool:
+    target_K = max(K_values) if K_values else 16
+    preferred_target_M = 4 if 4 in M_values else M_values[-1]
+    preferred_target_T = 3 if T >= 3 else T
+    exp_dir = _exp_dir_for_m(base_dir, M_values, preferred_target_M)
+    old_filename = (
+        f"{dataset}_T{preferred_target_T}_M{preferred_target_M}_"
+        f"K{target_K}_problems.csv"
+    )
+
+    source_candidates = [
+        os.path.join(exp_dir, old_filename),
+        os.path.join(base_dir, old_filename),
+    ]
+    if problem_csv_dir:
+        source_candidates.append(os.path.join(problem_csv_dir, old_filename))
+
+    source_file = next((path for path in source_candidates if os.path.exists(path)), "")
+    if not source_file:
+        if logger:
+            logger.warning(f"  CSV-only compact skipped: no existing {old_filename}")
+        return False
+
+    output_files = [
+        os.path.join(exp_dir, "problems.csv"),
+        os.path.join(base_dir, "problems.csv"),
+    ]
+    if problem_csv_dir:
+        output_files.append(os.path.join(problem_csv_dir, "problems.csv"))
+    return _compact_existing_problem_csv(source_file, output_files, logger=logger)
 
 
 def run_grid_search_evaluation(
@@ -483,6 +1226,7 @@ def run_grid_search_evaluation(
     logger: Optional[Any] = None,
     limit: Optional[int] = None,
     num_workers: int = DEFAULT_NUM_WORKERS,
+    problem_csv_dir: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     Run grid search evaluation on all checkpoints.
@@ -509,9 +1253,21 @@ def run_grid_search_evaluation(
 
     metric_ks = sorted(set(K_values), reverse=True)
 
-    # Phase 1: Load gold data and execute gold SQLs ONCE
+    if _env_flag("TTS2_PROBLEM_CSV_ONLY", default=False):
+        _compact_existing_problem_csv_only(
+            base_dir=base_dir,
+            dataset=dataset,
+            M_values=M_values,
+            T=T,
+            K_values=K_values,
+            problem_csv_dir=problem_csv_dir,
+            logger=logger,
+        )
+        return []
+
+    # Phase 1: Load gold data and preload gold SQL execution results.
     if logger:
-        logger.info("Phase 1: Loading gold data and executing gold SQLs...")
+        logger.info("Phase 1: Loading gold data and preloading gold SQL execution results...")
 
     db_files, gold_sqls, gold_file, db_path = _load_gold_data(
         dataset, data_dir, database_path, limit
@@ -520,11 +1276,18 @@ def run_grid_search_evaluation(
     if logger:
         logger.info(f"  Loaded {len(gold_sqls)} gold samples")
 
-    cached_gold_results = execute_sqls_parallel(db_files, gold_sqls, num_workers, DEFAULT_TIMEOUT)
+    cached_gold_results = load_or_execute_gold_results(
+        dataset=dataset,
+        db_files=db_files,
+        gold_sqls=gold_sqls,
+        num_workers=num_workers,
+        timeout=DEFAULT_TIMEOUT,
+        logger=logger,
+    )
 
     if logger:
         valid_count = sum(1 for r in cached_gold_results if r.get('valid'))
-        logger.info(f"  Executed gold SQLs: {valid_count}/{len(gold_sqls)} valid")
+        logger.info(f"  Gold SQL results ready: {valid_count}/{len(gold_sqls)} valid")
 
     # Phase 2: Extract all iterations from checkpoints
     if logger:
@@ -591,7 +1354,7 @@ def run_grid_search_evaluation(
             if not os.path.exists(pred_file):
                 continue
 
-            pred_sqls_list, exec_infos_list = _load_pred_data(pred_file, limit)
+            pred_sqls_list, exec_infos_list, _raw_exec_infos_list, questions = _load_pred_data(pred_file, limit)
 
             for K in K_values:
                 try:
@@ -605,6 +1368,8 @@ def run_grid_search_evaluation(
                         cached_exec_results=exec_infos_list,
                         cached_gold_results=cached_gold_results,
                     )
+
+                    num_q = results.get('num_questions', len(questions))
 
                     for mode_name in ['strict', 'permute']:
                         mode_metrics = get_metrics_for_mode(results, mode_name)
@@ -631,14 +1396,32 @@ def run_grid_search_evaluation(
                         strict_pass_k = strict_metrics.get(f'pass_at_{K}', 'N/A')
                         permute_greedy = permute_metrics.get('greedy', 'N/A')
                         permute_pass_k = permute_metrics.get(f'pass_at_{K}', 'N/A')
+
+                        # Correct counts
+                        strict_greedy_n = int(strict_greedy * num_q) if isinstance(strict_greedy, float) else 0
+                        permute_greedy_n = int(permute_greedy * num_q) if isinstance(permute_greedy, float) else 0
+                        strict_pass_n = int(strict_pass_k * num_q) if isinstance(strict_pass_k, float) else 0
+                        permute_pass_n = int(permute_pass_k * num_q) if isinstance(permute_pass_k, float) else 0
+
+                        # maj@K correct count
+                        strict_maj_key = f'major_voting_{K}'
+                        permute_maj_key = f'major_voting_{K}'
+                        strict_maj = strict_metrics.get(strict_maj_key, 'N/A')
+                        permute_maj = permute_metrics.get(permute_maj_key, 'N/A')
+                        strict_maj_n = int(strict_maj * num_q) if isinstance(strict_maj, float) else 0
+                        permute_maj_n = int(permute_maj * num_q) if isinstance(permute_maj, float) else 0
+
                         strict_greedy_str = f"{strict_greedy:.4f}" if isinstance(strict_greedy, float) else str(strict_greedy)
-                        strict_pass_k_str = f"{strict_pass_k:.4f}" if isinstance(strict_pass_k, float) else str(strict_pass_k)
+                        strict_pass_str = f"{strict_pass_k:.4f}" if isinstance(strict_pass_k, float) else str(strict_pass_k)
+                        strict_maj_str = f"{strict_maj:.4f}" if isinstance(strict_maj, float) else str(strict_maj)
                         permute_greedy_str = f"{permute_greedy:.4f}" if isinstance(permute_greedy, float) else str(permute_greedy)
-                        permute_pass_k_str = f"{permute_pass_k:.4f}" if isinstance(permute_pass_k, float) else str(permute_pass_k)
+                        permute_pass_str = f"{permute_pass_k:.4f}" if isinstance(permute_pass_k, float) else str(permute_pass_k)
+                        permute_maj_str = f"{permute_maj:.4f}" if isinstance(permute_maj, float) else str(permute_maj)
+
                         logger.info(
                             f"  T={t}, M={M}, K={K}: "
-                            f"strict(greedy={strict_greedy_str}, pass@{K}={strict_pass_k_str}) | "
-                            f"permute(greedy={permute_greedy_str}, pass@{K}={permute_pass_k_str})"
+                            f"strict(greedy={strict_greedy_str}({strict_greedy_n}), maj@{K}={strict_maj_str}({strict_maj_n}), pass@{K}={strict_pass_str}({strict_pass_n})) | "
+                            f"permute(greedy={permute_greedy_str}({permute_greedy_n}), maj@{K}={permute_maj_str}({permute_maj_n}), pass@{K}={permute_pass_str}({permute_pass_n}))"
                         )
 
                 except Exception as e:
@@ -654,6 +1437,70 @@ def run_grid_search_evaluation(
                         all_results_by_mode[mode_name].append(failed_result)
                     if logger:
                         logger.warning(f"  T={t}, M={M}, K={K}: Failed - {e}")
+
+    target_K = max(K_values) if K_values else 16
+    t1_K = 16 if 16 in K_values else target_K
+    preferred_target_M = 4 if 4 in M_values else M_values[-1]
+    preferred_target_T = 3 if T >= 3 else T
+
+    target_config = _resolve_pred_config(
+        base_dir=base_dir,
+        dataset=dataset,
+        M_values=M_values,
+        preferred_M=preferred_target_M,
+        preferred_T=preferred_target_T,
+    )
+    t1_config = _resolve_pred_config(
+        base_dir=base_dir,
+        dataset=dataset,
+        M_values=M_values,
+        preferred_M=M_values[0],
+        preferred_T=1,
+    )
+
+    try:
+        target_payload = _evaluate_payload(
+            target_config,
+            db_files=db_files,
+            gold_sqls=gold_sqls,
+            K=target_K,
+            num_workers=num_workers,
+            cached_gold_results=cached_gold_results,
+            limit=limit,
+        )
+        t1_payload = _evaluate_payload(
+            t1_config,
+            db_files=db_files,
+            gold_sqls=gold_sqls,
+            K=t1_K,
+            num_workers=num_workers,
+            cached_gold_results=cached_gold_results,
+            limit=limit,
+        )
+
+        filename_source = target_payload or t1_payload
+        if filename_source:
+            csv_filename = "problems.csv"
+            csv_outputs = [
+                os.path.join(filename_source["exp_dir"], csv_filename),
+                os.path.join(base_dir, csv_filename),
+            ]
+            if problem_csv_dir:
+                csv_outputs.append(os.path.join(problem_csv_dir, csv_filename))
+            _write_requested_problem_csv(
+                csv_outputs,
+                dataset=dataset,
+                base_dir=base_dir,
+                M_values=M_values,
+                target_payload=target_payload,
+                t1_payload=t1_payload,
+                gold_sqls=gold_sqls,
+                cached_gold_results=cached_gold_results,
+                logger=logger,
+            )
+    except Exception as exc:
+        if logger:
+            logger.warning(f"  Per-problem CSV failed: {exc}")
 
     for mode_name, mode_results in all_results_by_mode.items():
         mode_results.sort(key=lambda x: (x['M'], x['T'], x['K']))

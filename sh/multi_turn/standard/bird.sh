@@ -38,6 +38,7 @@ fi
 # Get limit argument
 LIMIT_ARG=$(get_limit_arg)
 RESUME_ARG=$(get_resume_arg)
+EVAL_ONLY_ARG=$(get_eval_only_arg)
 DEBUG_ARG=$(get_debug_arg)
 LOG_SUFFIX_ARG=$(get_log_suffix_arg)
 ENABLE_THINKING_ARG=$(get_enable_thinking_arg)
@@ -64,6 +65,12 @@ if [ -n "$SHARD_ID" ] && [ -n "$NUM_SHARDS" ]; then
 fi
 if [ "$INFERENCE_ONLY" = "1" ]; then
     SHARD_ARGS="$SHARD_ARGS --inference-only"
+fi
+if [ "$EVAL_ONLY" = "1" ]; then
+    SHARD_ARGS="$SHARD_ARGS $EVAL_ONLY_ARG"
+fi
+if [ -n "$NUM_WORKERS" ] && [ "$NUM_WORKERS" -gt 0 ] 2>/dev/null; then
+    SHARD_ARGS="$SHARD_ARGS --num-workers $NUM_WORKERS"
 fi
 if [ -n "$CHUNK_SIZE" ] && [ "$CHUNK_SIZE" -gt 0 ] 2>/dev/null; then
     SHARD_ARGS="$SHARD_ARGS --chunk-size $CHUNK_SIZE"

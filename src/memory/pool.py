@@ -383,7 +383,7 @@ class Pool:
         if not base:
             return []
 
-        base.sort(key=lambda c: c.utility, reverse=True)
+        base.sort(key=lambda c: (c.utility, c.created_iter), reverse=True)
         return base[:k]
 
 

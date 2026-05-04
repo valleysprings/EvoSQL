@@ -27,6 +27,9 @@ _tts2_auto_rlaunch_from_common() {
     shift || true
 
     if [ "${BAKA_RLAUNCH_JOB:-0}" = "1" ]; then
+        # shellcheck disable=SC1091
+        source "${_TTS2_PROJECT_ROOT}/sh/aux/launcher_common.sh"
+        ensure_8gpu_launcher "${caller_script:-${BASH_SOURCE[0]}}" "$@"
         return 0
     fi
     if [ -z "$caller_script" ] || [ "$caller_script" = "${BASH_SOURCE[0]}" ] || [ ! -f "$caller_script" ]; then

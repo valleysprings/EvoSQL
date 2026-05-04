@@ -18,9 +18,11 @@ except ImportError:  # pragma: no cover - dependency may be absent in lightweigh
 
 from utils.eval.sql_execution import eval_exec_match
 
-# Setup detailed reward logging
-REWARD_LOG_DIR = os.environ.get('REWARD_LOG_DIR', 'logs/reward_details')
-os.makedirs(REWARD_LOG_DIR, exist_ok=True)
+# Detailed reward logging is opt-in. Training summaries are emitted by VERL's
+# file logger, so avoid creating legacy reward-detail directories on import.
+REWARD_LOG_DIR = os.environ.get('REWARD_LOG_DIR')
+if REWARD_LOG_DIR:
+    os.makedirs(REWARD_LOG_DIR, exist_ok=True)
 
 # Global counter for sample tracking
 _sample_counter = 0
@@ -39,6 +41,9 @@ def log_reward_details(data: dict, log_dir: str = None):
     """Log detailed reward information to file."""
     if log_dir is None:
         log_dir = REWARD_LOG_DIR
+    if not log_dir:
+        return
+    os.makedirs(log_dir, exist_ok=True)
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     log_file = os.path.join(log_dir, f"reward_log_{timestamp}.jsonl")

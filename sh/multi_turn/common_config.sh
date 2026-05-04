@@ -27,6 +27,9 @@ _tts2_auto_rlaunch_from_common() {
     shift || true
 
     if [ "${BAKA_RLAUNCH_JOB:-0}" = "1" ]; then
+        # shellcheck disable=SC1091
+        source "${_TTS2_PROJECT_ROOT}/sh/aux/launcher_common.sh"
+        ensure_8gpu_launcher "${caller_script:-${BASH_SOURCE[0]}}" "$@"
         return 0
     fi
     if [ -z "$caller_script" ] || [ "$caller_script" = "${BASH_SOURCE[0]}" ] || [ ! -f "$caller_script" ]; then
@@ -82,13 +85,15 @@ VERSION=${VERSION:-co-evolve}
 # COMMON PARAMETERS
 # ============================================================
 # Set defaults only if not already set (allows scripts to override before sourcing)
-: ${LIMIT:=9}        # 样本数限制 (0 = full dataset)
+: ${LIMIT:=0}        # 样本数限制 (0 = full dataset)
 : ${K:=16}           # 候选数
 : ${DELAY:=0}          # 延迟启动秒数
 : ${RESUME:=0}        # 断点续跑 (1 = resume from checkpoint)
 : ${DEBUG:=0}          # 调试模式 (1 = enable debug)
-: ${EXP_T:=3}          # 实验轮数
-: ${EXP_M_LIST:="1,4"}  # M 值列表
+: ${EVAL_ONLY:=0}      # 只运行评估 (1 = skip inference/model loading)
+: ${NUM_WORKERS:=32}   # SQL execution workers
+: ${EXP_T:=1}          # 实验轮数
+: ${EXP_M_LIST:="1"}  # M 值列表
 : ${CHUNK_SIZE:=200}    # 分块大小
 : ${PROMPT_STYLE:=exec}  # Prompt 风格 (exec/no_exec, for self-evolve)
 : ${TEACHER_MODE:=env}   # Teacher mode for co-evolve experiments: env / gold
@@ -117,7 +122,7 @@ if [ -n "${CONDA_PREFIX:-}" ]; then
 fi
 
 # Export for child processes
-export VERSION LIMIT K DELAY RESUME DEBUG EXP_T EXP_M_LIST CHUNK_SIZE PROMPT_STYLE TEACHER_MODE
+export VERSION LIMIT K DELAY RESUME EVAL_ONLY NUM_WORKERS DEBUG EXP_T EXP_M_LIST CHUNK_SIZE PROMPT_STYLE TEACHER_MODE
 _tts2_export_if_set \
     TTS2_AUTO_RLAUNCH TTS2_LOCAL_DEBUG TTS2_RLAUNCH_FORWARD_ENV LOCAL_DEBUG RUN_FAMILY TP_SIZE DATASET LOG_SUFFIX ENABLE_THINKING \
     TRAIN_DATASET STAGE_DIR MODEL_GROUP MODEL_SELECTOR MODEL MODELS STEP GPU_GROUPS AUTO_MERGE \
@@ -201,6 +206,8 @@ print_config() {
     echo "Sample Limit: ${LIMIT} (0 = full dataset)"
     echo "K: ${K}"
     echo "Resume: ${RESUME} (1 = resume from checkpoint)"
+    echo "Eval Only: ${EVAL_ONLY} (1 = skip inference/model loading)"
+    echo "Num Workers: ${NUM_WORKERS}"
     if [ -n "$LIMIT_PREFIX" ]; then
         echo "Output Prefix: ${LIMIT_PREFIX}"
     fi
@@ -226,6 +233,15 @@ get_limit_arg() {
 get_resume_arg() {
     if [ "$RESUME" = "1" ] 2>/dev/null; then
         echo "--resume"
+    else
+        echo ""
+    fi
+}
+
+# Get EVAL_ONLY argument
+get_eval_only_arg() {
+    if [ "$EVAL_ONLY" = "1" ] 2>/dev/null; then
+        echo "--eval-only"
     else
         echo ""
     fi

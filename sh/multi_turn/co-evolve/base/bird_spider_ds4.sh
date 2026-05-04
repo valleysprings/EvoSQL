@@ -36,7 +36,7 @@ LOG_VERSION="${RUN_LABEL}"
 if [ -n "${DATASET}" ]; then
     DATASETS=("${DATASET}")
 else
-    DATASETS=("bird" "spider-dev")
+    DATASETS=("bird")
 fi
 
 echo "========================================================================"

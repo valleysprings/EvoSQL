@@ -9,6 +9,7 @@ outputs/
 results/
 wandb*/
 # sh/
+sh/4gpu_luancher.sh
 sh/8gpu_luancher.sh
 sh/test/
 sh/aux/

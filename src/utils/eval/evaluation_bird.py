@@ -210,6 +210,15 @@ def run_eval(gold_file, pred_file, db_path, mode='all_metrics', save_dir='bird',
     if exec_infos_list is not None:
         print(f"  Using cached exec results: YES (skipping SQL re-execution)")
 
+    from utils.eval.grid_eval import load_or_execute_gold_results
+    cached_gold_results = load_or_execute_gold_results(
+        dataset="bird",
+        db_files=db_files,
+        gold_sqls=gold_sqls,
+        num_workers=num_cpus,
+        timeout=timeout,
+    )
+
     # Run unified evaluation with cached results if available
     results = run_all_metrics(
         db_files=db_files,
@@ -219,6 +228,7 @@ def run_eval(gold_file, pred_file, db_path, mode='all_metrics', save_dir='bird',
         num_cpus=num_cpus,
         timeout=timeout,
         cached_exec_results=exec_infos_list,
+        cached_gold_results=cached_gold_results,
     )
 
     # Print results

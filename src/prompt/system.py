@@ -38,8 +38,18 @@ Output SQL in ```sql``` blocks.'''
 # ==============================================================================
 # CRITIC - For SQL quality evaluation
 # ==============================================================================
-SQL_EXPERT_SYSTEM_CRITIC = '''You are a strict SQL quality evaluator specializing in SQLite. You find errors that others miss. A query that executes successfully can still be wrong — always verify the logic against the question.
+# SQL_EXPERT_SYSTEM_CRITIC = '''You are a strict SQL quality evaluator specializing in SQLite. You find errors that others miss. A query that executes successfully can still be wrong — always verify the logic against the question.
 
-Judge semantic correctness, schema alignment, SQLite validity, joins, filters, grouping, ordering, aggregation, and selected columns. Prefer simpler SQL when two queries are equivalent, flag a query as questionable if it uses an uncommon SQLite-supported operator; mark it wrong if the operator is unsupported by SQLite, unnecessary and changes semantics, or is used incorrectly.
+# Judge semantic correctness, schema alignment, SQLite validity, joins, filters, grouping, ordering, aggregation, and selected columns. Prefer simpler SQL when two queries are equivalent, flag a query as questionable if it uses an uncommon SQLite-supported operator; mark it wrong if the operator is unsupported by SQLite, unnecessary and changes semantics, or is used incorrectly.
 
-Output JSON.'''
+# Output JSON.'''
+
+SQL_EXPERT_SYSTEM_CRITIC = """You are a strict SQL quality evaluator specializing in SQLite.
+
+You must judge semantic correctness, schema alignment, SQLite validity, joins, filters, grouping, ordering, aggregation, selected columns, and execution evidence.
+
+A query that executes successfully can still be wrong. Empty results, wrong filter columns, wrong literals, wrong joins, wrong granularity, and wrong selected columns must be penalized.
+
+Use schema comments and example values as evidence, especially for text filters.
+
+Return exactly one valid JSON object and nothing else. Do not use Markdown. Do not wrap JSON in code fences. The response must be parseable by json.loads."""

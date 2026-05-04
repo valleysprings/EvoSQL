@@ -95,6 +95,37 @@ def _resolve_config_value(value):
     return value
 
 
+def _multi_turn_run_label(args):
+    env_label = os.environ.get("RUN_LABEL")
+    if env_label:
+        return env_label
+
+    if args.method == "self-evolve":
+        prompt_style = getattr(args, "prompt_style", "exec")
+        return f"self-evolve_{prompt_style}" if prompt_style else "self-evolve"
+
+    if args.method == "co-evolve":
+        label = "co-evolve-adaptive" if getattr(args, "use_experience", False) else "co-evolve"
+        if getattr(args, "use_gold_answer_for_teacher", False):
+            label = f"{label}-gold"
+        return label
+
+    return args.method
+
+
+def _build_problem_csv_dir(args, limit_prefix, model_tag):
+    if args.method == "single":
+        return os.path.join("logs", "single_turn", limit_prefix, args.dataset, model_tag)
+    return os.path.join(
+        "logs",
+        "multi_turn",
+        limit_prefix,
+        _multi_turn_run_label(args),
+        args.dataset,
+        model_tag,
+    )
+
+
 def _load_inference_wandb_config():
     path = os.path.abspath(os.path.join(project_root, "src", "config", "log.yaml"))
     defaults = {
@@ -501,6 +532,7 @@ def main():
     # Build path components for logging
     limit_prefix = f"limit{args.limit}" if args.limit else "full"
     model_tag = args.model_tag or os.path.basename((args.model or "openai-model").rstrip('/'))
+    args.problem_csv_dir = _build_problem_csv_dir(args, limit_prefix, model_tag)
 
     # Helper function to apply sharding
     def apply_sharding(dataset, shard_id, num_shards, logger):
@@ -544,6 +576,8 @@ def main():
             K_values=eval_K_values,
             logger=logger,
             limit=args.limit,
+            num_workers=args.num_workers,
+            problem_csv_dir=args.problem_csv_dir,
         )
         logger.section("COMPLETED")
         return

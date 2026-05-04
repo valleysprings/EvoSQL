@@ -69,7 +69,7 @@ run_single_model() {
   if [ -n "$lora_adapter_path" ]; then
     echo "Stage2 init LoRA adapter: ${lora_adapter_path}"
   fi
-  echo "Profile: model=${MODEL_SELECTOR} lora_profile=${LORA_PROFILE:-none} throughput_profile=${SDPO_THROUGHPUT_PROFILE:-none} train_batch=${TRAIN_BATCH_SIZE} rollout_n=${ROLLOUT_N} ppo_mini=${PPO_MINI_BATCH_SIZE} ppo_micro=${PPO_MICRO_BATCH_SIZE_PER_GPU} rollout_mem=${ROLLOUT_GPU_MEMORY_UTILIZATION} batched_tokens=${ROLLOUT_MAX_NUM_BATCHED_TOKENS} max_seqs=${ROLLOUT_MAX_NUM_SEQS} thinking=${ENABLE_THINKING} lora=${LORA_RANK}/${LORA_ALPHA} activation_offload=${ENABLE_ACTIVATION_OFFLOAD} actor_offload=${ACTOR_FSDP_PARAM_OFFLOAD}/${ACTOR_FSDP_OPTIMIZER_OFFLOAD} ref_offload=${REF_FSDP_PARAM_OFFLOAD}"
+  echo "Profile: model=${MODEL_SELECTOR} lora_profile=${LORA_PROFILE:-none} throughput_profile=${SDPO_THROUGHPUT_PROFILE:-none} train_batch=${TRAIN_BATCH_SIZE} rollout_n=${ROLLOUT_N} ppo_mini=${PPO_MINI_BATCH_SIZE} ppo_micro=${PPO_MICRO_BATCH_SIZE_PER_GPU} rollout_mem=${ROLLOUT_GPU_MEMORY_UTILIZATION} batched_tokens=${ROLLOUT_MAX_NUM_BATCHED_TOKENS} max_seqs=${ROLLOUT_MAX_NUM_SEQS} thinking=${ENABLE_THINKING:-model-default} lora=${LORA_RANK}/${LORA_ALPHA} activation_offload=${ENABLE_ACTIVATION_OFFLOAD} actor_offload=${ACTOR_FSDP_PARAM_OFFLOAD}/${ACTOR_FSDP_OPTIMIZER_OFFLOAD} ref_offload=${REF_FSDP_PARAM_OFFLOAD}"
   echo "========================================================================"
 
   if [ "$DELAY" -gt 0 ] 2>/dev/null; then
@@ -111,7 +111,6 @@ run_single_model() {
     data.dataloader_num_workers=$DATALOADER_NUM_WORKERS
     data.max_prompt_length=$MAX_PROMPT_LENGTH
     data.max_response_length=$MAX_RESPONSE_LENGTH
-    ++data.apply_chat_template_kwargs.enable_thinking=$ENABLE_THINKING
     actor_rollout_ref.model.path=$model_path
     actor_rollout_ref.model.lora_rank=$LORA_RANK
     actor_rollout_ref.model.lora_alpha=$LORA_ALPHA
@@ -194,10 +193,23 @@ run_single_model() {
     custom_reward_function.path=$SDPO_STAGE2_CUSTOM_REWARD_FUNCTION_PATH
   )
 
+  if [ -n "${ENABLE_THINKING:-}" ]; then
+    common_args+=(
+      ++data.apply_chat_template_kwargs.enable_thinking=$ENABLE_THINKING
+    )
+  fi
+
+  if [ "${LORA_RANK:-0}" -gt 0 ] 2>/dev/null || [ -n "$lora_adapter_path" ]; then
+    common_args+=(
+      actor_rollout_ref.rollout.layered_summon=True
+      actor_rollout_ref.rollout.load_format=safetensors
+    )
+  fi
+
   if [ -n "${RESUME_CKPT:-}" ]; then
     common_args+=(
-      trainer.resume_training=True
-      trainer.resume_from_checkpoint=${RESUME_CKPT}
+      trainer.resume_mode=resume_path
+      trainer.resume_from_path=${RESUME_CKPT}
     )
   fi
 

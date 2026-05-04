@@ -60,14 +60,16 @@ mkdir -p $METRICS_LOG_DIR/${EXPERIMENT_NAME}
 export VERL_FILE_LOGGER_PATH=$METRICS_LOG_DIR/${EXPERIMENT_NAME}/${TIMESTAMP}.jsonl
 echo "训练指标将保存到: $VERL_FILE_LOGGER_PATH"
 
-# 设置 reward 详细日志输出路径（保存每个样本的 reward 计算详情）
-# 按照 model/algorithm 分层组织
-REWARD_LOG_DIR=logs/reward_details/${MODEL_ENV}/${ALGO}/${EXPERIMENT_NAME}
-# 如果存在删掉，不存在不用管
-rm -rf $REWARD_LOG_DIR
-mkdir -p $REWARD_LOG_DIR
-export REWARD_LOG_DIR=$REWARD_LOG_DIR
-echo "Reward 详细日志将保存到: $REWARD_LOG_DIR"
+# Reward detail logging is opt-in; VERL file logger carries training metrics.
+if [ -n "${REWARD_LOG_DIR:-}" ]; then
+    rm -rf "$REWARD_LOG_DIR"
+    mkdir -p "$REWARD_LOG_DIR"
+    export REWARD_LOG_DIR
+    echo "Reward 详细日志将保存到: $REWARD_LOG_DIR"
+else
+    unset REWARD_LOG_DIR
+    echo "Reward 详细日志默认关闭；如需启用请显式设置 REWARD_LOG_DIR"
+fi
 
 MAIN_LOG_DIR=logs/training/${MODEL_ENV}
 mkdir -p $MAIN_LOG_DIR

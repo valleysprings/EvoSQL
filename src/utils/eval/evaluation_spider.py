@@ -227,6 +227,16 @@ def run_spider_eval(gold_file, pred_file, db_path, table, mode='all_metrics', sa
     if exec_infos_list is not None:
         print(f"  Using cached exec results: YES (skipping SQL re-execution)")
 
+    from utils.eval.grid_eval import load_or_execute_gold_results
+    dataset_name = "spider-test" if os.path.basename(gold_file) == "test_gold.sql" else "spider-dev"
+    cached_gold_results = load_or_execute_gold_results(
+        dataset=dataset_name,
+        db_files=db_files,
+        gold_sqls=gold_sqls,
+        num_workers=num_cpus,
+        timeout=timeout,
+    )
+
     # Run unified evaluation with cached results if available
     # Note: Spider uses permute_columns=False by default for fast comparison
     # Set permute_columns=True if you need precise column-order-independent matching
@@ -239,6 +249,7 @@ def run_spider_eval(gold_file, pred_file, db_path, table, mode='all_metrics', sa
         timeout=timeout,
         permute_columns=False,  # Set True for precise comparison
         cached_exec_results=exec_infos_list,
+        cached_gold_results=cached_gold_results,
     )
 
     # Print results

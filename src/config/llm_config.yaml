@@ -24,14 +24,14 @@ vllm:
 
 # Generation sampling (for SQL generation & aggregation)
 generation:
-  temperature: 1.2
-  max_tokens: 2048
+  temperature: 0.8
+  max_tokens: 4096
   chat_template_kwargs:
-    enable_thinking: true  # Set to false for nothink models
+    enable_thinking: false  # Set to false for nothink models
 
 # Critic sampling (for scoring & target selection)
 critic:
-  temperature: 0.6
-  max_tokens: 2048
+  temperature: 1.0
+  max_tokens: 4096
   chat_template_kwargs:
-    enable_thinking: true  # Set to false for nothink models
+    enable_thinking: false  # Set to false for nothink models

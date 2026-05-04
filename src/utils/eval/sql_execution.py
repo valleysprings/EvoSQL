@@ -358,8 +358,9 @@ def compare_results(pred_result, gold_result, permute_columns: bool = False,
         else:
             return set(pred_list) == set(gold_list) and len(pred_list) == len(gold_list)
     else:
-        # Precise comparison: try column permutations
-        return _result_eq_with_permutation(gold_list, pred_list, order_matters)
+        # Fast column-order-insensitive comparison. This intentionally avoids
+        # enumerating column permutations, which can explode on wide results.
+        return _result_eq_column_unordered_fast(gold_list, pred_list, order_matters)
 
 
 def _result_eq_with_permutation(result1: List[Tuple], result2: List[Tuple],
@@ -406,6 +407,21 @@ def _result_eq_with_permutation(result1: List[Tuple], result2: List[Tuple],
                 return True
 
     return False
+
+
+def _result_eq_column_unordered_fast(result1: List[Tuple], result2: List[Tuple],
+                                     order_matters: bool) -> bool:
+    """Compare results after sorting values within each row once."""
+    if len(result1) != len(result2):
+        return False
+
+    normalized1 = [_unorder_row(row) for row in result1]
+    normalized2 = [_unorder_row(row) for row in result2]
+
+    if order_matters:
+        return normalized1 == normalized2
+
+    return set(normalized1) == set(normalized2) and len(normalized1) == len(normalized2)
 
 
 def _permute_tuple(element: Tuple, perm: Tuple) -> Tuple:

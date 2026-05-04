@@ -312,105 +312,74 @@ for key, value in pairs.items():
 PY
 }
 
+apply_sdpo_training_flavor() {
+  local flavor="${SDPO_TRAINING_FLAVOR:-${TRAINING_FLAVOR:-}}"
+
+  if [ -z "$flavor" ]; then
+    if [ -n "${SDPO_CHECKPOINT_FLAVOR:-}" ]; then
+      flavor="$SDPO_CHECKPOINT_FLAVOR"
+    else
+      flavor="auto"
+    fi
+  fi
+
+  case "$flavor" in
+    auto|"")
+      if [ "${LORA_RANK:-0}" -gt 0 ] 2>/dev/null || [ -n "${LORA_ADAPTER_PATH:-}" ]; then
+        SDPO_TRAINING_FLAVOR="lora"
+      else
+        SDPO_TRAINING_FLAVOR="full"
+      fi
+      ;;
+    lora|LoRA|LORA)
+      SDPO_TRAINING_FLAVOR="lora"
+      LORA_RANK="${LORA_RANK:-128}"
+      if [ "${LORA_RANK:-0}" -le 0 ] 2>/dev/null; then
+        LORA_RANK=128
+      fi
+      LORA_ALPHA="${LORA_ALPHA:-$LORA_RANK}"
+      if [ -z "${LORA_PROFILE:-}" ]; then
+        LORA_PROFILE="lora${LORA_RANK}"
+      fi
+      SDPO_CHECKPOINT_FLAVOR="${SDPO_CHECKPOINT_FLAVOR:-lora}"
+      ;;
+    full|FULL|non_lora|non-lora|nolora|no_lora|none)
+      SDPO_TRAINING_FLAVOR="full"
+      LORA_PROFILE=""
+      LORA_RANK=0
+      LORA_ALPHA=0
+      unset LORA_ADAPTER_PATH
+      SDPO_CHECKPOINT_FLAVOR="full"
+      ;;
+    *)
+      echo "Unsupported SDPO_TRAINING_FLAVOR=${flavor}; expected auto, lora, or full." >&2
+      exit 1
+      ;;
+  esac
+
+  export SDPO_TRAINING_FLAVOR
+  export LORA_PROFILE
+  export LORA_RANK
+  export LORA_ALPHA
+  export LORA_ADAPTER_PATH
+  export SDPO_CHECKPOINT_FLAVOR
+}
+
 eval "$(yaml_exports)"
+apply_sdpo_training_flavor
 
 DATASET="${DATASET:-$DEFAULT_DATASET}"
 MODEL_SELECTOR="${MODEL_SELECTOR:-${MODEL:-}}"
 
-model_profile_exports() {
-  local selector="$1"
-  python - "$MODEL_TRAINING_CONFIG_PATH" "$TRAINING_CONFIG_PATH" "$selector" <<'PY'
-import shlex
-import sys
-import yaml
-
-model_training_config_path = sys.argv[1]
-training_config_path = sys.argv[2]
-selector = sys.argv[3]
-
-
-def read_yaml(path):
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            loaded = yaml.safe_load(f) or {}
-    except FileNotFoundError:
-        return {}
-    return loaded if isinstance(loaded, dict) else {}
-
-
-def profile_map(root):
-    return (
-        ((root.get("model_training") or {}).get("model_profiles") or {})
-        or ((root.get("training") or {}).get("model_profiles") or {})
-        or ((root.get("sdpo") or {}).get("model_profiles") or {})
-    )
-
-
-profile = (
-    profile_map(read_yaml(model_training_config_path)).get(selector)
-    or profile_map(read_yaml(training_config_path)).get(selector)
-    or {}
-)
-
-if not profile:
-    raise SystemExit(0)
-
-def get(path, default=None):
-    cur = profile
-    for key in path.split("."):
-        if not isinstance(cur, dict) or key not in cur:
-            return default
-        cur = cur[key]
-    return cur
-
-def norm(value):
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if value is None:
-        return ""
-    return str(value)
-
-pairs = {
-    "TRAIN_BATCH_SIZE": get("data.train_batch_size"),
-    "VAL_BATCH_SIZE": get("data.val_batch_size"),
-    "ENABLE_ACTIVATION_OFFLOAD": get("model.enable_activation_offload"),
-    "USE_DYNAMIC_BSZ": get("actor.use_dynamic_bsz"),
-    "PPO_MINI_BATCH_SIZE": get("actor.ppo_mini_batch_size"),
-    "PPO_MICRO_BATCH_SIZE_PER_GPU": get("actor.ppo_micro_batch_size_per_gpu"),
-    "ENABLE_GRADIENT_CHECKPOINTING": get("actor.enable_gradient_checkpointing"),
-    "ACTOR_FSDP_PARAM_OFFLOAD": get("actor.fsdp_param_offload"),
-    "ACTOR_FSDP_OPTIMIZER_OFFLOAD": get("actor.fsdp_optimizer_offload"),
-    "REF_FSDP_PARAM_OFFLOAD": get("ref.fsdp_param_offload"),
-    "ROLLOUT_GPU_MEMORY_UTILIZATION": get("rollout.gpu_memory_utilization"),
-    "ROLLOUT_MAX_NUM_BATCHED_TOKENS": get("rollout.max_num_batched_tokens"),
-    "ROLLOUT_MAX_NUM_SEQS": get("rollout.max_num_seqs"),
-    "ROLLOUT_N": get("rollout.n"),
-    "LOG_PROB_MICRO_BATCH_SIZE": get("rollout.log_prob_micro_batch_size"),
-    "ROLLOUT_AGENT_NUM_WORKERS_PER_GPU": get("rollout.agent_num_workers_per_gpu"),
-}
-
-for key, value in pairs.items():
-    if value is None:
-        continue
-    print(f"{key}={shlex.quote(norm(value))}")
-PY
-}
-
-apply_model_profile() {
-  local selector="$1"
-  eval "$(model_profile_exports "$selector")"
-}
-
 lora_profile_exports() {
   local profile_name="$1"
-  python - "$MODEL_TRAINING_CONFIG_PATH" "$SDPO_CONFIG_PATH" "$profile_name" <<'PY'
+  python - "$MODEL_TRAINING_CONFIG_PATH" "$profile_name" <<'PY'
 import shlex
 import sys
 import yaml
 
 model_training_config_path = sys.argv[1]
-sdpo_config_path = sys.argv[2]
-profile_name = sys.argv[3]
+profile_name = sys.argv[2]
 
 
 def read_yaml(path):
@@ -429,7 +398,7 @@ def profile_map(root):
     )
 
 
-profiles = profile_map(read_yaml(model_training_config_path)) or profile_map(read_yaml(sdpo_config_path))
+profiles = profile_map(read_yaml(model_training_config_path))
 profile = profiles.get(profile_name) or {}
 
 if not profile:
@@ -474,14 +443,13 @@ apply_lora_profile() {
 
 throughput_profile_exports() {
   local profile_name="$1"
-  python - "$MODEL_TRAINING_CONFIG_PATH" "$SDPO_CONFIG_PATH" "$profile_name" <<'PY'
+  python - "$MODEL_TRAINING_CONFIG_PATH" "$profile_name" <<'PY'
 import shlex
 import sys
 import yaml
 
 model_training_config_path = sys.argv[1]
-sdpo_config_path = sys.argv[2]
-profile_name = sys.argv[3]
+profile_name = sys.argv[2]
 
 
 def read_yaml(path):
@@ -500,7 +468,7 @@ def profile_map(root):
     )
 
 
-profiles = profile_map(read_yaml(model_training_config_path)) or profile_map(read_yaml(sdpo_config_path))
+profiles = profile_map(read_yaml(model_training_config_path))
 profile = profiles.get(profile_name) or {}
 
 if not profile:
@@ -538,6 +506,7 @@ pairs = {
     "ACTOR_FSDP_PARAM_OFFLOAD": get("actor.fsdp_param_offload"),
     "ACTOR_FSDP_OPTIMIZER_OFFLOAD": get("actor.fsdp_optimizer_offload"),
     "REF_FSDP_PARAM_OFFLOAD": get("ref.fsdp_param_offload"),
+    "ROLLOUT_TP_SIZE": get("rollout.tensor_model_parallel_size"),
     "ROLLOUT_GPU_MEMORY_UTILIZATION": get("rollout.gpu_memory_utilization"),
     "ROLLOUT_MAX_NUM_BATCHED_TOKENS": get("rollout.max_num_batched_tokens"),
     "ROLLOUT_MAX_NUM_SEQS": get("rollout.max_num_seqs"),
@@ -555,10 +524,60 @@ PY
 
 apply_throughput_profile() {
   local profile_name="${SDPO_THROUGHPUT_PROFILE:-}"
-  if [ -z "$profile_name" ]; then
+  case "$profile_name" in
+    ""|off|none|baseline|false|0)
+      return 0
+      ;;
+  esac
+  eval "$(throughput_profile_exports "$profile_name")"
+}
+
+default_sdpo_throughput_profile() {
+  local selector="$1"
+  if [ -n "${SDPO_THROUGHPUT_PROFILE:-}" ]; then
     return 0
   fi
-  eval "$(throughput_profile_exports "$profile_name")"
+
+  local selected_profile
+  selected_profile="$(
+    python - "$MODEL_TRAINING_CONFIG_PATH" "$selector" "${NUM_GPUS_PER_NODE:-}" <<'PY'
+import sys
+import yaml
+
+config_path, selector, num_gpus = sys.argv[1:4]
+
+
+def read_yaml(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            loaded = yaml.safe_load(f) or {}
+    except FileNotFoundError:
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+cfg = (read_yaml(config_path).get("model_training") or {})
+groups = cfg.get("model_size_groups") or {}
+defaults = ((cfg.get("throughput_profile_defaults") or {}).get("by_num_gpus_per_node") or {})
+
+size_group = ""
+for name, selectors in groups.items():
+    if selector in (selectors or []):
+        size_group = name
+        break
+
+if not size_group:
+    raise SystemExit(0)
+
+profile = (defaults.get(str(num_gpus)) or {}).get(size_group)
+if profile:
+    print(profile)
+PY
+  )"
+
+  if [ -n "$selected_profile" ]; then
+    SDPO_THROUGHPUT_PROFILE="$selected_profile"
+  fi
 }
 
 resolve_model_spec() {
@@ -589,7 +608,7 @@ resolve_model_spec() {
       MODEL_SELECTOR="$selector"
       MODEL_ENV="qwen3-4b-nothink"
       BASE_MODEL_PATH="models/qwen3-4b"
-      ENABLE_THINKING="false"
+      ENABLE_THINKING=""
       REMOVE_THINKING_FROM_DEMONSTRATION="true"
       ;;
     qwen3-8b-think)
@@ -827,9 +846,10 @@ prepare_run_context() {
   local selector="$1"
   resolve_model_spec "$selector"
   resolve_dataset_config
-  apply_model_profile "$selector"
   apply_lora_profile
+  default_sdpo_throughput_profile "$selector"
   apply_throughput_profile
+  apply_sdpo_training_flavor
 
   if [ -z "${SDPO_CHECKPOINT_FLAVOR:-}" ]; then
     if [ "${LORA_RANK:-0}" -gt 0 ] 2>/dev/null || [ -n "${LORA_ADAPTER_PATH:-}" ]; then
@@ -885,6 +905,7 @@ prepare_run_context() {
   export SAVE_FREQ
   export TEST_FREQ
   export ENABLE_ACTIVATION_OFFLOAD
+  export SDPO_TRAINING_FLAVOR
   export LORA_PROFILE
   export SDPO_THROUGHPUT_PROFILE
   export LORA_RANK
@@ -895,6 +916,7 @@ prepare_run_context() {
   export ACTOR_FSDP_PARAM_OFFLOAD
   export ACTOR_FSDP_OPTIMIZER_OFFLOAD
   export REF_FSDP_PARAM_OFFLOAD
+  export ROLLOUT_TP_SIZE
   export ROLLOUT_GPU_MEMORY_UTILIZATION
   export ROLLOUT_MAX_NUM_BATCHED_TOKENS
   export ROLLOUT_MAX_NUM_SEQS
