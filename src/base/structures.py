@@ -53,15 +53,14 @@ class Candidate:
     confidence: float = -1.0                # Eq.6 Conf(c): -1 invalid, 0 empty/TLE, s_raw otherwise
     consistency_bonus: float = 0.0          # Eq.8 Const(c): log(1+count) across pool candidates with same exec result
     score_count: int = 0                    # 0 = unscored, 1 = scored
+    reward_score: Optional[float] = None    # Scalar reward-model score for reward reranking
+    pairwise_score: Optional[float] = None  # Backward-compatible alias for normalized reward utility
+    pairwise_utility: Optional[float] = None  # Reward score min-max normalized over valid candidates
 
     # Verifier scores (set once by critic.py)
     verifier_scores: Optional[Dict[str, float]] = None
-    # {
-    #     'syntax': float,      # 0-10
-    #     'schema': float,      # 0-10
-    #     'logic': float,       # 0-10
-    #     'completeness': float, # 0-10
-    # }
+    # Dynamic rubric map from critic output, e.g. {'score': 8.0} for
+    # 1-score prompts or four rubric fields for 4-score prompts.
 
     verifier_raw_response: Optional[str] = None  # Raw verifier response
 
@@ -103,6 +102,9 @@ class Candidate:
             'raw_score': self.raw_score,
             'confidence': self.confidence,
             'verifier_scores': self.verifier_scores,
+            'reward_score': self.reward_score,
+            'pairwise_score': self.pairwise_score,
+            'pairwise_utility': self.pairwise_utility,
             'verifier_raw_response': self.verifier_raw_response,
             'next_target': self.next_target,
             'targets': self.targets,
@@ -136,6 +138,9 @@ class Candidate:
             raw_score=data.get('raw_score', 0.0),
             confidence=data.get('confidence', -1.0),
             verifier_scores=data.get('verifier_scores'),
+            reward_score=data.get('reward_score'),
+            pairwise_score=data.get('pairwise_score'),
+            pairwise_utility=data.get('pairwise_utility'),
             verifier_raw_response=data.get('verifier_raw_response'),
             next_target=data.get('next_target'),
             targets=data.get('targets', []),

@@ -85,12 +85,6 @@ class CoEvolve:
         self.dtype = args.dtype
         self.seed = args.seed
 
-        # Dual model support
-        self.critic_model_name = getattr(args, 'critic_model', None)
-        self.critic_tp_size = 1
-        self.use_dual_model = self.critic_model_name is not None and self.critic_model_name != self.model_name
-        self.critic_llm = None
-
         # Verifier settings
         self.use_verifier = args.use_verifier
         self.verifier_temperature = args.verifier_temperature
@@ -106,12 +100,71 @@ class CoEvolve:
         self.none_supplement_ratio = args.none_supplement_ratio
         self.max_candidates_per_target = args.max_candidates_per_target
         self.use_group_critic = getattr(args, 'use_group_critic', False)
+        self.group_critic_prompt = args.group_critic_prompt
 
         # Score computation
         self.gamma = args.gamma
         self.consistency_weight = args.consistency_weight
         self.tau = args.tau
         self.min_active_ratio = args.min_active_ratio
+        self.pairwise_reward_enabled = getattr(args, 'pairwise_reward', False)
+        from config import load_config as load_llm_config
+        llm_critic_config = (load_llm_config().get('critic', {}) or {})
+        pairwise_reward_llm_config = llm_critic_config.get('pairwise_reward')
+        if self.pairwise_reward_enabled:
+            assert isinstance(pairwise_reward_llm_config, dict), (
+                "Missing llm_config.yaml field: critic.pairwise_reward"
+            )
+            for key in (
+                'model_path',
+                'dtype',
+                'tp_size',
+                'generator_gpu_memory_utilization',
+                'gpu_memory_utilization',
+                'temperature',
+                'max_tokens',
+            ):
+                assert key in pairwise_reward_llm_config, (
+                    f"Missing llm_config.yaml field: critic.pairwise_reward.{key}"
+                )
+            self.pairwise_reward_model = pairwise_reward_llm_config['model_path']
+            self.pairwise_reward_dtype = pairwise_reward_llm_config['dtype']
+            self.pairwise_reward_add_consistency_bonus = args.pairwise_reward_add_consistency_bonus
+            self.pairwise_reward_consistency_weight = args.pairwise_reward_consistency_weight
+            self.pairwise_reward_temperature = float(pairwise_reward_llm_config['temperature'])
+            self.pairwise_reward_max_tokens = int(pairwise_reward_llm_config['max_tokens'])
+            self.pairwise_reward_tp_size = int(pairwise_reward_llm_config['tp_size'])
+            self.pairwise_reward_generator_gpu_memory_utilization = float(
+                pairwise_reward_llm_config['generator_gpu_memory_utilization']
+            )
+            self.pairwise_reward_gpu_memory_utilization = float(pairwise_reward_llm_config['gpu_memory_utilization'])
+        else:
+            self.pairwise_reward_model = None
+            self.pairwise_reward_dtype = None
+            self.pairwise_reward_add_consistency_bonus = False
+            self.pairwise_reward_consistency_weight = 0.0
+            self.pairwise_reward_temperature = None
+            self.pairwise_reward_max_tokens = None
+            self.pairwise_reward_tp_size = 1
+            self.pairwise_reward_generator_gpu_memory_utilization = None
+            self.pairwise_reward_gpu_memory_utilization = None
+        self.pairwise_reward_llm = None
+
+        # Dual model support. Pairwise reward uses a separate reward model,
+        # so enabling it forces dual-model loading even when
+        # --critic-model is not provided.
+        requested_critic_model = getattr(args, 'critic_model', None)
+        self.critic_model_name = (
+            self.pairwise_reward_model
+            if self.pairwise_reward_enabled
+            else requested_critic_model
+        )
+        self.critic_tp_size = self.pairwise_reward_tp_size if self.pairwise_reward_enabled else 1
+        self.use_dual_model = self.pairwise_reward_enabled or (
+            self.critic_model_name is not None
+            and self.critic_model_name != self.model_name
+        )
+        self.critic_llm = None
 
         # Selection (softmax sampling)
         self.use_linear_decay = args.use_linear_decay
@@ -242,24 +295,40 @@ class CoEvolve:
                 tp_size=self.tp_size,
                 dtype=self.dtype,
                 seed=self.seed,
-                gpu_memory_utilization=0.45,
+                gpu_memory_utilization=(
+                    self.pairwise_reward_generator_gpu_memory_utilization
+                    if self.pairwise_reward_enabled
+                    else 0.45
+                ),
             )
             self.logger.info(f"Loading critic model: {self.critic_model_name}")
             self.critic_llm = create_llm(
                 model_name=self.critic_model_name,
                 tp_size=self.critic_tp_size,
-                dtype=self.dtype,
+                dtype=self.pairwise_reward_dtype if self.pairwise_reward_enabled else self.dtype,
                 seed=self.seed,
-                gpu_memory_utilization=0.45,
+                gpu_memory_utilization=self.pairwise_reward_gpu_memory_utilization if self.pairwise_reward_enabled else 0.45,
             )
+            if self.pairwise_reward_enabled:
+                self.pairwise_reward_llm = self.critic_llm
         else:
             self.llm = create_llm(
                 model_name=self.model_name,
                 tp_size=self.tp_size,
                 dtype=self.dtype,
-                seed=self.seed
+                seed=self.seed,
             )
             self.critic_llm = self.llm
+
+        if self.pairwise_reward_enabled and self.pairwise_reward_llm is None:
+            self.logger.info(f"Loading reward model: {self.pairwise_reward_model}")
+            self.pairwise_reward_llm = create_llm(
+                model_name=self.pairwise_reward_model,
+                tp_size=self.pairwise_reward_tp_size,
+                dtype=self.pairwise_reward_dtype,
+                seed=self.seed,
+                gpu_memory_utilization=self.pairwise_reward_gpu_memory_utilization,
+            )
 
         # Create render_prompt function
         from base.llm_exec import render_prompt as _render_prompt
@@ -272,10 +341,14 @@ class CoEvolve:
         Returns:
             List of groups, each containing M selected candidates
         """
-        num_groups = kwargs.get('num_groups', 1)
-        iteration = kwargs.get('iteration', 0)
-        T = kwargs.get('T', 5)
-        seed = kwargs.get('seed', self.seed)
+        for key in ('num_groups', 'iteration', 'T', 'seed'):
+            assert key in kwargs and kwargs[key] is not None, (
+                f"Missing required select_candidates argument: {key}"
+            )
+        num_groups = kwargs['num_groups']
+        iteration = kwargs['iteration']
+        T = kwargs['T']
+        seed = kwargs['seed']
 
         groups = softmax_sampling(
             candidates,
@@ -356,8 +429,12 @@ class CoEvolve:
         **kwargs
     ):
         """Run single evolution iteration (handles both lineage and experience modes)."""
-        T = kwargs.get('T', 5)
-        seed = kwargs.get('seed', self.seed) + iteration
+        for key in ('T', 'seed'):
+            assert key in kwargs and kwargs[key] is not None, (
+                f"Missing required run_iteration argument: {key}"
+            )
+        T = kwargs['T']
+        seed = kwargs['seed'] + iteration
         random.seed(seed)
         num_payloads = K
 
@@ -596,6 +673,13 @@ class CoEvolve:
                 iteration=iteration,
                 use_gold_answer_for_teacher=self.use_gold_answer_for_teacher,
                 use_group_critic=self.use_group_critic,
+                group_critic_prompt_name=self.group_critic_prompt,
+                pairwise_reward_llm=self.pairwise_reward_llm,
+                pairwise_reward_temperature=self.pairwise_reward_temperature,
+                pairwise_reward_max_tokens=self.pairwise_reward_max_tokens,
+                pairwise_reward_add_consistency_bonus=self.pairwise_reward_add_consistency_bonus,
+                pairwise_reward_consistency_weight=self.pairwise_reward_consistency_weight,
+                skip_llm_scoring=self.pairwise_reward_enabled,
             )
             self.time_logger.stop('critic', {'phase': 'critic', 'iteration': iteration})
 
@@ -722,12 +806,10 @@ class CoEvolve:
             scored = [c for c in pool.candidates if c.score_count > 0]
             if not scored:
                 continue
-            scored.sort(key=lambda c: c.utility, reverse=True)
             db_id = problem.db_id
-            scores_str = ", ".join(f"{c.utility:.2f}" for c in scored[:10])
-            suffix = f" ... ({len(scored)} total)" if len(scored) > 10 else ""
+            scores_str = ", ".join(f"{c.utility:.2f}" for c in scored)
             self.logger.info(
-                f"  [Utility] P{prob_idx}({db_id}): [{scores_str}{suffix}]"
+                f"  [Utility] P{prob_idx}({db_id}): [{scores_str}]"
             )
 
     def print_config(self, K: int, M: int, T: int, temperature: float, max_tokens: int):
@@ -746,6 +828,7 @@ class CoEvolve:
         self.logger.info(f"  Valid ratio threshold: {self.valid_ratio_threshold}")
         self.logger.info(f"  Consistency threshold: {self.consistency_threshold}")
         self.logger.info(f"  Force evolve: {self.force_evolve}")
+        self.logger.info(f"  Group critic prompt: {self.group_critic_prompt}")
         if self.use_experience:
             self.logger.info(f"  --- Experience ---")
             self.logger.info(f"  Experience top-k: {self.experience_top_k}")
@@ -753,6 +836,16 @@ class CoEvolve:
         self.logger.info(f"  Gamma: {self.gamma}")
         self.logger.info(f"  Consistency weight (λ_cons): {self.consistency_weight}")
         self.logger.info(f"  Tau: {self.tau}")
+        self.logger.info(f"  Pairwise reward: {self.pairwise_reward_enabled}")
+        if self.pairwise_reward_enabled:
+            self.logger.info(f"  Reward model: {self.pairwise_reward_model}")
+            self.logger.info("  Reward model scores valid candidates and replaces normal critic scoring")
+            self.logger.info(
+                "  Reward rerank generator/reward GPU memory: "
+                f"{self.pairwise_reward_generator_gpu_memory_utilization}/"
+                f"{self.pairwise_reward_gpu_memory_utilization}"
+            )
+            self.logger.info(f"  Reward model temp/max_tokens: {self.pairwise_reward_temperature}/{self.pairwise_reward_max_tokens}")
         self.logger.info(f"  --- Early Stop ---")
         self.logger.info(f"  Min active ratio: {self.min_active_ratio}")
         self.logger.info(f"  Debug: {self.debug}")

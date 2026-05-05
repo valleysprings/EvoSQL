@@ -162,27 +162,43 @@ def create_parser(config: dict = None):
     parser.add_argument("--disable-group-critic", action="store_true",
                        default=not get_nested(config, 'co_evolve', 'use_group_critic', default=True),
                        help="Disable group critic and fall back to per-candidate critic calls")
+    parser.add_argument("--group-critic-prompt", type=str,
+                       default=get_nested(config, 'co_evolve', 'group_critic_prompt'),
+                       choices=["1_score", "4_score"],
+                       help="Group critic prompt variant: one scalar score or four rubric scores")
     parser.add_argument("--gamma", type=float,
                        default=get_nested(config, 'co_evolve', 'gamma', default=0.9))
     parser.add_argument("--consistency-weight", type=float,
-                       default=get_nested(config, 'co_evolve', 'consistency_weight', default=1.0))
+                       default=get_nested(config, 'co_evolve', 'consistency_weight'))
     parser.add_argument("--min-active-ratio", type=float,
                        default=get_nested(config, 'co_evolve', 'min_active_ratio', default=0.2))
     parser.add_argument("--tau", type=float,
                        default=get_nested(config, 'co_evolve', 'tau', default=5.0),
                        help="tau: min confidence for consistency count (Eq. 8)")
 
+    # Reward model reranker
+    pairwise_reward_config_for_arg = config.get('pairwise_reward')
+    assert isinstance(pairwise_reward_config_for_arg, dict), (
+        "Missing evolve_config.yaml field: pairwise_reward"
+    )
+    assert 'enabled' in pairwise_reward_config_for_arg, (
+        "Missing evolve_config.yaml field: pairwise_reward.enabled"
+    )
+    parser.add_argument("--pairwise-reward", action="store_true",
+                       default=bool(pairwise_reward_config_for_arg['enabled']),
+                       help="Use a separate reward model to derive normalized utilities over valid candidates")
+
     # Selection (softmax sampling)
     parser.add_argument("--use-linear-decay", action="store_true",
-                       default=get_nested(config, 'selection', 'softmax_use_linear_decay', default=True))
+                       default=get_nested(config, 'selection', 'softmax_use_linear_decay', default=False))
     parser.add_argument("--temperature-start", type=float,
-                       default=get_nested(config, 'selection', 'softmax_temperature_start', default=10.0))
+                       default=get_nested(config, 'selection', 'softmax_temperature_start', default=1.0))
     parser.add_argument("--temperature-end", type=float,
-                       default=get_nested(config, 'selection', 'softmax_temperature_end', default=2.5))
+                       default=get_nested(config, 'selection', 'softmax_temperature_end', default=1.0))
     parser.add_argument("--temperature-default", type=float,
                        default=get_nested(config, 'selection', 'softmax_temperature_default', default=1.0))
     parser.add_argument("--score-offset", type=float,
-                       default=get_nested(config, 'selection', 'softmax_score_offset', default=0.1))
+                       default=get_nested(config, 'selection', 'softmax_score_offset', default=1.0))
 
     # Verification SQL
     parser.add_argument("--use-verification", action="store_true",
@@ -263,6 +279,25 @@ def parse_args():
     args.max_tokens = llm_config['generation']['max_tokens']
     args.verifier_temperature = llm_config['critic']['temperature']
     args.verifier_max_tokens = llm_config['critic']['max_tokens']
+
+    co_evolve_config = config.get('co_evolve')
+    assert isinstance(co_evolve_config, dict), "Missing evolve_config.yaml field: co_evolve"
+    for key in ('consistency_weight', 'add_consistency_bonus'):
+        assert key in co_evolve_config, (
+            f"Missing evolve_config.yaml field: co_evolve.{key}"
+        )
+    args.add_consistency_bonus = bool(co_evolve_config['add_consistency_bonus'])
+
+    pairwise_reward_config = config.get('pairwise_reward')
+    if args.pairwise_reward:
+        assert isinstance(pairwise_reward_config, dict), (
+            "Missing evolve_config.yaml field: pairwise_reward"
+        )
+        args.pairwise_reward_add_consistency_bonus = args.add_consistency_bonus
+        args.pairwise_reward_consistency_weight = float(args.consistency_weight)
+    else:
+        args.pairwise_reward_add_consistency_bonus = False
+        args.pairwise_reward_consistency_weight = float(args.consistency_weight)
 
     # Always-on flags (no longer CLI-configurable)
     args.eval = True

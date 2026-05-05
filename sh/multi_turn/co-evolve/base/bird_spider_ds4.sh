@@ -15,6 +15,11 @@ DELAY=${DELAY:-0}
 DATASET=${DATASET:-}
 MODEL_TAG=${MODEL_TAG:-ds4}
 
+export TTS2_AUTO_RLAUNCH=${TTS2_AUTO_RLAUNCH:-0}
+export LOCAL_DEBUG=${LOCAL_DEBUG:-1}
+export GPU_LAUNCHER_MODE=${GPU_LAUNCHER_MODE:-local}
+export NO_RLAUNCH=${NO_RLAUNCH:-1}
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 source "${SCRIPT_DIR}/../../common_config.sh"
@@ -88,6 +93,13 @@ run_dataset() {
             RESUME="${RESUME}" \
             DEBUG="${DEBUG}" \
             PROMPT_STYLE="${PROMPT_STYLE}" \
+            TTS2_AUTO_RLAUNCH="${TTS2_AUTO_RLAUNCH}" \
+            LOCAL_DEBUG="${LOCAL_DEBUG}" \
+            GPU_LAUNCHER_MODE="${GPU_LAUNCHER_MODE}" \
+            NO_RLAUNCH="${NO_RLAUNCH}" \
+            WANDB_INFERENCE_LOG="${WANDB_INFERENCE_LOG}" \
+            WANDB_MODE="${WANDB_MODE}" \
+            WANDB_DISABLED="${WANDB_DISABLED}" \
             LLM_BACKEND=openai \
             PYTHONUNBUFFERED=1 \
             bash "${target_script}" "${OPENAI_MODEL_NAME}" "${MODEL_TAG}"
@@ -103,6 +115,13 @@ run_dataset() {
             RESUME="${RESUME}" \
             DEBUG="${DEBUG}" \
             PROMPT_STYLE="${PROMPT_STYLE}" \
+            TTS2_AUTO_RLAUNCH="${TTS2_AUTO_RLAUNCH}" \
+            LOCAL_DEBUG="${LOCAL_DEBUG}" \
+            GPU_LAUNCHER_MODE="${GPU_LAUNCHER_MODE}" \
+            NO_RLAUNCH="${NO_RLAUNCH}" \
+            WANDB_INFERENCE_LOG="${WANDB_INFERENCE_LOG}" \
+            WANDB_MODE="${WANDB_MODE}" \
+            WANDB_DISABLED="${WANDB_DISABLED}" \
             LLM_BACKEND=openai \
             PYTHONUNBUFFERED=1 \
             bash "${target_script}" "${OPENAI_MODEL_NAME}" "${MODEL_TAG}"
@@ -115,7 +134,7 @@ for dataset in "${DATASETS[@]}"; do
     echo ""
     echo "Starting ${dataset} DS4 experiment..."
     run_dataset "${dataset}"
-    echo "Monitor: tail -f logs/multi_turn/${LIMIT_PREFIX}${LOG_VERSION}/${dataset}/${MODEL_TAG}/shell.log"
+    printf '%s\n' "Monitor: tail -f logs/multi_turn/${LIMIT_PREFIX}${LOG_VERSION}/${dataset}/${MODEL_TAG}/shell.log"
     wait
     echo "${dataset} DS4 completed!"
 done

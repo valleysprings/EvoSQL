@@ -10,13 +10,13 @@ openai:
   api_key: "${OPENAI_API_KEY}"
   model: "${OPENAI_MODEL}"
   verify_ssl: false
-  max_concurrency: 8
-  request_timeout: 600
+  max_concurrency: 256
+  request_timeout: 240
 
 # vLLM engine parameters (used when backend="vllm")
 vllm:
   max_model_len: 32768
-  gpu_memory_utilization: 0.92
+  gpu_memory_utilization: 0.92  # Single-model default; dual-model paths pass explicit lower values
   swap_space: 42
   enforce_eager: true  # Disable CUDA graphs for Qwen3.5-122A10 compatibility
   disable_custom_all_reduce: true
@@ -25,13 +25,22 @@ vllm:
 # Generation sampling (for SQL generation & aggregation)
 generation:
   temperature: 0.8
-  max_tokens: 4096
+  max_tokens: 16384
   chat_template_kwargs:
     enable_thinking: false  # Set to false for nothink models
 
 # Critic sampling (for scoring & target selection)
 critic:
-  temperature: 1.0
-  max_tokens: 4096
+  temperature: 0.2
+  max_tokens: 16384
   chat_template_kwargs:
     enable_thinking: false  # Set to false for nothink models
+  pairwise_reward:
+    model_path: models/themis-rm-4b
+    # model_path: models/skywork-reward-v2-qwen3-4b
+    tp_size: 1
+    dtype: bfloat16
+    generator_gpu_memory_utilization: 0.5
+    gpu_memory_utilization: 0.35
+    temperature: 0.0
+    max_tokens: 32

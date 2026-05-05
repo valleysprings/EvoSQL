@@ -103,8 +103,11 @@ class ExecutionLogger:
                 'sql': cand.sql, 'confidence': cand.confidence, 'utility': getattr(cand, 'utility', 0.0),
                 'selection_count': getattr(cand, 'selection_count', 0),
                 'consistency_bonus': getattr(cand, 'consistency_bonus', 0.0),
-                'alignment_score': scores.get('alignment', 0), 'schema_score': scores.get('schema', 0),
-                'logic_score': scores.get('logic', 0), 'completeness_score': scores.get('completeness', 0),
+                'score_fields': list(scores.keys()),
+                'scores': scores,
+                'score': scores.get('score'),
+                'alignment_score': scores.get('alignment'), 'schema_score': scores.get('schema'),
+                'logic_score': scores.get('logic'), 'completeness_score': scores.get('completeness'),
                 'next_target': cand.next_target or '', 'issues': cand.issues or '',
                 'reasoning': cand.reasoning or '', 'raw_response': cand.verifier_raw_response or '',
             }
@@ -133,7 +136,7 @@ class ExecutionLogger:
 
         for scored_list in unscored_lists:
             for cand in scored_list:
-                parsed_ok = bool((cand.verifier_scores or {}).get('alignment', None) is not None)
+                parsed_ok = bool(cand.verifier_scores)
                 if not parsed_ok and (cand.issues or '') == 'Parse failed':
                     parse_failed_count += 1
                 if parsed_ok:

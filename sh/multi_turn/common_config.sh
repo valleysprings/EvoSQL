@@ -101,6 +101,11 @@ VERSION=${VERSION:-co-evolve}
 # Disable tokenizers parallelism to avoid fork warnings with ProcessPoolExecutor
 export TOKENIZERS_PARALLELISM=false
 
+# Disable W&B for multi-turn inference scripts by default.
+export WANDB_INFERENCE_LOG="${WANDB_INFERENCE_LOG:-0}"
+export WANDB_MODE="${WANDB_MODE:-disabled}"
+export WANDB_DISABLED="${WANDB_DISABLED:-true}"
+
 # Disable HuggingFace online checks (for custom architectures like gpt-oss)
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
@@ -126,7 +131,8 @@ export VERSION LIMIT K DELAY RESUME EVAL_ONLY NUM_WORKERS DEBUG EXP_T EXP_M_LIST
 _tts2_export_if_set \
     TTS2_AUTO_RLAUNCH TTS2_LOCAL_DEBUG TTS2_RLAUNCH_FORWARD_ENV LOCAL_DEBUG RUN_FAMILY TP_SIZE DATASET LOG_SUFFIX ENABLE_THINKING \
     TRAIN_DATASET STAGE_DIR MODEL_GROUP MODEL_SELECTOR MODEL MODELS STEP GPU_GROUPS AUTO_MERGE \
-    SDPO_CHECKPOINT_BASE FULL_CHECKPOINT_ROOT LORA_CHECKPOINT_ROOT CHECKPOINT_ROOT MERGED_ROOT DTYPE DEVICE_MAP OVERWRITE
+    SDPO_CHECKPOINT_BASE FULL_CHECKPOINT_ROOT LORA_CHECKPOINT_ROOT CHECKPOINT_ROOT MERGED_ROOT DTYPE DEVICE_MAP OVERWRITE \
+    WANDB_INFERENCE_LOG WANDB_MODE WANDB_DISABLED WANDB_SILENT WANDB_PROJECT WANDB_ENTITY
 _tts2_auto_rlaunch_from_common "${BASH_SOURCE[1]:-}" "$@"
 
 VERSION_CANONICAL="$VERSION"
@@ -203,6 +209,7 @@ print_config() {
     echo "Version: ${VERSION_CANONICAL}"
     echo "Method Args: ${METHOD_ARGS}"
     echo "Teacher Mode: ${TEACHER_MODE}"
+    echo "Pairwise Reward: src/config/evolve_config.yaml pairwise_reward.enabled"
     echo "Sample Limit: ${LIMIT} (0 = full dataset)"
     echo "K: ${K}"
     echo "Resume: ${RESUME} (1 = resume from checkpoint)"

@@ -51,12 +51,27 @@ co_evolve:
   no_skip_consistent: false     # Don't skip consistent problems (CHANGED: false = skip consistent problems)
   force_evolve: false           # Force evolution even when NONE
   gamma: 0.9                    # Temporal score decay
-  consistency_weight: 1.0       # λ_cons: Bonus for result consistency (Eq. 7)
+  consistency_weight: 0.0       # λ_cons: disabled; use critic confidence only for utility ranking
+  add_consistency_bonus: false  # Pairwise reward add-on; uses consistency_weight when enabled
   min_active_ratio: 0.2         # Skip if active ratio < threshold
   none_supplement_ratio: 0.5    # Supplement ratio when target is NONE
   max_candidates_per_target: 4  # Max candidates per mutation target
   use_group_critic: true        # One critic call per problem instead of per candidate
+  group_critic_prompt: 1_score  # 1_score or 4_score
   tau: 5.0                      # Min confidence for consistency count (Eq. 8)
+
+# Critic parsing/error handling
+critic:
+  parse_retry_attempts: 1       # Retry malformed critic JSON this many times before assigning parse_failure_score
+  parse_failure_score: -100.0   # Default score for critic JSON parse failures after retries
+  execution_hard_caps:
+    error: -1                   # Execution errors are unusable but repairable in later rounds
+    timeout: 0                  # Timeouts should be regenerated with simpler/safer SQL
+    valid_empty: 0              # Empty results should preserve repair signal instead of being skipped
+
+# Reward model reranker
+pairwise_reward:
+  enabled: true
 
 # Experience mode (co-evolve with adaptive routing and auxiliary SQL)
 experience:
@@ -73,14 +88,12 @@ selection:
   uniform_seed: null                # Random seed (null = use global seed)
 
   # Softmax group selection (co-evolve)
-  # Temperature controls exploration-exploitation tradeoff:
-  # - High temperature (10.0) → uniform sampling (exploration)
-  # - Low temperature (1.0) → greedy sampling (exploitation)
-  softmax_use_linear_decay: true    # Enable linear temperature decay across iterations
-  softmax_temperature_start: 10.0   # Starting temperature (early rounds, exploration)
-  softmax_temperature_end: 2.5      # Ending temperature (late rounds, exploitation)
-  softmax_temperature_default: 1.0  # Default temperature when linear decay disabled
-  softmax_score_offset: 0.1         # Score offset for numerical stability
+  # Fixed temperature; no decay across iterations.
+  softmax_use_linear_decay: false
+  softmax_temperature_start: 1.0
+  softmax_temperature_end: 1.0
+  softmax_temperature_default: 1.0
+  softmax_score_offset: 1.0         # Score offset for numerical stability
 
 # Evaluation settings
 evaluation:

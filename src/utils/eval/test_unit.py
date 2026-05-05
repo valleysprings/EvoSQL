@@ -144,6 +144,48 @@ Question: Find all users who have placed orders over $100"""
         self.assertIn("EMPTY RESULT", prompt)
 
 
+class TestCriticExecutionEvidence(unittest.TestCase):
+    """Test critic prompt execution evidence formatting."""
+
+    def test_exec_status_includes_result_preview(self):
+        from utils.parser.llm import get_exec_status_string
+
+        status = get_exec_status_string(
+            {
+                'syntax_valid': True,
+                'has_result': True,
+                'num_rows': 1,
+                'result': [[217547]],
+            },
+            include_preview=True,
+        )
+
+        self.assertEqual(
+            status,
+            "valid_nonempty; num_rows=1; result_preview=[[217547]]",
+        )
+
+    def test_group_prompt_expands_candidate_block(self):
+        from base.critic import critic_group_prompt
+        from base.structures import Candidate
+
+        candidate = Candidate(
+            sql="SELECT 1;",
+            exec_info={
+                'syntax_valid': True,
+                'has_result': True,
+                'num_rows': 1,
+                'result': [[1]],
+            },
+        )
+
+        prompt = critic_group_prompt("Database: SQLite\nQuestion: test?", [candidate])
+
+        self.assertNotIn("{candidates_block}", prompt)
+        self.assertIn("Precomputed execution evidence: valid_nonempty", prompt)
+        self.assertIn("result_preview=[[1]]", prompt)
+
+
 class TestLineagePrompts(unittest.TestCase):
     """Test Lineage-Evolve prompt templates."""
 
@@ -959,6 +1001,7 @@ def run_tests(verbosity=2):
     print("PROMPT TESTS")
     print("="*60)
     suite.addTests(loader.loadTestsFromTestCase(TestIterationPrompts))
+    suite.addTests(loader.loadTestsFromTestCase(TestCriticExecutionEvidence))
     suite.addTests(loader.loadTestsFromTestCase(TestLineagePrompts))
     suite.addTests(loader.loadTestsFromTestCase(TestPromptParsing))
 

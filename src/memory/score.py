@@ -2,9 +2,10 @@
 Candidate score management for confidence, consistency, and utility.
 
 Key concepts:
-- Raw score: LLM verifier score (avg of 4 rubrics), set once by critic.py
+- Raw score: LLM verifier score, set once by critic.py
 - Confidence (Eq. 6): -1 for invalid, 0 for empty/TLE, raw_score otherwise
-- Utility (Eq. 7): u_t(c) = γ^(t - t(c)) · Conf(c) + λ_cons · Cons(c)
+- Utility: confidence mapped from 0-10 to 0-1 for valid candidates, plus
+  optional temporal decay and consistency bonus
 - Consistency (Eq. 8): Cons(c) = log(1 + |{c' ∈ Pt : Exec(c')=Exec(c), Conf(c') ≥ tau}|)
 
 Design: Each candidate is scored exactly once by the critic. raw_score and
@@ -81,6 +82,26 @@ def compute_utility(
     return decayed_conf + lambda_cons * consistency_bonus
 
 
+def normalize_valid_confidences(candidates: List["Candidate"]) -> Dict[int, float]:
+    """
+    Map valid candidates' confidence scores from 0-10 to [0, 1].
+
+    Invalid/error/empty/timeout candidates are intentionally excluded; their
+    utility is assigned directly from execution status and is not remapped.
+    """
+    valid_scored = [
+        c for c in candidates
+        if c.score_count > 0 and c.valid
+    ]
+    if not valid_scored:
+        return {}
+
+    return {
+        id(c): min(1.0, max(0.0, float(c.confidence) / 10.0))
+        for c in valid_scored
+    }
+
+
 # =============================================================================
 # Eq. 8: Consistency Score
 # =============================================================================
@@ -142,7 +163,7 @@ def update_candidate_scores(
     Then recompute dynamic scores for ALL scored candidates:
     - Eq. 6: Conf(c) from raw_score + exec_info
     - Eq. 8: Consistency bonus across pool
-    - Eq. 7: Utility with temporal decay
+    - Utility: normalized valid confidence with temporal decay
 
     Args:
         candidates: All pool candidates
@@ -166,8 +187,9 @@ def update_candidate_scores(
 
     # === Pass 3: Eq. 8 — Consistency bonuses ===
     consistency_bonuses = compute_consistency_bonuses(candidates, tau)
+    normalized_utilities = normalize_valid_confidences(candidates)
 
-    # === Pass 4: Eq. 7 — Utility ===
+    # === Pass 4: Utility ===
     for cand in candidates:
         if cand.score_count == 0:
             continue
@@ -176,8 +198,12 @@ def update_candidate_scores(
         cons_bonus = consistency_bonuses.get(result_hash, 0.0) if result_hash else 0.0
         cand.consistency_bonus = cons_bonus
 
+        if not cand.valid:
+            cand.utility = cand.confidence
+            continue
+
         cand.utility = compute_utility(
-            conf=cand.confidence,
+            conf=normalized_utilities.get(id(cand), 0.5),
             created_iter=cand.created_iter,
             current_iter=current_iter,
             gamma=gamma,

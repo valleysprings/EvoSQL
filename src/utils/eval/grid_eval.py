@@ -525,10 +525,21 @@ def run_grid_eval(
         checkpoint_file = os.path.join(args.output, 'checkpoints', 'problems_iter_0.pkl')
         pred_file = resolve_single_turn_pred_file(args.output, args.dataset)
 
-        if not os.path.exists(pred_file):
+        pred_missing = not os.path.exists(pred_file)
+        checkpoint_exists = os.path.exists(checkpoint_file)
+        pred_stale = (
+            checkpoint_exists
+            and not pred_missing
+            and os.path.getmtime(checkpoint_file) > os.path.getmtime(pred_file)
+        )
+        if pred_missing or pred_stale:
             if not os.path.exists(checkpoint_file):
                 raise FileNotFoundError(
                     f"Missing single-turn checkpoint: {checkpoint_file}"
+                )
+            if pred_stale:
+                logger.info(
+                    f"Prediction file is older than checkpoint; re-extracting: {pred_file}"
                 )
             extract_checkpoint(checkpoint_file, pred_file, max_candidates=args.K)
             logger.info(f"Extracted single-turn results to: {pred_file}")

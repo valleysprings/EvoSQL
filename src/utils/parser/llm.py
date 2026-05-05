@@ -12,6 +12,12 @@ import json as json_module
 from typing import Dict, Any, Optional, List
 
 from prompt.critic import MUTATION_TARGETS
+from utils.parser.args import get_nested, load_yaml_config
+
+
+def _get_parse_failure_score() -> float:
+    """Read parse-failure score from evolve_config.yaml."""
+    return float(get_nested(load_yaml_config(), 'critic', 'parse_failure_score', default=-100.0))
 
 
 # =============================================================================
@@ -186,6 +192,8 @@ def _parse_json_data(data: Dict) -> Optional[Dict[str, Any]]:
     Expected JSON format:
     {
         "reasoning": "<step-by-step analysis>",
+        "score": 0-10,
+        # or:
         "scores": {"alignment": 0-10, "schema": 0-10, "logic": 0-10, "completeness": 0-10},
         "requirement_checklist": [{"requirement": "...", "status": "met|partial|missing", "evidence": "..."}],
         "discrepancy_summary": "<semantic gap or 'none'>",
@@ -196,13 +204,13 @@ def _parse_json_data(data: Dict) -> Optional[Dict[str, Any]]:
         "target": ["TARGET1", "TARGET2"]
     }
 
-    CONFIDENCE = avg(alignment, schema, logic, completeness)
+    CONFIDENCE = avg(actual returned score rubrics)
     """
     if not isinstance(data, dict):
         return None
 
     # Check if it has expected keys
-    if 'scores' not in data and 'target' not in data:
+    if 'score' not in data and 'scores' not in data and 'target' not in data:
         return None
 
     result = {
@@ -210,6 +218,8 @@ def _parse_json_data(data: Dict) -> Optional[Dict[str, Any]]:
         'reasoning': '',
         'target': None,
         'targets': [],
+        'scores': {},
+        'score_fields': [],
         'verification_sqls': [],
         'requirement_checklist': [],
         'discrepancy_summary': '',
@@ -220,40 +230,45 @@ def _parse_json_data(data: Dict) -> Optional[Dict[str, Any]]:
     }
 
     try:
-        # Extract scores - all required
-        scores = data.get('scores')
-        if scores is None:
-            raise ValueError("Missing 'scores' field")
-        if not isinstance(scores, dict):
-            raise ValueError(f"'scores' must be dict, got {type(scores)}")
+        # Extract the actual score rubrics returned by the prompt. Single-score
+        # prompts should remain single-score; do not expand them to four fields.
+        raw_scores = data.get('scores')
+        if raw_scores is None and 'score' in data:
+            raw_scores = {'score': data.get('score')}
+        elif raw_scores is None and 'confidence' in data:
+            raw_scores = {'score': data.get('confidence')}
 
-        # Extract each score - all required (accept 'alignment' or legacy 'syntax')
-        if 'alignment' not in scores and 'syntax' not in scores:
-            raise ValueError("Missing 'alignment' score")
-        if 'schema' not in scores:
-            raise ValueError("Missing 'schema' score")
-        if 'logic' not in scores:
-            raise ValueError("Missing 'logic' score")
-        if 'completeness' not in scores:
-            raise ValueError("Missing 'completeness' score")
+        if raw_scores is None:
+            raise ValueError("Missing 'score' or 'scores' field")
+        if isinstance(raw_scores, (int, float, str)):
+            raw_scores = {'score': raw_scores}
+        if not isinstance(raw_scores, dict):
+            raise ValueError(f"'scores' must be dict or scalar, got {type(raw_scores)}")
 
-        result['alignment'] = min(10, max(0, float(scores.get('alignment', scores.get('syntax', 0)))))
-        result['schema'] = min(10, max(0, float(scores['schema'])))
-        result['logic'] = min(10, max(0, float(scores['logic'])))
-        result['completeness'] = min(10, max(0, float(scores['completeness'])))
+        normalized_scores = {}
+        for key, value in raw_scores.items():
+            field = 'alignment' if key == 'syntax' else str(key)
+            if field == 'confidence':
+                field = 'score'
+            normalized_scores[field] = min(10, max(-1, float(value)))
+
+        if not normalized_scores:
+            raise ValueError("No parseable score fields")
+
+        result['scores'] = normalized_scores
+        result['score_fields'] = list(normalized_scores.keys())
+        for field, value in normalized_scores.items():
+            result[field] = value
         result['parsed'] = True
 
-        # CONFIDENCE = avg(alignment, schema, logic, completeness)
-        # Equal weight — no single dimension dominates
-        result['confidence'] = (result['alignment'] + result['schema'] + result['logic'] + result['completeness']) / 4.0
+        result['confidence'] = sum(normalized_scores.values()) / len(normalized_scores)
 
     except (ValueError, KeyError, TypeError) as e:
-        # Parse failed - mark with confidence=-1 for training data collection
-        result['confidence'] = -1.0
-        result['alignment'] = -1.0
-        result['schema'] = -1.0
-        result['logic'] = -1.0
-        result['completeness'] = -1.0
+        # Parse failed - make malformed critic outputs obvious in logs/data.
+        parse_failure_score = _get_parse_failure_score()
+        result['confidence'] = parse_failure_score
+        result['scores'] = {}
+        result['score_fields'] = []
         result['parse_error'] = str(e)
 
     # Extract target(s) - optional legacy field
@@ -400,31 +415,33 @@ def parse_score_and_target(response: str) -> Dict[str, Any]:
     Expected JSON format:
     {
         "reasoning": "<step-by-step analysis>",
+        "score": 0-10,
+        // or
         "scores": {"alignment": 0-10, "schema": 0-10, "logic": 0-10, "completeness": 0-10},
         "issues": "<specific issues found>",
         "target": "<mutation target>"
     }
 
-    CONFIDENCE = avg(alignment, schema, logic, completeness)
+    CONFIDENCE = avg(actual returned score rubrics)
 
     Args:
         response: Raw detector response text (should contain JSON)
 
     Returns:
         Dict with keys:
-            - alignment, schema, logic, completeness: int (0-10)
-            - confidence: int (computed = avg of 4 scores)
+            - scores: actual returned score rubrics
+            - score_fields: score rubric names
+            - confidence: float (computed = avg of returned rubrics)
             - issues: str
             - reasoning: str (detector's analysis chain)
             - target: str or None (None means parse failed)
     """
     # Default result for parse failures
+    parse_failure_score = _get_parse_failure_score()
     result = {
-        'alignment': 0,
-        'schema': 0,
-        'logic': 0,
-        'completeness': 0,
-        'confidence': 0,
+        'confidence': parse_failure_score,
+        'scores': {},
+        'score_fields': [],
         'issues': 'Parse failed',
         'reasoning': '',
         'target': None,
@@ -581,7 +598,30 @@ def _validate_verifications(verifications: List[Dict]) -> List[Dict[str, Any]]:
 # UTILITY FUNCTIONS
 # =============================================================================
 
-def get_exec_status_string(exec_info: Dict[str, Any]) -> str:
+def _format_exec_result_preview(result: Any, max_rows: int = 3, max_chars: int = 500) -> str:
+    """Format a compact execution-result preview for critic prompts."""
+    if result is None:
+        return ""
+
+    preview = result
+    if isinstance(result, list) and len(result) > max_rows:
+        preview = result[:max_rows]
+
+    try:
+        text = json_module.dumps(preview, ensure_ascii=False)
+    except (TypeError, ValueError):
+        text = str(preview)
+
+    if isinstance(result, list) and len(result) > max_rows:
+        text = f"{text} ... ({len(result)} rows total)"
+
+    if len(text) > max_chars:
+        text = text[:max_chars].rstrip() + "..."
+
+    return text
+
+
+def get_exec_status_string(exec_info: Dict[str, Any], include_preview: bool = False) -> str:
     """
     Convert execution info to human-readable string.
 
@@ -589,19 +629,28 @@ def get_exec_status_string(exec_info: Dict[str, Any]) -> str:
         exec_info: Execution result dict
 
     Returns:
-        Status string like "Success: 10 rows" or "Error: syntax error"
+        Status string with a machine-readable execution assessment.
     """
     if not exec_info:
-        return "Not executed"
+        return "not_executed; exec_info=<missing>"
     if exec_info.get('timeout', False):
-        return "Timeout"
+        error_msg = exec_info.get('error_msg') or 'Execution timeout'
+        return f"timeout; error_msg={str(error_msg)[:120]}"
     if exec_info.get('error_msg'):
-        return f"Error: {exec_info['error_msg'][:50]}"
+        return f"error; error_msg={str(exec_info['error_msg'])[:120]}"
     if exec_info.get('syntax_valid', False):
         if exec_info.get('has_result', False):
-            return f"Success: {exec_info.get('num_rows', 0)} rows"
-        return "Valid but no result"
-    return "Invalid SQL"
+            status = f"valid_nonempty; num_rows={exec_info.get('num_rows', 0)}"
+            if include_preview:
+                preview = _format_exec_result_preview(exec_info.get('result'))
+                if preview:
+                    status = f"{status}; result_preview={preview}"
+            return status
+        status = f"valid_empty; num_rows={exec_info.get('num_rows', 0)}"
+        if include_preview:
+            status = f"{status}; result_preview=[]"
+        return status
+    return "error; error_msg=Invalid SQL"
 
 
 # =============================================================================

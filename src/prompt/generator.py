@@ -11,6 +11,13 @@ Prompt building functions are in base/generator.py.
 
 GENERATION_INSTRUCTIONS = '''Think step by step, then output your final SQL in ```sql``` blocks like this:
 
+Before writing the final SQL, check:
+- For highest/lowest/top/bottom/oldest/newest questions, use MAX/MIN or ORDER BY ... LIMIT 1 unless the question explicitly asks for all tied rows. Plural nouns alone, such as "which districts have the highest", usually still mean top-1.
+- Return only the requested columns, in the requested order.
+- Percent/rate values may be stored as decimal fractions such as 0.3 or 0.9049. Do not multiply by 100 unless asked.
+- If the question defines a rate as numerator / denominator, prefer computing that ratio directly; otherwise a matching `Percent (%) ...` column can be used as the decimal rate.
+- Prefer stable ID joins over name joins when schema keys are available.
+
 ```sql
 SELECT column FROM table WHERE condition;
 ```'''
@@ -38,6 +45,11 @@ Each card contains the current SQL, its execution summary, and the critic issue 
 {candidates_section}
 
 Synthesize the strongest ideas across the cards. Fix the diagnosed issues and output exactly ONE refined SQL in ```sql``` tags:
+
+Checklist for the refined SQL:
+- Highest/lowest/top/bottom/oldest/newest usually needs MAX/MIN or ORDER BY ... LIMIT 1; use a MAX/MIN subquery only when all tied rows are explicitly requested.
+- Keep the exact requested output columns and order.
+- Percent/rate columns can be decimal fractions. Compute explicit numerator / denominator formulas directly when the question provides them.
 
 ```sql
 SELECT column FROM table WHERE condition;
@@ -69,6 +81,11 @@ AGGREGATED_MUTATION_ADAPTIVE_TEMPLATE = """{question}
 {candidates_section}
 
 Use the experience plus each candidate's execution summary and critic issue summary to produce exactly ONE improved SQL in ```sql``` tags:
+
+Checklist:
+- Highest/lowest/top/bottom/oldest/newest usually needs MAX/MIN or ORDER BY ... LIMIT 1; use a MAX/MIN subquery only when all tied rows are explicitly requested.
+- Keep the exact requested output columns and order.
+- Percent/rate columns can be decimal fractions. Compute explicit numerator / denominator formulas directly when the question provides them.
 
 ```sql
 SELECT column FROM table WHERE condition;

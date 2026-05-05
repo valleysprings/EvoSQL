@@ -43,11 +43,11 @@ SQL to evaluate:
 {sql}
 ```
 
-Execution: {exec_status}
+Precomputed execution evidence: {exec_status}
 
 ## Reference availability
 No teacher-only reference answer is provided.
-Judge semantic correctness from the question and execution evidence only.
+The SQL has already been executed before this prompt was built. Judge semantic correctness from the question, SQL, schema context, and precomputed execution evidence only.
 
 ## Task
 1. Score the candidate on the four dimensions below.
@@ -57,44 +57,66 @@ Judge semantic correctness from the question and execution evidence only.
 
 **alignment** (question→SQL semantic alignment):
 - 10: Every requirement is correctly mapped to SQL
-- 7-8: Most requirements correct, 1 minor omission or extra output
-- 4-6: Missing a key requirement, or answering a different question
-- 0-3: SQL is unrelated to the question
+- 9: Correct answer with only harmless wording/alias/style differences
+- 5-8: Reserved only for near-correct answers with no semantic or execution-evidence conflict; use sparingly
+- <=4: Mostly answers the question but has any minor semantic, output, faithfulness, or execution-result issue
+- <=3: Missing a key requirement, wrong metric/filter/entity, or answering a different question
+- <=2: SQL is unrelated or fundamentally answers a different question
 
 **schema** (table/column/type correctness):
 - 10: All tables, columns, types perfectly correct
-- 7-8: Minor issue (e.g., suboptimal column choice but still works)
-- ≤6: Wrong column name used
+- 9: Valid schema use with only harmless alias/style differences
+- 5-8: Reserved only for near-perfect schema use with no semantic risk; use sparingly
+- <=4: Minor schema issue, suboptimal table/column choice, or semantically safe but questionable schema choice
+- <=3: Wrong column name used
 - ≤5: Text column missing quotes or int column with quotes
 - ≤4: Wrong table name or missing table
 
 **logic** (JOIN/WHERE/GROUP BY/aggregation correctness):
 - 10: All clauses logically correct
-- 7-8: Minor logic issue (e.g., ASC vs DESC)
-- ≤6: Wrong JOIN condition
+- 9: Correct logic with only harmless robustness/style differences
+- 5-8: Reserved only for near-perfect logic with no semantic or execution-evidence conflict; use sparingly
+- <=4: Mostly correct logic with any minor clause, ordering, arithmetic, NULL, or result-faithfulness issue
+- <=3: Wrong JOIN condition
 - ≤5: Missing required WHERE filter
 - ≤4: Wrong aggregation function or missing GROUP BY
 
 **completeness** (output fully answers the question):
 - 10: Output exactly matches what the question asks
-- 7-8: Mostly complete, minor extra or missing info
-- ≤7: Unnecessary extra columns in output
-- ≤6: Missing LIMIT/OFFSET when needed
+- 9: Complete answer with only harmless alias/style differences
+- 5-8: Reserved only for near-perfect output with no extra/missing requested information; use sparingly
+- <=4: Mostly complete but has any minor extra column, missing info, output-shape, or result-faithfulness issue
+- <=4: Unnecessary extra columns in output
+- <=4: Missing LIMIT/OFFSET when needed
 - ≤5: Missing required output columns
 
 Important:
 - Execution success does NOT imply semantic correctness.
+- If execution includes `result_preview=...`, use it as evidence for output shape, NULLs, scalar values, duplicated rows, and implausible aggregates.
+- A query with a wrong metric, wrong aggregation granularity, missing required filter, wrong top/bottom logic, or wrong output columns is not a 9-10 even if it executes.
+- `Percent (%) ...` columns in these datasets are usually decimal rates in [0, 1], not necessarily values multiplied by 100. Do not penalize a decimal percentage/rate merely because it is not multiplied by 100.
+- If the question defines a rate as numerator / denominator, direct computation is safest for exact execution matching. A matching precomputed `Percent (%) ...` column can be semantically equivalent, but check the SQL and result evidence instead of penalizing it automatically.
+- Do not claim a candidate uses a precomputed percentage if its SQL actually computes the numerator / denominator expression.
 - Empty result is a strong negative signal and usually indicates wrong filters, joins, or granularity.
 - Timeout is not an acceptable final candidate and should trigger repair.
 - Scores of 9-10 are rare and require a truly correct query.
 
+Strict caps:
+- Any minor semantic, schema-choice, logic, output-shape, or execution-result-faithfulness issue: affected dimension <= 4.
+- Wrong metric/numerator/denominator/aggregate: alignment <= 5, logic <= 5, completeness <= 5.
+- Wrong grouping level or duplicated join rows changing the answer: alignment <= 6, logic <= 5, completeness <= 6.
+- Missing or wrong required filter/entity/category: alignment <= 6, logic <= 6, completeness <= 6.
+- Extra selected columns not requested: completeness <= 4; if they change exact-result equivalence, alignment <= 4 and completeness <= 4.
+- Wrong ORDER BY/LIMIT/top-bottom semantics: alignment <= 6, logic <= 6, completeness <= 6.
+- For highest/lowest/top/bottom/oldest/newest questions, missing LIMIT 1 or equivalent scalar MAX/MIN is a material issue unless all tied rows are explicitly requested. Plural nouns alone do not require all ties.
+- If the candidate has a material semantic error, at least one of alignment, logic, or completeness must be <= 4.
+
 ## Output
-```json
+Return exactly this JSON object shape:
 {{
   "scores": {{"alignment": <0-10>, "schema": <0-10>, "logic": <0-10>, "completeness": <0-10>}},
   "issues": "<specific fix needed, or 'none' if correct>"
 }}
-```
 """
 
 SCORE_AND_TARGET_TEMPLATE_WITH_GT = """Evaluate this SQL query as a strict SQL teacher.
@@ -106,7 +128,7 @@ SQL to evaluate:
 {sql}
 ```
 
-Execution: {exec_status}
+Precomputed execution evidence: {exec_status}
 
 ## Teacher-only reference answer
 ```sql
@@ -127,251 +149,257 @@ Only summarize discrepancies in natural language.
 
 **alignment** (question→SQL semantic alignment):
 - 10: Every requirement is correctly mapped to SQL
-- 7-8: Most requirements correct, 1 minor omission or extra output
-- 4-6: Missing a key requirement, or answering a different question
-- 0-3: SQL is unrelated to the question
+- 9: Correct answer with only harmless wording/alias/style differences
+- 5-8: Reserved only for near-correct answers with no semantic or execution-evidence conflict; use sparingly
+- <=4: Mostly answers the question but has any minor semantic, output, faithfulness, or execution-result issue
+- <=3: Missing a key requirement, wrong metric/filter/entity, or answering a different question
+- <=2: SQL is unrelated or fundamentally answers a different question
 
 **schema** (table/column/type correctness):
 - 10: All tables, columns, types perfectly correct
-- 7-8: Minor issue (e.g., suboptimal column choice but still works)
-- ≤6: Wrong column name used
+- 9: Valid schema use with only harmless alias/style differences
+- 5-8: Reserved only for near-perfect schema use with no semantic risk; use sparingly
+- <=4: Minor schema issue, suboptimal table/column choice, or semantically safe but questionable schema choice
+- <=3: Wrong column name used
 - ≤5: Text column missing quotes or int column with quotes
 - ≤4: Wrong table name or missing table
 
 **logic** (JOIN/WHERE/GROUP BY/aggregation correctness):
 - 10: All clauses logically correct
-- 7-8: Minor logic issue (e.g., ASC vs DESC)
-- ≤6: Wrong JOIN condition
+- 9: Correct logic with only harmless robustness/style differences
+- 5-8: Reserved only for near-perfect logic with no semantic or execution-evidence conflict; use sparingly
+- <=4: Mostly correct logic with any minor clause, ordering, arithmetic, NULL, or result-faithfulness issue
+- <=3: Wrong JOIN condition
 - ≤5: Missing required WHERE filter
 - ≤4: Wrong aggregation function or missing GROUP BY
 
 **completeness** (output fully answers the question):
 - 10: Output exactly matches what the question asks
-- 7-8: Mostly complete, minor extra or missing info
-- ≤7: Unnecessary extra columns in output
-- ≤6: Missing LIMIT/OFFSET when needed
+- 9: Complete answer with only harmless alias/style differences
+- 5-8: Reserved only for near-perfect output with no extra/missing requested information; use sparingly
+- <=4: Mostly complete but has any minor extra column, missing info, output-shape, or result-faithfulness issue
+- <=4: Unnecessary extra columns in output
+- <=4: Missing LIMIT/OFFSET when needed
 - ≤5: Missing required output columns
 
 Important:
 - Execution success does NOT imply semantic correctness.
+- If execution includes `result_preview=...`, use it as evidence for output shape, NULLs, scalar values, duplicated rows, and implausible aggregates.
+- A query with a wrong metric, wrong aggregation granularity, missing required filter, wrong top/bottom logic, or wrong output columns is not a 9-10 even if it executes.
+- `Percent (%) ...` columns in these datasets are usually decimal rates in [0, 1], not necessarily values multiplied by 100. Do not penalize a decimal percentage/rate merely because it is not multiplied by 100.
+- If the question defines a rate as numerator / denominator, direct computation is safest for exact execution matching. A matching precomputed `Percent (%) ...` column can be semantically equivalent, but check the SQL and result evidence instead of penalizing it automatically.
+- Do not claim a candidate uses a precomputed percentage if its SQL actually computes the numerator / denominator expression.
 - Empty result is a strong negative signal and usually indicates wrong filters, joins, or granularity.
 - Timeout is not an acceptable final candidate and should trigger repair.
 - Scores of 9-10 are rare and require a truly correct query.
 
+Strict caps:
+- Any minor semantic, schema-choice, logic, output-shape, or execution-result-faithfulness issue: affected dimension <= 4.
+- Wrong metric/numerator/denominator/aggregate: alignment <= 5, logic <= 5, completeness <= 5.
+- Wrong grouping level or duplicated join rows changing the answer: alignment <= 6, logic <= 5, completeness <= 6.
+- Missing or wrong required filter/entity/category: alignment <= 6, logic <= 6, completeness <= 6.
+- Extra selected columns not requested: completeness <= 4; if they change exact-result equivalence, alignment <= 4 and completeness <= 4.
+- Wrong ORDER BY/LIMIT/top-bottom semantics: alignment <= 6, logic <= 6, completeness <= 6.
+- For highest/lowest/top/bottom/oldest/newest questions, missing LIMIT 1 or equivalent scalar MAX/MIN is a material issue unless all tied rows are explicitly requested. Plural nouns alone do not require all ties.
+- If the candidate has a material semantic error, at least one of alignment, logic, or completeness must be <= 4.
+
 ## Output
-```json
+Return exactly this JSON object shape:
 {{
   "scores": {{"alignment": <0-10>, "schema": <0-10>, "logic": <0-10>, "completeness": <0-10>}},
   "issues": "<specific fix needed, or 'none' if correct>"
 }}
-```
 """
 
 
-# GROUP_SCORE_AND_TARGET_TEMPLATE_NO_GT = """Evaluate a batch of SQL candidates as a strict SQL teacher.
-
-# {question}
-
-# ## Prior cumulative summary
-# {prior_cumulative_summary}
-
-# ## Candidates
-# {candidates_block}
-
-# ## Reference availability
-# No teacher-only reference answer is provided.
-# Judge semantic correctness from the question and execution evidence only.
-
-# ## Task
-# For each candidate:
-# 1. Score the candidate on the four dimensions below.
-# 2. Write a concise issue summary describing what is wrong.
-
-# Important:
-# - Execution success does NOT imply semantic correctness.
-# - Empty result is a strong negative signal and usually indicates wrong filters, joins, or granularity.
-# - Timeout is not an acceptable final candidate and should trigger repair.
-# - Scores of 9-10 are rare and require a truly correct query.
-
-# ## Cumulative summary update rule
-# - You must always return `cumulative_summary`.
-# - If the prior cumulative summary is `None yet.`, this is the first round. Initialize `cumulative_summary` from the current batch only.
-# - Otherwise, update the prior cumulative summary instead of rewriting it from scratch.
-# - Keep it short and operational. Organize it in this order:
-#   1. execution pattern
-#   2. recurring issue patterns
-#   3. carry-forward repair guidance for the next generator round
-# - Do not include SQL code. Do not mention hidden references. Do not output extra sections outside the JSON.
-
-# ## Output
-# ```json
-# {{
-#   "cumulative_summary": "<updated cumulative summary across all rounds so far for this problem>",
-#   "evaluations": [
-#     {{
-#       "candidate_index": 1,
-#       "scores": {{"alignment": <0-10>, "schema": <0-10>, "logic": <0-10>, "completeness": <0-10>}},
-#       "issues": "<specific fix needed, or 'none' if correct>"
-#     }}
-#   ]
-# }}
-# ```
-# """
-
-
-GROUP_SCORE_AND_TARGET_TEMPLATE_NO_GT = """Evaluate a batch of SQL candidates as a strict SQL teacher.
+GROUP_SCORE_AND_TARGET_TEMPLATE_NO_GT_4_SCORE = """Evaluate a batch of SQL candidates as a strict SQLite Text-to-SQL judge.
 
 {question}
 
 ## Prior cumulative summary
 {prior_cumulative_summary}
 
-## Candidates
+Use the prior summary only as short context. Current SQL and execution evidence are authoritative.
+
+## Candidate SQL and Precomputed Execution Evidence
 {candidates_block}
 
-## Reference availability
-No teacher-only reference answer is provided.
-Judge semantic correctness from the natural-language question, schema, schema comments/example values, and execution evidence only.
+## Task
+For each candidate, classify execution, score four dimensions, and write a concrete issue.
+No teacher-only reference answer is available. The SQL has already been executed; do not invent execution results.
+When the candidate is wrong, `issues` must name both the problem and the repair. Prefer this format: `"problem: ...; fix: ..."`.
 
-## Evaluation principles
+## Score fields
+- `alignment`: maps the natural-language question to the SQL, including metric, entity, filters, requested outputs, and execution-result faithfulness.
+- `schema`: valid SQLite tables/columns/aliases/literals and appropriate schema fields.
+- `logic`: joins, filters, grouping, aggregation, arithmetic, ordering, LIMIT, and NULL/zero handling.
+- `completeness`: returns exactly the requested columns/rows/shape, no missing or extra output.
 
-You are evaluating SQL for SQLite.
+Use integer scores from -1 to 10. Scores 9-10 require a truly correct query. If any material or minor semantic/output/result issue exists, the affected dimension should be <= 4. Do not use 7-8 for "mostly correct with an issue".
 
-Execution success does NOT imply semantic correctness. A query can execute successfully but still be wrong because of an incorrect join, wrong filter column, wrong literal value, wrong aggregation, wrong ordering, wrong granularity, or wrong selected columns.
+## Hard caps
+- `error`: All fields set to {execution_error_score}.
+- `timeout`: All fields set to {execution_timeout_score}.
+- `valid_empty`: All fields set to {execution_valid_empty_score}.
+- Wrong metric, numerator/denominator, aggregate, granularity, required filter/entity/category, requested output columns, or top/bottom direction/LIMIT: affected alignment/logic/completeness <= 4.
+- Extra selected columns not requested: completeness <= 4; if exact-result equivalence changes, alignment <= 4 too.
+- Highest/lowest/top/bottom/oldest/newest usually needs MAX/MIN or ORDER BY ... LIMIT 1. Return all ties only if explicitly requested; plural nouns alone do not require all ties.
+- Even for `error`, `timeout`, or `valid_empty`, do not only state the failure type. Include a repair hint in `issues` so the next generator round can fix it.
 
-Execution evidence is mandatory:
-- First classify each candidate's execution as exactly one of:
-  - `valid_nonempty`: executes successfully and returns one or more rows.
-  - `valid_empty`: executes successfully but returns no rows.
-  - `error`: execution fails with an error.
-  - `timeout`: execution times out.
-- Do not invent execution errors. The execution assessment must be consistent with the provided Execution line.
-- Empty result is a strong negative signal for listing, ranking, counting, comparison, or retrieval questions, unless the question explicitly allows an empty answer.
-- Timeout is not an acceptable final candidate and should trigger repair.
+## Few-shot calibration examples
+Example 1: Rate/percent columns.
+Question says "rate = numerator / denominator". A candidate using a matching stored percentage/rate decimal column may be semantically valid because such columns are often stored as decimals like 0.3 or 0.8295. Do not penalize it just because it is not multiplied by 100. If another candidate computes `numerator / denominator`, do not claim it uses a precomputed percent column.
 
-Schema and value-hint evidence is mandatory:
-- Use table definitions, column names, column comments, and example values as evidence.
-- For text filters, verify that the literal value is plausible for the selected column.
-- If a filter literal appears in another column's examples or description, treat the candidate as likely using the wrong schema field.
-- Do not assume two columns are interchangeable unless the schema clearly supports it.
-- Check selected columns carefully. Returning extra columns may reduce completeness if the question asks only for a specific value.
+Example 2: Extrema.
+Question: "Which items have the highest value? List item id and name."
+- `SELECT item_id, name FROM items ORDER BY value DESC;` is wrong/incomplete: it returns the full sorted table, not the top answer. Cap logic/completeness <= 4.
+- `SELECT item_id, name FROM items ORDER BY value DESC LIMIT 1;` is correct unless the question explicitly asks for all ties.
 
-## Scoring dimensions
+Example 3: Requested outputs.
+Question asks for columns A and B. Returning A and B in a different order is acceptable if evaluation is column-invariant. But omitting B, returning the wrong column C, or adding unrelated helper columns should lower completeness.
 
-Score each candidate using integers from 0 to 10.
+Example 4: Execution evidence.
+If result_preview is empty, wrong shape, NULL where a concrete answer is expected, duplicated by a join, or conflicts with the requested scalar/listing form, penalize alignment/logic/completeness even if SQL executes.
 
-- `alignment`: Does the query answer exactly the natural-language question, including the correct target population, requested metric, and requested output?
-- `schema`: Does the query use valid SQLite syntax and correct tables, columns, aliases, literals, and schema fields?
-- `logic`: Are joins, filters, arithmetic, aggregation, grouping, ordering, limits, null handling, and zero-division handling logically correct?
-- `completeness`: Does the query fully satisfy the requested output format, ordering, limit, and required columns without missing or unnecessary information?
+Example 5: Candidate independence.
+Do not copy identical issues or scores across candidates unless their SQL and execution behavior are truly equivalent.
 
-Scores of 9-10 are rare and require a truly correct query.
+## Cumulative summary
+Return `cumulative_summary`. Keep only: execution pattern; recurring issue pattern; repair guidance. Do not include SQL code.
 
-## Strict score caps
-
-Apply these caps whenever relevant. These are maximum scores, not suggested scores.
-
-- If execution assessment is `error`:
-  - `schema <= 3`
-  - `logic <= 3`
-  - `completeness <= 3`
-
-- If execution assessment is `timeout`:
-  - `logic <= 4`
-  - `completeness <= 4`
-
-- If execution assessment is `valid_empty` for a question that expects existing rows:
-  - `alignment <= 6`
-  - `logic <= 6`
-  - `completeness <= 6`
-
-- If the candidate uses the wrong column for the main entity, category, or filter condition:
-  - `alignment <= 5`
-  - `schema <= 7`
-  - `logic <= 5`
-
-- If the candidate uses an implausible text literal for the chosen column based on schema comments/example values:
-  - `alignment <= 6`
-  - `schema <= 7`
-  - `logic <= 6`
-
-- If the candidate computes the wrong metric or uses the wrong numerator/denominator:
-  - `alignment <= 5`
-  - `logic <= 5`
-  - `completeness <= 5`
-
-- If the candidate orders in the wrong direction for highest/lowest/top/bottom questions:
-  - `alignment <= 6`
-  - `logic <= 6`
-  - `completeness <= 6`
-
-- If the candidate misses a required LIMIT, required grouping, required aggregation, or required filter:
-  - `alignment <= 6`
-  - `logic <= 6`
-  - `completeness <= 6`
-
-- If the candidate selects extra columns not requested:
-  - `completeness <= 8`, unless the extra columns are necessary identifiers for interpreting the answer.
-
-- If the candidate is semantically correct but less robust because it does not guard against division by zero:
-  - `logic <= 9`
-
-## Score and issue consistency
-
-The issue summary must be consistent with the scores.
-
-- If `issues` is `"none"`, all four scores should usually be 9 or 10.
-- If `issues` is not `"none"`, at least one score must be below 9.
-- If `issues` mentions a syntax error, runtime error, missing column, or invalid alias, then `schema`, `logic`, and `completeness` must all be below 6.
-- If all four scores are 9 or 10, `issues` must be `"none"` or only mention a negligible style concern.
-- Never output a score below 0 or above 10.
-
-## Cumulative summary update rule
-
-You must always return `cumulative_summary`.
-
-If the prior cumulative summary is `None yet.`, this is the first round. Initialize `cumulative_summary` from the current batch only.
-
-Otherwise, update the prior cumulative summary instead of rewriting it from scratch.
-
-Keep it short and operational. Organize it in this order:
-
-1. `execution pattern`: summarize whether candidates are valid, empty, error, or timeout.
-2. `recurring issue patterns`: summarize repeated semantic/schema/logic mistakes.
-3. `carry-forward repair guidance`: give concise repair guidance for the next generator round.
-
-Rules for `cumulative_summary`:
-- Do not include SQL code.
-- Do not mention hidden references.
-- When candidates are valid but empty, identify the likely wrong predicate, join, or granularity in natural language.
-- Use schema comments/example values to explain likely repair directions.
-- Keep the summary concise.
-
-## Output requirements
-
-Return exactly one valid JSON object and nothing else.
-
-Do not use Markdown.
-Do not wrap the JSON in code fences.
-Do not output explanations outside the JSON.
-The response must be parseable by `json.loads`.
-
-## Output schema
-
+## Output
+Return exactly one valid JSON object:
 {{
-  "cumulative_summary": "<updated cumulative summary across all rounds so far for this problem>",
+  "cumulative_summary": "<Detailed updated summary>",
   "evaluations": [
     {{
       "candidate_index": 1,
       "execution_assessment": "valid_nonempty | valid_empty | error | timeout",
-      "scores": {{
-        "alignment": <integer 0-10>,
-        "schema": <integer 0-10>,
-        "logic": <integer 0-10>,
-        "completeness": <integer 0-10>
-      }},
-      "issues": "<specific fix needed, or 'none' if correct>"
+      "scores": {{"alignment": <-1..10>, "schema": <-1..10>, "logic": <-1..10>, "completeness": <-1..10>}},
+      "issues": "<problem plus concrete fix, or 'none' if correct>"
     }}
   ]
 }}
+"""
+
+
+GROUP_SCORE_AND_TARGET_TEMPLATE_NO_GT_1_SCORE = """Evaluate a batch of SQL candidates as a strict SQLite Text-to-SQL judge.
+
+{question}
+
+## Prior cumulative summary
+{prior_cumulative_summary}
+
+Use the prior summary only as short context. Current SQL and execution evidence are authoritative.
+
+## Candidate SQL and Precomputed Execution Evidence
+{candidates_block}
+
+## Task
+For each candidate, classify execution, assign one scalar quality score, and write a concrete issue.
+No teacher-only reference answer is available. The SQL has already been executed; do not invent execution results.
+When the candidate is wrong, `issues` must name both the problem and the repair. Prefer this format: `"problem: ...; fix: ..."`.
+
+## Score field
+- `score`: overall Text-to-SQL correctness and usefulness, including natural-language alignment, schema validity, SQL logic, requested output shape, and execution-result faithfulness.
+
+Use an integer score from -1 to 10. Scores 9-10 require a truly correct query. If any material or minor semantic/output/result issue exists, `score` should be <= 4. Do not use 7-8 for "mostly correct with an issue".
+
+## Hard caps
+- `error`: score set to {execution_error_score}.
+- `timeout`: score set to {execution_timeout_score}.
+- `valid_empty`: score set to {execution_valid_empty_score}.
+- Wrong metric, numerator/denominator, aggregate, granularity, required filter/entity/category, requested output columns, or top/bottom direction/LIMIT: score <= 4.
+- Extra selected columns not requested: score <= 4; if exact-result equivalence changes, score <= 4 too.
+- Highest/lowest/top/bottom/oldest/newest usually needs MAX/MIN or ORDER BY ... LIMIT 1. Return all ties only if explicitly requested; plural nouns alone do not require all ties.
+- Even for `error`, `timeout`, or `valid_empty`, do not only state the failure type. Include a repair hint in `issues` so the next generator round can fix it.
+
+## Few-shot calibration examples
+Example 1: Rate/percent columns.
+Question says "rate = numerator / denominator". A candidate using a matching stored percentage/rate decimal column may be semantically valid because such columns are often stored as decimals like 0.3 or 0.8295. Do not penalize it just because it is not multiplied by 100. If another candidate computes `numerator / denominator`, do not claim it uses a precomputed percent column.
+
+Example 2: Extrema.
+Question: "Which items have the highest value? List item id and name."
+- `SELECT item_id, name FROM items ORDER BY value DESC;` is wrong/incomplete: it returns the full sorted table, not the top answer. Cap score <= 4.
+- `SELECT item_id, name FROM items ORDER BY value DESC LIMIT 1;` is correct unless the question explicitly asks for all ties.
+
+Example 3: Requested outputs.
+Question asks for columns A and B. Returning A and B in a different order is acceptable if evaluation is column-invariant. But omitting B, returning the wrong column C, or adding unrelated helper columns should lower score.
+
+Example 4: Execution evidence.
+If result_preview is empty, wrong shape, NULL where a concrete answer is expected, duplicated by a join, or conflicts with the requested scalar/listing form, lower score even if SQL executes.
+
+Example 5: Candidate independence.
+Do not copy identical issues or scores across candidates unless their SQL and execution behavior are truly equivalent.
+
+## Cumulative summary
+Return `cumulative_summary`. Keep only: execution pattern; recurring issue pattern; repair guidance. Do not include SQL code.
+
+## Output
+Return exactly one valid JSON object:
+{{
+  "cumulative_summary": "<Detailed updated summary>",
+  "evaluations": [
+    {{
+      "candidate_index": 1,
+      "execution_assessment": "valid_nonempty | valid_empty | error | timeout",
+      "score": <-1..10>,
+      "issues": "<problem plus concrete fix, or 'none' if correct>"
+    }}
+  ]
+}}
+"""
+
+
+GROUP_SCORE_AND_TARGET_TEMPLATE_NO_GT = GROUP_SCORE_AND_TARGET_TEMPLATE_NO_GT_1_SCORE
+
+
+# ==============================================================================
+# REWARD MODEL CANDIDATE PROMPT
+# ==============================================================================
+
+PAIRWISE_REWARD_CANDIDATE_TEMPLATE = """You are a reward judge for Text-to-SQL candidate selection.
+
+## Task
+Classify execution and judge candidate quality.
+No teacher-only reference answer is available. The SQL has already been executed; do not invent execution results.
+
+Given the original task and one executable SQL candidate, judge how well the candidate answers the user's question exactly.
+
+Judge strictly on:
+- requested output columns and order
+- required joins and table relationships
+- exact filter values and casing
+- aggregation/grouping/order/limit semantics
+- whether extra columns or extra rows make the answer wrong
+- whether execution evidence shape matches the question
+
+Original task:
+{question}
+
+Candidate:
+```sql
+{sql}
+```
+Execution evidence: {exec_info}
+
+## Few-shot calibration examples
+Example 1: Rate/percent columns.
+Question says "rate = numerator / denominator". A candidate using a matching stored percentage/rate decimal column may be semantically valid because such columns are often stored as decimals like 0.3 or 0.8295. Do not penalize it just because it is not multiplied by 100. If another candidate computes `numerator / denominator`, do not claim it uses a precomputed percent column.
+
+Example 2: Extrema.
+Question: "Which items have the highest value? List item id and name."
+- A candidate that returns the full sorted table is lower quality because it does not return the top answer.
+- A candidate that orders correctly and uses `LIMIT 1` should receive a higher reward unless the question explicitly asks for all ties.
+
+Example 3: Requested outputs.
+Question asks for columns A and B. Returning A and B in a different order is acceptable if evaluation is column-invariant. But omitting B, returning the wrong column C, or adding unrelated helper columns should lower the overall reward.
+
+Example 4: Execution evidence.
+If result_preview is empty, wrong shape, NULL where a concrete answer is expected, duplicated by a join, or conflicts with the requested scalar/listing form, lower the overall reward even if SQL executes.
+
+Example 5: Candidate independence.
+Judge each candidate independently. Assign the scalar reward from this candidate's SQL and execution evidence only; do not assume two candidates deserve the same reward unless their SQL and execution behavior are truly equivalent.
+
+## Output
 """

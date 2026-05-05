@@ -25,7 +25,6 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 export GPU_LAUNCHER="${GPU_LAUNCHER:-${PROJECT_ROOT}/sh/4gpu_luancher.sh}"
 source "${SCRIPT_DIR}/../../common_config.sh"
 
-LOG_VERSION="${RUN_LABEL}"
 export TP_SIZE
 
 if [ -n "$DATASET" ]; then
@@ -74,6 +73,9 @@ run_on_gpu() {
             LOCAL_DEBUG=$LOCAL_DEBUG \
             DEBUG=$DEBUG \
             PROMPT_STYLE=$PROMPT_STYLE \
+            WANDB_INFERENCE_LOG=$WANDB_INFERENCE_LOG \
+            WANDB_MODE=$WANDB_MODE \
+            WANDB_DISABLED=$WANDB_DISABLED \
             ENABLE_THINKING="$enable_thinking" \
             bash "$script" "$model_path" "$model_name"
         ) > "$log" 2>&1 &
@@ -90,10 +92,49 @@ run_on_gpu() {
         LOCAL_DEBUG=$LOCAL_DEBUG \
         DEBUG=$DEBUG \
         PROMPT_STYLE=$PROMPT_STYLE \
+        WANDB_INFERENCE_LOG=$WANDB_INFERENCE_LOG \
+        WANDB_MODE=$WANDB_MODE \
+        WANDB_DISABLED=$WANDB_DISABLED \
         ENABLE_THINKING="$enable_thinking" \
         bash "$script" "$model_path" "$model_name" > "$log" 2>&1 &
         echo "  GPU $gpu: $model_name on $dataset (PID: $!)"
     fi
+}
+
+run_debug_diagnostics() {
+    local dataset=$1
+
+    if [ "$DEBUG" != "1" ]; then
+        return 0
+    fi
+
+    echo ""
+    echo "DEBUG diagnostics: greedy miss but pass@K hit (${dataset})"
+    for case in "${CASES[@]}"; do
+        IFS='|' read -r name _model_path _enable_thinking <<< "$case"
+        local pred_file="eval_tmp/${LIMIT_PREFIX}${RUN_LABEL}/${name}/origin/${dataset}/${dataset}_results.json"
+        local candidate_file="logs/multi_turn/${LIMIT_PREFIX}${RUN_LABEL}/${dataset}/${name}/candidate/${name}_candidates.jsonl"
+        local output_json="logs/multi_turn/${LIMIT_PREFIX}${RUN_LABEL}/${dataset}/${name}/candidate/${name}_greedy_miss_pass_hit.json"
+        local output_csv="logs/multi_turn/${LIMIT_PREFIX}${RUN_LABEL}/${dataset}/${name}/candidate/${name}_greedy_miss_pass_hit.csv"
+
+        if [ ! -f "$pred_file" ]; then
+            echo "  skip ${name}: missing ${pred_file}"
+            continue
+        fi
+        if [ ! -f "$candidate_file" ]; then
+            echo "  skip ${name}: missing ${candidate_file}"
+            continue
+        fi
+
+        echo "  diagnosing ${name}..."
+        python "${PROJECT_ROOT}/src/utils/eval/diagnose_greedy_miss_pass_hit.py" \
+            --pred-file "$pred_file" \
+            --candidate-file "$candidate_file" \
+            --output-json "$output_json" \
+            --output-csv "$output_csv" \
+            --k "$K" \
+            || echo "  warning: diagnosis failed for ${name}"
+    done
 }
 
 CASES=(
@@ -115,17 +156,18 @@ for dataset in "${DATASETS[@]}"; do
 
     for i in "${!CASES[@]}"; do
         IFS='|' read -r name model_path enable_thinking <<< "${CASES[$i]}"
-        log_dir="logs/multi_turn/${LIMIT_PREFIX}${LOG_VERSION}/${dataset}/${name}"
+        log_dir="logs/multi_turn/${LIMIT_PREFIX}${RUN_LABEL}/${dataset}/${name}"
         mkdir -p "$log_dir"
         group_index=$((i % ${#GPU_GROUP_ARRAY[@]}))
         run_on_gpu "${GPU_GROUP_ARRAY[$group_index]}" "${target_script}" "${log_dir}/shell.log" "$model_path" "$name" "$enable_thinking" "$dataset"
     done
 
     echo ""
-    echo "Monitor: tail -f logs/multi_turn/${LIMIT_PREFIX}${LOG_VERSION}/${dataset}/{qwen2.5-coder-3b,qwen2.5-coder-7b,sql-r1-7b,qwen3-4b}/shell.log"
+    printf '%s\n' "Monitor: tail -f logs/multi_turn/${LIMIT_PREFIX}${RUN_LABEL}/${dataset}/{qwen2.5-coder-3b,qwen2.5-coder-7b,sql-r1-7b,qwen3-4b}/shell.log"
     echo "Waiting for ${dataset} experiments to complete..."
     wait
     echo "${dataset} 4-GPU sweep completed!"
+    run_debug_diagnostics "$dataset"
 done
 
 echo ""

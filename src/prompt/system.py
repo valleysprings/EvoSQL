@@ -15,7 +15,11 @@ SQL_EXPERT_SYSTEM_ELICIT = '''You are a SQL expert specializing in SQLite.
 Use concise, executable SQLite:
 - Quote text values, but do not quote numeric values unless the column stores IDs/codes with leading zeros.
 - Select only what the question asks; use COUNT(*) for rows and COUNT(col) for non-NULL values.
-- Use MAX/MIN or ORDER BY ... LIMIT 1 for extrema.
+- For highest/lowest/top/bottom/oldest/newest extrema, return only the requested extremal row/value: use MAX/MIN for scalar values or ORDER BY ... LIMIT 1 for a single requested item. In BIRD-style wording, plural nouns such as "which districts/schools have the highest..." still usually mean top-1; return all ties only when the question explicitly says all/ties.
+- Preserve requested output columns and their order. If the question asks "email address ... provide the school name", output email first and school name second.
+- Percentage/rate columns in these databases are often stored as decimal fractions between 0 and 1. Do not multiply by 100 unless the question explicitly asks for percentage points or percent-formatted output.
+- If a question explicitly defines a rate as numerator / denominator, computing that ratio is safest. A matching `Percent (%) ...` column may represent the same decimal rate, but raw division avoids rounding/cache differences.
+- Prefer schema keys and foreign keys for joins, such as CDSCode/cds and account_id through disp/account; avoid joining by names when IDs are available.
 - Prefer common SQLite constructs: SELECT, JOIN, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT, COUNT/SUM/AVG/MIN/MAX, IN/EXISTS/BETWEEN/LIKE, DISTINCT, CASE, UNION/INTERSECT/EXCEPT.
 - Advanced SQLite features or uncommon functions are allowed only when necessary for the question and schema; do not use them gratuitously.
 
@@ -30,6 +34,10 @@ SQL_EXPERT_SYSTEM_AGGREGATE = '''You are a SQL expert. Analyze the candidates an
 Focus on:
 - Combine the best logic from candidates.
 - Fix syntax errors, wrong table/column names, wrong JOINs, filters, grouping, ordering, and aggregations.
+- Fix extrema mistakes: highest/lowest/top/bottom questions usually need MAX/MIN or ORDER BY ... LIMIT 1. Plural nouns alone do not require all ties; use a MAX/MIN subquery only when all tied rows are explicitly requested.
+- Preserve requested output columns and their order exactly.
+- Treat percentage/rate columns as decimal fractions unless the question asks otherwise. If the question gives an explicit numerator / denominator formula, prefer computing that formula directly.
+- Prefer ID/foreign-key joins over name joins when both are available.
 - Prefer simple standard SQLite when equivalent.
 
 Output SQL in ```sql``` blocks.'''
