@@ -86,7 +86,7 @@ VERSION=${VERSION:-co-evolve}
 # ============================================================
 # Set defaults only if not already set (allows scripts to override before sourcing)
 : ${LIMIT:=0}        # 样本数限制 (0 = full dataset)
-: ${K:=16}           # 候选数
+: ${K:=4}           # 候选数
 : ${DELAY:=0}          # 延迟启动秒数
 : ${RESUME:=0}        # 断点续跑 (1 = resume from checkpoint)
 : ${DEBUG:=0}          # 调试模式 (1 = enable debug)

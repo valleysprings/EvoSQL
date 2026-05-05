@@ -87,6 +87,17 @@ enable_thinking_for() {
   esac
 }
 
+format_model_tag() {
+  local tag="$1"
+  if [ -n "${SDPO_EVAL_TAG_PREFIX:-}" ]; then
+    tag="${SDPO_EVAL_TAG_PREFIX}${tag}"
+  fi
+  if [ -n "${SDPO_EVAL_TAG_SUFFIX:-}" ]; then
+    tag="${tag}${SDPO_EVAL_TAG_SUFFIX}"
+  fi
+  echo "$tag"
+}
+
 resolve_lora_model() {
   local selector="$1"
   local step
@@ -107,7 +118,7 @@ resolve_lora_model() {
       return 1
     fi
   fi
-  echo "${merged}|${selector}-sdpo-lora-s${step}|$(enable_thinking_for "$selector")"
+  echo "${merged}|$(format_model_tag "${selector}-sdpo-lora-s${step}")|$(enable_thinking_for "$selector")"
 }
 
 target_script_for_dataset() {
@@ -145,6 +156,11 @@ run_case() {
     RESUME="$RESUME" \
     DEBUG="$DEBUG" \
     PROMPT_STYLE="$PROMPT_STYLE" \
+    TTS2_AUTO_RLAUNCH="${TTS2_AUTO_RLAUNCH:-0}" \
+    TTS2_LOCAL_DEBUG="${TTS2_LOCAL_DEBUG:-1}" \
+    LOCAL_DEBUG="${LOCAL_DEBUG:-1}" \
+    GPU_LAUNCHER_MODE="${GPU_LAUNCHER_MODE:-local}" \
+    NO_RLAUNCH="${NO_RLAUNCH:-1}" \
     ENABLE_THINKING="$enable_thinking" \
     bash "$target_script" "$model_path" "$model_tag"
   ) > "${log_dir}/shell.log" 2>&1 &

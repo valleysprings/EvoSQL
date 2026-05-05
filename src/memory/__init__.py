@@ -1,7 +1,8 @@
-"""Memory module for candidate management and routing."""
+"""Memory module for candidate management."""
 
 from memory.pool import Pool
-from base.router import critic_router, critic_experience
+# Experience router is disabled; import base.router directly only if re-enabled.
+# from base.router import critic_router, critic_experience
 from memory.score import (
     compute_confidence,
     compute_consistency_bonuses,
@@ -17,8 +18,6 @@ from base.code_exec import execute_to_pool
 
 __all__ = [
     'Pool',
-    'critic_router',
-    'critic_experience',
     'compute_confidence',
     'compute_consistency_bonuses',
     'compute_utility',

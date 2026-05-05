@@ -237,6 +237,8 @@ def critic_router(
     strategies = {}
     for i, output in enumerate(outputs):
         prob_idx = prompt_indices[i]
+        if not getattr(output, 'outputs', None):
+            continue
         response = output.outputs[0].text
 
         if is_preeval:
@@ -324,6 +326,8 @@ def critic_experience(
     for i, output in enumerate(outputs):
         meta = prompt_metadata[i]
         prob_idx = meta['prob_idx']
+        if not getattr(output, 'outputs', None):
+            continue
         response = output.outputs[0].text
 
         parsed = parse_adaptive_score_response(response)

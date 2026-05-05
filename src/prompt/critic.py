@@ -91,6 +91,7 @@ The SQL has already been executed before this prompt was built. Judge semantic c
 - ≤5: Missing required output columns
 
 Important:
+- Treat `Question` and `Hint` as separate fields. The hint is unique to this question and should be used only as question-specific evidence.
 - Execution success does NOT imply semantic correctness.
 - If execution includes `result_preview=...`, use it as evidence for output shape, NULLs, scalar values, duplicated rows, and implausible aggregates.
 - A query with a wrong metric, wrong aggregation granularity, missing required filter, wrong top/bottom logic, or wrong output columns is not a 9-10 even if it executes.
@@ -183,6 +184,7 @@ Only summarize discrepancies in natural language.
 - ≤5: Missing required output columns
 
 Important:
+- Treat `Question` and `Hint` as separate fields. The hint is unique to this question and should be used only as question-specific evidence.
 - Execution success does NOT imply semantic correctness.
 - If execution includes `result_preview=...`, use it as evidence for output shape, NULLs, scalar values, duplicated rows, and implausible aggregates.
 - A query with a wrong metric, wrong aggregation granularity, missing required filter, wrong top/bottom logic, or wrong output columns is not a 9-10 even if it executes.
@@ -227,6 +229,7 @@ Use the prior summary only as short context. Current SQL and execution evidence 
 ## Task
 For each candidate, classify execution, score four dimensions, and write a concrete issue.
 No teacher-only reference answer is available. The SQL has already been executed; do not invent execution results.
+Treat `Question` and `Hint` as separate fields. The hint is unique to this question and should be used only as question-specific evidence.
 When the candidate is wrong, `issues` must name both the problem and the repair. Prefer this format: `"problem: ...; fix: ..."`.
 
 ## Score fields
@@ -298,6 +301,7 @@ Use the prior summary only as short context. Current SQL and execution evidence 
 ## Task
 For each candidate, classify execution, assign one scalar quality score, and write a concrete issue.
 No teacher-only reference answer is available. The SQL has already been executed; do not invent execution results.
+Treat `Question` and `Hint` as separate fields. The hint is unique to this question and should be used only as question-specific evidence.
 When the candidate is wrong, `issues` must name both the problem and the repair. Prefer this format: `"problem: ...; fix: ..."`.
 
 ## Score field
@@ -363,6 +367,7 @@ PAIRWISE_REWARD_CANDIDATE_TEMPLATE = """You are a reward judge for Text-to-SQL c
 ## Task
 Classify execution and judge candidate quality.
 No teacher-only reference answer is available. The SQL has already been executed; do not invent execution results.
+Treat `Question` and `Hint` as separate fields. The hint is unique to this question and should be used only as question-specific evidence.
 
 Given the original task and one executable SQL candidate, judge how well the candidate answers the user's question exactly.
 

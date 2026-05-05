@@ -10,15 +10,15 @@ Policies:
 
 Operators (import directly from base.critic / base.generator):
 - critic: LLM-based scoring
-- generator: SQL generation (candidates + experience)
+- generator: SQL generation (candidates)
 
 Memory (import from memory module):
 - Pool: Unified per-problem state with candidate pool
-- Router: Difficulty assessment and strategy routing (experience mode)
+- Router: disabled with the experience/auxiliary-SQL branch
 
 Variant Architecture:
 - SelfEvolve: Markovian aggregation, no LLM scoring
-- CoEvolve: Critic-based scoring, target-directed mutation (with optional experience mode)
+- CoEvolve: Critic-based scoring, target-directed mutation
 """
 
 from .early_stop import EarlyStopPolicy

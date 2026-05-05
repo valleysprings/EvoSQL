@@ -2,7 +2,7 @@
 Co-Evolve (Critic-Guided Evolution).
 
 Unified evolution approach with LLM-based scoring and target-directed mutation.
-Optionally enables experience accumulation and adaptive routing via use_experience flag.
+The experience/router/auxiliary-SQL branch is disabled.
 
 Key Architecture:
 - Two unified operators:
@@ -13,9 +13,9 @@ Flow (base co-evolve):
 - Round 0: Elicit → Execute → Critic
 - Round 1+: Mutate (using targets from previous round) → Execute → Critic
 
-Flow (with use_experience=True):
-- Round 0: Router (pre-eval) → Generate (solutions + auxiliary) → Execute → Critic → Score experience → Decide
-- Round 1+: Generate (mutations + auxiliary per strategy) → Execute → Critic → Score experience → Decide
+Disabled flow (use_experience=True):
+- Round 0: Router (pre-eval) -> Generate (solutions + auxiliary) -> Execute -> Critic -> Score experience -> Decide
+- Round 1+: Generate (mutations + auxiliary per strategy) -> Execute -> Critic -> Score experience -> Decide
 """
 
 import os
@@ -29,7 +29,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../..'))
 
 from prompt.generator import build_elicit_prompt
 from base import critic, generator
-from base.router import critic_router, critic_experience
+# Experience router is disabled; do not import or run critic_router/critic_experience.
+# from base.router import critic_router, critic_experience
 from memory.pool import Pool
 from memory.selection import sample_top_k_candidates, softmax_sampling
 from base.code_exec import execute_to_pool
@@ -53,7 +54,7 @@ class CoEvolve:
     """
     Critic-guided Co-Evolve with LLM teacher scoring.
 
-    When use_experience=True, enables adaptive features:
+    The use_experience=True branch is disabled:
     - Router-based difficulty assessment and strategy routing
     - Auxiliary SQL generation for experience accumulation
     - Experience scoring and distribution across rounds

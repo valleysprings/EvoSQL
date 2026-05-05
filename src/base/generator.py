@@ -298,6 +298,7 @@ def build_exec_aggregate_prompt(
 def build_auxiliary_sql_prompt(
     schema: str,
     question: str,
+    hint: str,
     aux_type: str,
     suggestions: list,
     num_auxiliary: int = 3,
@@ -309,6 +310,7 @@ def build_auxiliary_sql_prompt(
     return AUXILIARY_SQL_TEMPLATE.format(
         schema=schema,
         question=question,
+        hint=hint,
         aux_type=aux_type,
         aux_type_description=aux_type_desc,
         suggestions=suggestions_str,
@@ -427,17 +429,21 @@ def generate_auxiliary_sqls(
     """
     schema = problem.schema
     question = problem.question
+    hint = getattr(problem, 'hint', '') or ''
 
     if not suggestions:
         suggestions = ['General verification needed']
 
-    prompt = build_auxiliary_sql_prompt(schema, question, aux_type, suggestions, n_aux)
+    prompt = build_auxiliary_sql_prompt(schema, question, hint, aux_type, suggestions, n_aux)
     rendered = render_prompt_fn(prompt)
 
     from base.llm_exec import execute_with_generation_config
     outputs = execute_with_generation_config(
         llm, [rendered], n=1, temperature=temperature, max_tokens=max_tokens
     )
+
+    if not outputs or not getattr(outputs[0], 'outputs', None):
+        return []
 
     response = outputs[0].outputs[0].text
     aux_sqls = parse_auxiliary_sql_response(response)

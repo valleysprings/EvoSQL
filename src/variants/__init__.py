@@ -13,10 +13,7 @@ Two main approaches:
    - Target-directed mutation (SELECT, WHERE, JOIN, etc.)
    - Full candidate history tracking with scores
    - Early stopping for high-confidence consistent results
-   - Optional experience mode (use_experience=True):
-     * Critic-guided adaptive generation (auxiliary vs solution per group)
-     * Experience accumulation across rounds
-     * Router-based difficulty assessment and strategy routing
+   - Experience/router/auxiliary-SQL mode is disabled
 
 Pool Integration:
 - All candidates tracked with created_iter (earliest timestamp)

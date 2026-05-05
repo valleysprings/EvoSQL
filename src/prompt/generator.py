@@ -12,6 +12,7 @@ Prompt building functions are in base/generator.py.
 GENERATION_INSTRUCTIONS = '''Think step by step, then output your final SQL in ```sql``` blocks like this:
 
 Before writing the final SQL, check:
+- Treat `Question` and `Hint` as separate fields. The hint is unique to this question and should be used only as question-specific evidence.
 - For highest/lowest/top/bottom/oldest/newest questions, use MAX/MIN or ORDER BY ... LIMIT 1 unless the question explicitly asks for all tied rows. Plural nouns alone, such as "which districts have the highest", usually still mean top-1.
 - Return only the requested columns, in the requested order.
 - Percent/rate values may be stored as decimal fractions such as 0.3 or 0.9049. Do not multiply by 100 unless asked.
@@ -47,6 +48,7 @@ Each card contains the current SQL, its execution summary, and the critic issue 
 Synthesize the strongest ideas across the cards. Fix the diagnosed issues and output exactly ONE refined SQL in ```sql``` tags:
 
 Checklist for the refined SQL:
+- Treat `Question` and `Hint` as separate fields. Use the hint only as evidence for this exact question.
 - Highest/lowest/top/bottom/oldest/newest usually needs MAX/MIN or ORDER BY ... LIMIT 1; use a MAX/MIN subquery only when all tied rows are explicitly requested.
 - Keep the exact requested output columns and order.
 - Percent/rate columns can be decimal fractions. Compute explicit numerator / denominator formulas directly when the question provides them.
@@ -83,6 +85,7 @@ AGGREGATED_MUTATION_ADAPTIVE_TEMPLATE = """{question}
 Use the experience plus each candidate's execution summary and critic issue summary to produce exactly ONE improved SQL in ```sql``` tags:
 
 Checklist:
+- Treat `Question` and `Hint` as separate fields. Use the hint only as evidence for this exact question.
 - Highest/lowest/top/bottom/oldest/newest usually needs MAX/MIN or ORDER BY ... LIMIT 1; use a MAX/MIN subquery only when all tied rows are explicitly requested.
 - Keep the exact requested output columns and order.
 - Percent/rate columns can be decimal fractions. Compute explicit numerator / denominator formulas directly when the question provides them.
@@ -117,6 +120,7 @@ NONE_EXEC_TASK = '''Compare these candidate SQL queries and generate the best im
 NONE_EXEC_INSTRUCTIONS = """
 Guide:
 - Use only the question, schema, and candidate SQLs
+- If a `Hint` section is present, use it as evidence for this exact question only
 - Compare approaches and identify likely semantic mistakes
 - Combine the best ideas from multiple candidates
 - Output one corrected SQL
@@ -133,6 +137,7 @@ EXEC_TASK = "Compare these SQL candidates with execution evidence and generate o
 EXEC_INSTRUCTIONS = """
 Guide:
 - Prefer candidates whose execution evidence matches the question better
+- If a `Hint` section is present, use it as evidence for this exact question only
 - [HAS RESULT] suggests the query is executable, but semantics may still be wrong
 - [EMPTY RESULT] often indicates a wrong filter or join path
 - [SYNTAX ERROR] means the structure must be repaired
@@ -181,6 +186,9 @@ AUXILIARY_SQL_TEMPLATE = """You are a SQL expert. Generate auxiliary SQLs for ve
 
 ## Question
 {question}
+
+## Hint
+{hint}
 
 ## Auxiliary Type: {aux_type}
 {aux_type_description}

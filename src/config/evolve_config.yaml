@@ -71,7 +71,7 @@ critic:
 
 # Reward model reranker
 pairwise_reward:
-  enabled: true
+  enabled: false
 
 # Experience mode (co-evolve with adaptive routing and auxiliary SQL)
 experience:

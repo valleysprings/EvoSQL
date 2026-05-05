@@ -243,7 +243,8 @@ def get_openai_config(config: Optional[Dict] = None) -> Dict[str, Any]:
         'model': raw_config.get('model') or _first_env('OPENAI_MODEL'),
         'verify_ssl': raw_config.get('verify_ssl', False),
         'max_concurrency': int(_first_env('OPENAI_MAX_CONCURRENCY') or raw_config.get('max_concurrency', 8)),
-        'request_timeout': float(raw_config.get('request_timeout', 600)),
+        'request_timeout': float(_first_env('OPENAI_REQUEST_TIMEOUT') or raw_config.get('request_timeout', 600)),
+        'request_retries': int(_first_env('OPENAI_REQUEST_RETRIES') or raw_config.get('request_retries', 3)),
     }
 
 
@@ -323,6 +324,7 @@ class OpenAILLMWrapper:
         verify_ssl: bool = False,
         max_concurrency: int = 8,
         request_timeout: float = 600,
+        request_retries: int = 3,
     ):
         if not api_base:
             raise ValueError("OpenAI backend requires an endpoint in OPENAI_API_BASE or OPENAI_ENDPOINT.")
@@ -348,10 +350,13 @@ class OpenAILLMWrapper:
         self.client = AsyncOpenAI(
             api_key=api_key,
             base_url=api_base,
+            max_retries=0,
             http_client=httpx.AsyncClient(**_build_httpx_client_kwargs(request_timeout, verify_ssl)),
         )
         self.model = model
         self.max_concurrency = max(1, max_concurrency)
+        self.request_timeout = request_timeout
+        self.request_retries = max(1, request_retries)
 
     @staticmethod
     def _clone_sampling_params(sampling_params: Any, *, n: int) -> Any:
@@ -386,6 +391,20 @@ class OpenAILLMWrapper:
             return "".join(parts)
         return str(content)
 
+    @staticmethod
+    def _is_timeout_exception(exc: BaseException) -> bool:
+        current = exc
+        seen = set()
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
+            if isinstance(current, (asyncio.TimeoutError, TimeoutError)):
+                return True
+            name = current.__class__.__name__.lower()
+            if "timeout" in name or "timedout" in name:
+                return True
+            current = current.__cause__ or current.__context__
+        return False
+
     async def _chat_one(self, prompt: Any, sampling_params: Any) -> RequestOutput:
         messages = self._normalize_messages(prompt)
         response = await self.client.chat.completions.create(
@@ -394,6 +413,7 @@ class OpenAILLMWrapper:
             temperature=sampling_params.temperature,
             max_tokens=sampling_params.max_tokens,
             n=sampling_params.n,
+            timeout=self.request_timeout,
         )
 
         usage_obj = getattr(response, "usage", None)
@@ -429,14 +449,26 @@ class OpenAILLMWrapper:
             usage=usage,
         )
 
+    async def _chat_one_with_retries(self, prompt: Any, sampling_params: Any) -> Optional[RequestOutput]:
+        for attempt in range(1, self.request_retries + 1):
+            try:
+                return await self._chat_one(prompt, sampling_params)
+            except Exception as exc:
+                if not self._is_timeout_exception(exc):
+                    raise
+                if attempt < self.request_retries:
+                    await asyncio.sleep(min(2.0, 0.5 * attempt))
+
+        return None
+
     async def _chat_async(self, prompts: List[Any], sampling_params: Any) -> List[RequestOutput]:
         semaphore = asyncio.Semaphore(self.max_concurrency)
         requested_n = max(1, int(getattr(sampling_params, "n", 1) or 1))
         single_params = self._clone_sampling_params(sampling_params, n=1)
 
-        async def _guarded(prompt: Any, params: Any) -> RequestOutput:
+        async def _guarded(prompt: Any, params: Any) -> Optional[RequestOutput]:
             async with semaphore:
-                return await self._chat_one(prompt, params)
+                return await self._chat_one_with_retries(prompt, params)
 
         async def _run_indexed(prompt_idx: int, sample_idx: int, prompt: Any, params: Any):
             response = await _guarded(prompt, params)
@@ -448,6 +480,7 @@ class OpenAILLMWrapper:
             [None] * requested_n for _ in prompts
         ]
         request_ids: List[List[str]] = [[] for _ in prompts]
+        failed_subrequests = 0
 
         params = sampling_params if requested_n == 1 else single_params
         tasks = [
@@ -459,11 +492,22 @@ class OpenAILLMWrapper:
         try:
             for task in asyncio.as_completed(tasks):
                 prompt_idx, sample_idx, response = await task
-                request_ids[prompt_idx].append(getattr(response, "request_id", f"{prompt_idx}-{sample_idx}"))
-                indexed_outputs[prompt_idx][sample_idx] = response.outputs
+                if response is None:
+                    failed_subrequests += 1
+                    request_ids[prompt_idx].append(f"{prompt_idx}-{sample_idx}-timeout")
+                    indexed_outputs[prompt_idx][sample_idx] = []
+                else:
+                    request_ids[prompt_idx].append(getattr(response, "request_id", f"{prompt_idx}-{sample_idx}"))
+                    indexed_outputs[prompt_idx][sample_idx] = response.outputs
                 reporter.update()
         finally:
             reporter.close()
+
+        if failed_subrequests:
+            print(
+                f"[OpenAI] Dropped {failed_subrequests}/{total_subrequests} timed-out completions.",
+                flush=True,
+            )
 
         return [
             RequestOutput(
@@ -536,6 +580,7 @@ def create_llm(
             verify_ssl=openai_config.get('verify_ssl', False),
             max_concurrency=openai_config.get('max_concurrency', 8),
             request_timeout=openai_config.get('request_timeout', 600),
+            request_retries=openai_config.get('request_retries', 3),
         )
     else:
         try:

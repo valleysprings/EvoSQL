@@ -45,7 +45,7 @@ class Pool:
     - Deduplication preserves earliest timestamp when merging duplicates
 
     Key Fields:
-    - problem_meta: Original problem metadata (question, db_path, etc.)
+    - problem_meta: Original problem metadata (question, hint, db_path, etc.)
     - candidates: Deduplicated list of candidates with metadata
     - all_candidates: Full chronological list (before dedup) for analysis
     - rounds: Per-iteration grouping for provenance tracking
@@ -428,6 +428,7 @@ class Pool:
                 prompt=d.get('prompt', ''),
                 schema=d.get('schema', ''),
                 question=d.get('question', ''),
+                hint=d.get('hint', ''),
                 db_id=d.get('db_id', ''),
                 db_path=d.get('db_path', ''),
                 gold_sql=d.get('gold_sql', ''),
@@ -510,6 +511,7 @@ class Pool:
                         'problem_idx': prob_idx,
                         'cand_idx': cand_idx,
                         'question': pool.problem_meta.get('question', ''),
+                        'hint': pool.problem_meta.get('hint', ''),
                         'db_id': pool.problem_meta.get('db_id', ''),
                         'db_path': pool.problem_meta.get('db_path', ''),
                         'gold_sql': pool.problem_meta.get('gold_sql', ''),

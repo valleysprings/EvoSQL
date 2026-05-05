@@ -39,6 +39,13 @@ def _parsed_ok(parsed: Dict[str, Any]) -> bool:
     return bool(parsed.get('parsed', False))
 
 
+def _first_output_text(output: Any) -> Optional[str]:
+    completions = getattr(output, 'outputs', None)
+    if not completions:
+        return None
+    return getattr(completions[0], 'text', '')
+
+
 def _group_bundle_needs_retry(parsed_bundle: Dict[str, Any], expected_count: int) -> bool:
     """Retry the whole problem if any candidate evaluation failed to parse."""
     parsed_map = parsed_bundle.get('evaluations', {})
@@ -647,15 +654,19 @@ def critic(
         if use_group_critic:
             parsed_group_results = []
             for output, (_prob_idx, cand_indices, _prompt) in zip(outputs, grouped_prompts):
-                response = output.outputs[0].text
-                parsed_bundle = parse_group_score_and_target(response, expected_count=len(cand_indices))
-                parsed_group_results.append((response, parsed_bundle))
+                response = _first_output_text(output)
+                if response is None:
+                    parsed_group_results.append((None, None))
+                else:
+                    parsed_bundle = parse_group_score_and_target(response, expected_count=len(cand_indices))
+                    parsed_group_results.append((response, parsed_bundle))
 
             parse_retry_attempts = _get_parse_retry_attempts()
             for retry_attempt in range(parse_retry_attempts):
                 retry_indices = [
                     idx for idx, (_response, parsed_bundle) in enumerate(parsed_group_results)
-                    if _group_bundle_needs_retry(parsed_bundle, expected_count=len(grouped_prompts[idx][1]))
+                    if parsed_bundle is not None
+                    and _group_bundle_needs_retry(parsed_bundle, expected_count=len(grouped_prompts[idx][1]))
                 ]
                 if not retry_indices:
                     break
@@ -682,11 +693,18 @@ def critic(
                     )
                 for retry_idx, output in zip(retry_indices, retry_outputs):
                     _prob_idx, cand_indices, _prompt = grouped_prompts[retry_idx]
-                    response = output.outputs[0].text
-                    parsed_bundle = parse_group_score_and_target(response, expected_count=len(cand_indices))
-                    parsed_group_results[retry_idx] = (response, parsed_bundle)
+                    response = _first_output_text(output)
+                    if response is None:
+                        parsed_group_results[retry_idx] = (None, None)
+                    else:
+                        parsed_bundle = parse_group_score_and_target(response, expected_count=len(cand_indices))
+                        parsed_group_results[retry_idx] = (response, parsed_bundle)
 
+            skipped_group_candidates = 0
             for (response, parsed_bundle), (prob_idx, cand_indices, _prompt) in zip(parsed_group_results, grouped_prompts):
+                if parsed_bundle is None:
+                    skipped_group_candidates += len(cand_indices)
+                    continue
                 parsed_map = parsed_bundle.get('evaluations', {})
                 problem = problems[prob_idx]
                 cumulative_summary = parsed_bundle.get('cumulative_summary', '').strip()
@@ -712,18 +730,25 @@ def critic(
                     cand.matches_reference_semantics = parsed.get('matches_reference_semantics')
                     cand.used_reference_signal = parsed.get('used_reference_signal')
                     cand.verifier_raw_response = response
+            if skipped_group_candidates and logger:
+                logger.detail(
+                    f"Skipped {skipped_group_candidates} candidate critic evaluations after OpenAI timeouts"
+                )
         else:
             parsed_results = []
             for output in outputs:
-                response = output.outputs[0].text
-                parsed = parse_score_and_target(response)
-                parsed_results.append((response, parsed))
+                response = _first_output_text(output)
+                if response is None:
+                    parsed_results.append((None, None))
+                else:
+                    parsed = parse_score_and_target(response)
+                    parsed_results.append((response, parsed))
 
             parse_retry_attempts = _get_parse_retry_attempts()
             for retry_attempt in range(parse_retry_attempts):
                 retry_indices = [
                     idx for idx, (_response, parsed) in enumerate(parsed_results)
-                    if not _parsed_ok(parsed)
+                    if parsed is not None and not _parsed_ok(parsed)
                 ]
                 if not retry_indices:
                     break
@@ -747,14 +772,21 @@ def critic(
                         problem_indices=retry_problem_indices,
                         sampling_params={'n': 1, 'temperature': verifier_temperature, 'max_tokens': verifier_max_tokens},
                         extra={'group_critic': use_group_critic, 'retry': True},
-                    )
+                )
                 for retry_idx, output in zip(retry_indices, retry_outputs):
-                    response = output.outputs[0].text
-                    parsed = parse_score_and_target(response)
-                    parsed_results[retry_idx] = (response, parsed)
+                    response = _first_output_text(output)
+                    if response is None:
+                        parsed_results[retry_idx] = (None, None)
+                    else:
+                        parsed = parse_score_and_target(response)
+                        parsed_results[retry_idx] = (response, parsed)
 
             # Parse and assign scores + targets
+            skipped_critic_candidates = 0
             for (response, parsed), (prob_idx, cand_idx) in zip(parsed_results, prompt_to_idx):
+                if parsed is None:
+                    skipped_critic_candidates += 1
+                    continue
 
                 cand = unscored_lists[prob_idx][cand_idx]
                 invalid_reason = invalid_reasons.get((prob_idx, cand_idx))
@@ -775,6 +807,10 @@ def critic(
                 cand.matches_reference_semantics = parsed.get('matches_reference_semantics')
                 cand.used_reference_signal = parsed.get('used_reference_signal')
                 cand.verifier_raw_response = response
+            if skipped_critic_candidates and logger:
+                logger.detail(
+                    f"Skipped {skipped_critic_candidates} critic evaluations after OpenAI timeouts"
+                )
 
     else:
         if logger:

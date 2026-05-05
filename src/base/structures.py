@@ -178,6 +178,7 @@ class Problem:
     prompt: str = ""                        # Assembled schema + question (input_seq)
     schema: str = ""                        # Database schema
     question: str = ""                      # Natural language question
+    hint: str = ""                          # Per-example hint/evidence
     db_id: str = ""                         # Database identifier
     db_path: str = ""                       # Path to database file
     gold_sql: str = ""                      # Ground truth SQL

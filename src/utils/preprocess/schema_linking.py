@@ -46,7 +46,8 @@ INPUT_PROMPT_TEMPLATE = '''Database: {db_engine}
 Schema:
 {db_details}
 
-Question: {question}'''
+Question: {question}
+Hint: {hint}'''
 
 
 def _load_json_cached(path):
@@ -230,11 +231,12 @@ def get_input_seq(data, database_path, dataset_name, table_value_cache_path, tab
         output_key, ek_key = "SQL", "evidence"
     elif dataset_name in ['spider-dev', 'spider-test']:
         output_key, ek_key = "query", "external_knowledge"
-        data[ek_key] = ""
     else:
         raise ValueError(f"Unsupported dataset: {dataset_name}")
 
-    question = data[ek_key] + "\n" + data["question"] if data.get(ek_key, "").strip() else data["question"]
+    question = str(data["question"]).strip()
+    hint = str(data.get(ek_key, "") or "").strip()
+    relevance_text = f"{question}\n{hint}".strip()
 
     db_info_data = _load_json_cached(table_info_cache_path)
     if isinstance(db_info_data, list):
@@ -248,7 +250,12 @@ def get_input_seq(data, database_path, dataset_name, table_value_cache_path, tab
     sampled_db_values = db_id2sampled_db_values[db_id]
     db_details = obtain_db_details(db_info, sampled_db_values)
 
-    input_seq = INPUT_PROMPT_TEMPLATE.format(db_engine="SQLite", db_details=db_details, question=question)
+    input_seq = INPUT_PROMPT_TEMPLATE.format(
+        db_engine="SQLite",
+        db_details=db_details,
+        question=question,
+        hint=hint,
+    )
     if _approx_token_count(input_seq) > _APPROX_PROMPT_TOKEN_BUDGET:
         compression_variants = [
             {
@@ -271,7 +278,7 @@ def get_input_seq(data, database_path, dataset_name, table_value_cache_path, tab
                 "db_details": obtain_db_details(
                     db_info,
                     sampled_db_values,
-                    table_indices=_select_relevant_tables(db_info, question, max_tables=8),
+                    table_indices=_select_relevant_tables(db_info, relevance_text, max_tables=8),
                     max_examples=0,
                     include_comments=False,
                 )
@@ -279,7 +286,7 @@ def get_input_seq(data, database_path, dataset_name, table_value_cache_path, tab
             {
                 "db_details": _build_schema_summary(
                     db_info,
-                    _select_relevant_tables(db_info, question, max_tables=6),
+                    _select_relevant_tables(db_info, relevance_text, max_tables=6),
                 )
             },
         ]
@@ -290,6 +297,7 @@ def get_input_seq(data, database_path, dataset_name, table_value_cache_path, tab
                 db_engine="SQLite",
                 db_details=candidate_db_details,
                 question=question,
+                hint=hint,
             )
             if _approx_token_count(candidate_input_seq) <= _APPROX_PROMPT_TOKEN_BUDGET:
                 db_details = candidate_db_details
@@ -301,6 +309,13 @@ def get_input_seq(data, database_path, dataset_name, table_value_cache_path, tab
                 db_engine="SQLite",
                 db_details=db_details,
                 question=question,
+                hint=hint,
             )
 
-    return {"input_seq": input_seq, "output_seq": data[output_key], "schema": db_details}
+    return {
+        "input_seq": input_seq,
+        "output_seq": data[output_key],
+        "schema": db_details,
+        "question": question,
+        "hint": hint,
+    }

@@ -105,7 +105,9 @@ def _multi_turn_run_label(args):
         return f"self-evolve_{prompt_style}" if prompt_style else "self-evolve"
 
     if args.method == "co-evolve":
-        label = "co-evolve-adaptive" if getattr(args, "use_experience", False) else "co-evolve"
+        # Experience/router/auxiliary-SQL branch is disabled; keep outputs under
+        # the standard co-evolve label even if --use-experience is passed.
+        label = "co-evolve"
         if getattr(args, "use_gold_answer_for_teacher", False):
             label = f"{label}-gold"
         return label
@@ -651,12 +653,11 @@ def main():
     elif args.method == "co-evolve":
         time_logger.set_method('co-evolve')
 
-        mode_label = "Co-Evolve + Experience" if args.use_experience else "Co-Evolve"
-        logger.section(f"{mode_label} (Critic-guided)")
+        logger.section("Co-Evolve (Critic-guided)")
         if args.critic_model and args.critic_model != args.model:
             logger.info(f"Dual model mode: generator={args.model}, critic={args.critic_model}")
         if args.use_experience:
-            logger.info(f"Experience mode enabled (top_k={args.experience_top_k})")
+            logger.warning("Experience/router/auxiliary-SQL branch is disabled; ignoring --use-experience.")
         if args.training:
             teacher_mode = "gold+env" if args.use_gold_answer_for_teacher else "env-only"
             logger.info(f"Training mode enabled (teacher feedback: {teacher_mode})")

@@ -11,7 +11,8 @@ openai:
   model: "${OPENAI_MODEL}"
   verify_ssl: false
   max_concurrency: 256
-  request_timeout: 240
+  request_timeout: 90
+  request_retries: 3
 
 # vLLM engine parameters (used when backend="vllm")
 vllm:
@@ -31,7 +32,7 @@ generation:
 
 # Critic sampling (for scoring & target selection)
 critic:
-  temperature: 0.2
+  temperature: 0.8
   max_tokens: 16384
   chat_template_kwargs:
     enable_thinking: false  # Set to false for nothink models

@@ -82,11 +82,13 @@ def load_spider(
             'ground_truth': {
                 'db_id': example['db_id'],
                 'sql': example['query'],
-                'question': example['question']
+                'question': input_seq_dict['question'],
+                'hint': input_seq_dict['hint'],
             },
             'instruction': '',
             'db_id': example['db_id'],
-            'question': example['question'],
+            'question': input_seq_dict['question'],
+            'hint': input_seq_dict['hint'],
             'gold_sql': example['query'],
             'db_path': db_path,
         })
@@ -164,12 +166,14 @@ def load_bird(
             'ground_truth': {
                 'db_id': example['db_id'],
                 'sql': example['SQL'],
-                'question': example['question'],
-                'evidence': example.get('evidence', '')
+                'question': input_seq_dict['question'],
+                'hint': input_seq_dict['hint'],
+                'evidence': input_seq_dict['hint'],
             },
             'instruction': '',
             'db_id': example['db_id'],
-            'question': example['question'],
+            'question': input_seq_dict['question'],
+            'hint': input_seq_dict['hint'],
             'gold_sql': example['SQL'],
             'db_path': db_path,
         })
@@ -244,6 +248,7 @@ def load_synsql(
             'instruction': '',
             'db_id': db_id,
             'question': row['question'],
+            'hint': '',
             'gold_sql': gold_sql,
             'db_path': db_path,
         })
