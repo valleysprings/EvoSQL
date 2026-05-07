@@ -56,6 +56,9 @@ echo "LIMIT: ${LIMIT} (0 = full dataset)"
 echo "LIMIT_PREFIX: ${LIMIT_PREFIX}"
 echo "DEBUG: ${DEBUG}"
 echo "DELAY: ${DELAY}s"
+echo "SINGLE_TURN_MODE: ${SINGLE_TURN_MODE}"
+echo "SINGLE_TURN_ARGS: ${SINGLE_TURN_METHOD_ARGS}"
+echo "SINGLE_TURN_TAG: ${SINGLE_TURN_LOG_SUFFIX:-<none>}"
 echo "Model tag: ${MODEL_TAG} | OpenAI model: ${OPENAI_MODEL_NAME}"
 echo "Device: CPU | Python: python"
 echo "========================================================================"
@@ -66,13 +69,18 @@ run_dataset() {
     local dataset=$1
     local output_dir="eval_tmp/single_turn/${LIMIT_PREFIX}${dataset}/${MODEL_TAG}"
     local log_dir="logs/single_turn/${LIMIT_PREFIX}${dataset}/${MODEL_TAG}"
+    if [ -n "${SINGLE_TURN_LOG_SUFFIX:-}" ]; then
+        output_dir="${output_dir}/${SINGLE_TURN_LOG_SUFFIX}"
+        log_dir="${log_dir}/${SINGLE_TURN_LOG_SUFFIX}"
+    fi
     local log_file="${log_dir}/shell.log"
 
     mkdir -p "${output_dir}" "${log_dir}"
 
+    read -r -a single_turn_method_argv <<< "${SINGLE_TURN_METHOD_ARGS}"
     local cmd=(
         python src/run.py
-        --method single
+        "${single_turn_method_argv[@]}"
         --model "${OPENAI_MODEL_NAME}"
         --model-tag "${MODEL_TAG}"
         --dataset "${dataset}"
@@ -83,8 +91,8 @@ run_dataset() {
         --limit "${LIMIT}"
     )
 
-    if [ -n "${LOG_SUFFIX:-}" ]; then
-        cmd+=(--log-suffix "${LOG_SUFFIX}")
+    if [ -n "${SINGLE_TURN_LOG_SUFFIX:-}" ]; then
+        cmd+=(--log-suffix "${SINGLE_TURN_LOG_SUFFIX}")
     fi
     if [ "${DEBUG}" = "1" ]; then
         cmd+=(--debug)

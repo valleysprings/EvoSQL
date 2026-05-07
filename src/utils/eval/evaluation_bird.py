@@ -145,7 +145,7 @@ def save_error_details(results, questions, gold_sqls, db_files, pred_sqls_list, 
         print(f"Saved {len(failed_details)} failed examples to {details_file}")
 
 
-def save_summary(results, pred_file, save_dir):
+def save_summary(results, pred_file, save_dir, report_style="all"):
     """Save all metrics summary to file."""
     os.makedirs(save_dir, exist_ok=True)
     summary_file = pred_file.rsplit('.', 1)[0] + "_all_metrics_summary.txt"
@@ -155,6 +155,10 @@ def save_summary(results, pred_file, save_dir):
             [int(key.split('_')[-1]) for key in metrics if key.startswith('major_voting_')],
             reverse=True,
         )
+        avg_ks = sorted(
+            [int(key.split('_')[-1]) for key in metrics if key.startswith('avg_at_')],
+            reverse=True,
+        )
         pass_ks = sorted(
             [int(key.split('_')[-1]) for key in metrics if key.startswith('pass_at_')],
             reverse=True,
@@ -162,19 +166,31 @@ def save_summary(results, pred_file, save_dir):
 
         f.write(f"{title}\n")
         f.write("-" * 80 + "\n")
-        f.write(f"Greedy Search:        {metrics['greedy']:.4f} ({metrics['greedy']*100:.2f}%)\n")
+        if report_style == "single_turn":
+            for k in avg_ks:
+                key = f'avg_at_{k}'
+                f.write(f"Avg@{k}:              {metrics[key]:.4f} ({metrics[key]*100:.2f}%)\n")
+        else:
+            f.write(f"Greedy Search:        {metrics['greedy']:.4f} ({metrics['greedy']*100:.2f}%)\n")
 
-        f.write("\nMajor Voting:\n")
-        for k in metric_ks:
-            key = f'major_voting_{k}'
-            if key in metrics:
+        if report_style == "all":
+            f.write("\nAvg@k:\n")
+            for k in avg_ks:
+                key = f'avg_at_{k}'
                 f.write(f"  k={k:2d}:  {metrics[key]:.4f} ({metrics[key]*100:.2f}%)\n")
 
-        f.write("\nPass@k:\n")
-        for k in pass_ks:
-            key = f'pass_at_{k}'
-            if key in metrics:
-                f.write(f"  k={k:2d}:  {metrics[key]:.4f} ({metrics[key]*100:.2f}%)\n")
+            f.write("\nMajor Voting:\n")
+            for k in metric_ks:
+                key = f'major_voting_{k}'
+                if key in metrics:
+                    f.write(f"  k={k:2d}:  {metrics[key]:.4f} ({metrics[key]*100:.2f}%)\n")
+
+        if report_style != "single_turn":
+            f.write("\nPass@k:\n")
+            for k in pass_ks:
+                key = f'pass_at_{k}'
+                if key in metrics:
+                    f.write(f"  k={k:2d}:  {metrics[key]:.4f} ({metrics[key]*100:.2f}%)\n")
         f.write("\n")
 
     with open(summary_file, 'w') as f:
@@ -192,7 +208,7 @@ def save_summary(results, pred_file, save_dir):
 
 def run_eval(gold_file, pred_file, db_path, mode='all_metrics', save_dir='bird',
              num_cpus=DEFAULT_NUM_WORKERS, timeout=DEFAULT_TIMEOUT,
-             sampling_num=None, k=None, limit=None):
+             sampling_num=None, k=None, limit=None, report_style="all"):
     """
     Main evaluation function for BIRD dataset.
 
@@ -232,13 +248,14 @@ def run_eval(gold_file, pred_file, db_path, mode='all_metrics', save_dir='bird',
     )
 
     # Print results
-    print_all_metrics(results, dataset_name="BIRD")
+    print_all_metrics(results, dataset_name="BIRD", report_style=report_style)
 
-    # Save error details
-    save_error_details(results, questions, gold_sqls, db_files, pred_sqls_list, pred_file, save_dir)
+    # Save first-candidate error details only when greedy is part of the report.
+    if report_style != "single_turn":
+        save_error_details(results, questions, gold_sqls, db_files, pred_sqls_list, pred_file, save_dir)
 
     # Save summary
-    save_summary(results, pred_file, save_dir)
+    save_summary(results, pred_file, save_dir, report_style=report_style)
 
     # Return for backward compatibility
     if mode == 'greedy_search':

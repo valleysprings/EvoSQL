@@ -27,7 +27,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../..'))
 
 from base import generator
 from memory.pool import Pool
-from memory.selection import uniform_select
+from memory.selection import uniform_select, uniform_cluster_sampling
 from base.code_exec import execute_to_pool
 
 class SelfEvolve:
@@ -73,6 +73,7 @@ class SelfEvolve:
         self.selection_strategy = getattr(args, 'selection_strategy', 'exec_first')
         self.markovian = getattr(args, 'markovian', False)
         self.prompt_style = getattr(args, 'prompt_style', 'no_exec')
+        self.use_cluster_mode = getattr(args, 'use_cluster_mode', False)
 
         # Logging
         self.logger = logger
@@ -168,23 +169,27 @@ class SelfEvolve:
         """
         Select M candidates using specified strategy.
 
-        Delegates to selection.uniform_select for implementation.
-
         Strategies:
         - 'random': Uniform random sampling from all candidates
         - 'exec_first': Only select from valid candidates (has_result=True)
 
+        With cluster mode enabled, selects M clusters instead of M candidates.
+
         Args:
             candidates: All candidates to select from
-            M: Number to select
+            M: Number to select (candidates or clusters depending on mode)
             strategy: Override selection strategy
             seed: Random seed
 
         Returns:
-            Selected candidates
+            Selected candidates or cluster representatives
         """
         strategy = strategy or self.selection_strategy
-        return uniform_select(candidates, M, strategy=strategy, seed=seed)
+
+        if self.use_cluster_mode:
+            return uniform_cluster_sampling(candidates, M, seed=seed, strategy=strategy)
+        else:
+            return uniform_select(candidates, M, strategy=strategy, seed=seed)
 
     def run_iteration(
         self,
@@ -221,6 +226,7 @@ class SelfEvolve:
 
         # Initialize pools if not present
         for problem in problems:
+            problem.use_cluster_mode = self.use_cluster_mode
             if problem.pool is None:
                 problem.pool = Pool()
 
@@ -391,13 +397,14 @@ class SelfEvolve:
     def print_config(self, K: int, M: int, T: int, temperature: float, max_tokens: int):
         """Print self-evolve configuration."""
         agg_mode = "Markovian (last round only)" if self.markovian else "Full history (from pool)"
+        selection_mode = "Cluster sampling" if self.use_cluster_mode else "Candidate sampling"
         self.logger.section("Self-Evolve Configuration:")
         self.logger.info(f"  Model: {self.model_name}")
         self.logger.info(f"  K (rollouts per iteration): {K}")
         self.logger.info(f"  M (samples for aggregation): {M}")
         self.logger.info(f"  T (total iterations): {T}")
         self.logger.info(f"  Aggregation: {agg_mode}")
-        self.logger.info(f"  Selection strategy: {self.selection_strategy}")
+        self.logger.info(f"  Selection: {selection_mode} ({self.selection_strategy})")
         self.logger.info(f"  Prompt style: {self.prompt_style}")
         self.logger.info(f"  Temperature: {temperature}")
         self.logger.info(f"  Exec timeout: {self.sql_timeout}s")

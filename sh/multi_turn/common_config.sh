@@ -66,7 +66,7 @@ _tts2_auto_rlaunch_from_common() {
 # ============================================================
 # VERSION SELECTOR - 在这里统一选择版本
 # ============================================================
-# VERSION: self-evolve / co-evolve / adaptive (recommended: co-evolve)
+# VERSION: self-evolve / co-evolve (recommended: co-evolve)
 #
 #   self-evolve     - Generator-only multi-round refinement with execution info
 #                     基于执行结果选择候选，prompt 包含执行信息
@@ -74,12 +74,35 @@ _tts2_auto_rlaunch_from_common() {
 #   co-evolve       - Critic-guided multi-round co-evolution (RECOMMENDED)
 #                     分解式 elicit + 一致性路由 + 控制式 evolution + LLM verifier
 #
-#   adaptive        - Co-evolve with Experience mode (--use-experience)
-#                     Critic 先评估难度，动态决策生成策略，经验跨轮累积
-#                     Maps to: --method co-evolve --use-experience
-#
 # ============================================================
 VERSION=${VERSION:-co-evolve}
+
+# ============================================================
+# CRITIC MODE SELECTOR - 在这里选择 Critic 模式
+# ============================================================
+# CRITIC_MODE: no-group / group / group-cluster-no-score / group-cluster-score / pairwise-reward
+#
+#   no-group              - Score each SQL individually
+#   group                 - Batch scoring in one prompt (RECOMMENDED, default)
+#   group-cluster-no-score - Cluster ranking/elimination only; skip per-round numeric scoring
+#   group-cluster-score   - Batch score cluster representatives, then propagate scores to cluster members
+#   pairwise-reward       - Pairwise reward model reranking over cluster representatives
+#
+# Note: Detailed config in src/config/evolve_config.yaml
+# ============================================================
+
+# ============================================================
+# ADDITIONAL FLAGS
+# ============================================================
+
+# Self-Evolve specific flags
+: ${PROMPT_STYLE:=exec}           # Prompt style: exec (with execution info) / no_exec
+: ${USE_CLUSTER_MODE_SELF:=false} # Cluster-based selection for self-evolve
+
+# Co-Evolve specific flags
+: ${TEACHER_MODE:=env}            # Teacher mode: env (execution feedback) / gold (with gold answer)
+: ${CRITIC_MODE:=group-cluster-no-score}  # Critic mode: no-group / group / group-cluster-no-score / group-cluster-score / pairwise-reward
+: ${CRITIC_PROMPT:=1_score}       # Critic prompt: 1_score (single score) / 4_score (4 dimensions)
 
 # ============================================================
 # COMMON PARAMETERS
@@ -92,11 +115,9 @@ VERSION=${VERSION:-co-evolve}
 : ${DEBUG:=0}          # 调试模式 (1 = enable debug)
 : ${EVAL_ONLY:=0}      # 只运行评估 (1 = skip inference/model loading)
 : ${NUM_WORKERS:=32}   # SQL execution workers
-: ${EXP_T:=1}          # 实验轮数
+: ${EXP_T:=3}          # 实验轮数
 : ${EXP_M_LIST:="1"}  # M 值列表
 : ${CHUNK_SIZE:=200}    # 分块大小
-: ${PROMPT_STYLE:=exec}  # Prompt 风格 (exec/no_exec, for self-evolve)
-: ${TEACHER_MODE:=env}   # Teacher mode for co-evolve experiments: env / gold
 
 # Disable tokenizers parallelism to avoid fork warnings with ProcessPoolExecutor
 export TOKENIZERS_PARALLELISM=false
@@ -127,7 +148,7 @@ if [ -n "${CONDA_PREFIX:-}" ]; then
 fi
 
 # Export for child processes
-export VERSION LIMIT K DELAY RESUME EVAL_ONLY NUM_WORKERS DEBUG EXP_T EXP_M_LIST CHUNK_SIZE PROMPT_STYLE TEACHER_MODE
+export VERSION LIMIT K DELAY RESUME EVAL_ONLY NUM_WORKERS DEBUG EXP_T EXP_M_LIST CHUNK_SIZE PROMPT_STYLE TEACHER_MODE CRITIC_MODE CRITIC_PROMPT
 _tts2_export_if_set \
     TTS2_AUTO_RLAUNCH TTS2_LOCAL_DEBUG TTS2_RLAUNCH_FORWARD_ENV LOCAL_DEBUG RUN_FAMILY TP_SIZE DATASET LOG_SUFFIX ENABLE_THINKING \
     TRAIN_DATASET STAGE_DIR MODEL_GROUP MODEL_SELECTOR MODEL MODELS STEP GPU_GROUPS AUTO_MERGE \
@@ -148,16 +169,12 @@ get_method_args() {
             echo "--method self-evolve --prompt-style ${PROMPT_STYLE:-no_exec}"
             ;;
         co-evolve)
-            # Co-evolve with LLM critic
+            # Co-evolve with LLM critic (critic mode configured via CRITIC_MODE)
             echo "--method co-evolve"
-            ;;
-        adaptive)
-            # Adaptive = co-evolve with experience mode
-            echo "--method co-evolve --use-experience"
             ;;
         *)
             echo "Unknown VERSION: $VERSION" >&2
-            echo "Valid options: self-evolve, co-evolve, adaptive" >&2
+            echo "Valid options: self-evolve, co-evolve" >&2
             exit 1
             ;;
     esac
@@ -176,6 +193,68 @@ get_teacher_args() {
 
 TEACHER_ARGS=$(get_teacher_args)
 
+get_critic_args() {
+    local args=""
+    case "${CRITIC_MODE:-group}" in
+        no-group)
+            # Score each SQL individually (use_group_critic=false in config)
+            args="--disable-group-critic --group-critic-prompt ${CRITIC_PROMPT:-1_score}"
+            ;;
+        group)
+            # Batch scoring (use_group_critic=true, use_cluster_mode=false)
+            args="--group-critic-prompt ${CRITIC_PROMPT:-1_score}"
+            ;;
+        group-cluster-no-score)
+            # Cluster ranking/elimination mode; no numeric per-round critic scoring.
+            args="--use-cluster-mode --cluster-no-score --group-critic-prompt ${CRITIC_PROMPT:-1_score}"
+            ;;
+        group-cluster-score)
+            # Score cluster representatives in a group prompt, then propagate scores to cluster members.
+            args="--use-cluster-mode --group-critic-prompt ${CRITIC_PROMPT:-1_score}"
+            ;;
+        pairwise-reward)
+            # Pairwise reward model reranking over cluster representatives.
+            args="--use-cluster-mode --pairwise-reward --group-critic-prompt ${CRITIC_PROMPT:-1_score}"
+            ;;
+        *)
+            echo "Unknown CRITIC_MODE: $CRITIC_MODE" >&2
+            echo "Valid options: no-group, group, group-cluster-no-score, group-cluster-score, pairwise-reward" >&2
+            exit 1
+            ;;
+    esac
+    echo "$args"
+}
+
+CRITIC_ARGS=$(get_critic_args)
+
+get_critic_log_suffix() {
+    local mode="${CRITIC_MODE:-group}"
+    local prompt="${CRITIC_PROMPT:-}"
+
+    case "$mode" in
+        group-cluster-no-score|pairwise-reward)
+            echo "$mode"
+            ;;
+        no-group|group|group-cluster-score)
+            if [ -n "$prompt" ]; then
+                echo "${mode}-${prompt}"
+            else
+                echo "$mode"
+            fi
+            ;;
+        *)
+            if [ -n "$prompt" ]; then
+                echo "${mode}-${prompt}"
+            else
+                echo "$mode"
+            fi
+            ;;
+    esac
+}
+
+CRITIC_LOG_SUFFIX=$(get_critic_log_suffix)
+export CRITIC_LOG_SUFFIX
+
 get_run_label() {
     local version_label="$VERSION_CANONICAL"
     if [ "$VERSION_CANONICAL" = "self-evolve" ]; then
@@ -191,11 +270,61 @@ get_run_label() {
 }
 
 RUN_LABEL=$(get_run_label)
-export TEACHER_ARGS RUN_LABEL
+export TEACHER_ARGS CRITIC_ARGS RUN_LABEL
 
 # ============================================================
 # HELPER FUNCTIONS
 # ============================================================
+
+# Print critic configuration from evolve_config.yaml
+print_critic_config() {
+    local config_file="${_TTS2_PROJECT_ROOT}/src/config/evolve_config.yaml"
+
+    # Determine active mode from runtime selector, not YAML defaults.
+    local active_mode
+    case "${CRITIC_MODE:-group}" in
+        no-group)
+            active_mode="1. No group"
+            ;;
+        group)
+            active_mode="2. Group"
+            ;;
+        group-cluster-no-score)
+            active_mode="3. Group cluster no score"
+            ;;
+        group-cluster-score)
+            active_mode="4. Group cluster score"
+            ;;
+        pairwise-reward)
+            active_mode="5. Pairwise reward cluster"
+            ;;
+        *)
+            active_mode="Unknown (${CRITIC_MODE})"
+            ;;
+    esac
+
+    echo "Critic Modes (5 options) - Configure in src/config/evolve_config.yaml:"
+    echo "  1. No group: use_group_critic=false (score each SQL individually)"
+    echo "  2. Group: use_group_critic=true, use_cluster_mode=false (batch scoring)"
+    echo "  3. Group cluster no score: critic_clusters() (filter/eliminate clusters)"
+    echo "  4. Group cluster score: score cluster representatives, propagate to cluster members"
+    echo "  5. Pairwise reward cluster: reward model reranking over cluster representatives"
+    echo ""
+    echo "Runtime CRITIC_MODE: ${CRITIC_MODE:-group}"
+    echo "Runtime CRITIC_PROMPT: ${CRITIC_PROMPT:-1_score}"
+    echo "Runtime Critic Args: ${CRITIC_ARGS:-<none>}"
+    echo "Active Mode: ${active_mode}"
+    echo ""
+    echo "YAML defaults (overridden by runtime args above when present):"
+    if [ -f "$config_file" ]; then
+        grep -E "^\s*(use_group_critic|group_critic_prompt|use_cluster_mode|tau|gamma|consistency_weight):" "$config_file" | \
+            sed 's/^  /  /' || echo "  [Could not read critic config]"
+        echo -n "  pairwise_reward.enabled: "
+        grep -A 1 "^pairwise_reward:" "$config_file" | grep "enabled:" | awk '{print $2}' || echo "false"
+    else
+        echo "  [Config file not found: $config_file]"
+    fi
+}
 
 # Print configuration header
 print_config() {
@@ -208,8 +337,8 @@ print_config() {
     echo "Dataset: ${dataset}"
     echo "Version: ${VERSION_CANONICAL}"
     echo "Method Args: ${METHOD_ARGS}"
+    echo "Critic Args: ${CRITIC_ARGS:-<none>}"
     echo "Teacher Mode: ${TEACHER_MODE}"
-    echo "Pairwise Reward: src/config/evolve_config.yaml pairwise_reward.enabled"
     echo "Sample Limit: ${LIMIT} (0 = full dataset)"
     echo "K: ${K}"
     echo "Resume: ${RESUME} (1 = resume from checkpoint)"
@@ -218,6 +347,8 @@ print_config() {
     if [ -n "$LIMIT_PREFIX" ]; then
         echo "Output Prefix: ${LIMIT_PREFIX}"
     fi
+    echo "------------------------------------------------------------------------"
+    print_critic_config
     echo "========================================================================"
 }
 

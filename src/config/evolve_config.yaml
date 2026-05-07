@@ -45,6 +45,7 @@ consistency:
 self_evolve:
   prompt_style: no_exec         # no_exec, exec
   markovian: false              # Use Markovian aggregation
+  use_cluster_mode: false       # Cluster-based selection (execution equivalence clustering)
 
 # Co-evolve specific
 co_evolve:
@@ -59,6 +60,7 @@ co_evolve:
   use_group_critic: true        # One critic call per problem instead of per candidate
   group_critic_prompt: 1_score  # 1_score or 4_score
   tau: 5.0                      # Min confidence for consistency count (Eq. 8)
+  use_cluster_mode: false       # Cluster-based critic+aggregation (execution equivalence clustering)
 
 # Critic parsing/error handling
 critic:
@@ -72,6 +74,7 @@ critic:
 # Reward model reranker
 pairwise_reward:
   enabled: false
+  use_cluster_mode: true        # Cluster-based pairwise scoring (reduces randomness)
 
 # Experience mode (co-evolve with adaptive routing and auxiliary SQL)
 experience:

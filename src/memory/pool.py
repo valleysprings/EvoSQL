@@ -12,6 +12,13 @@ Key Design Principles:
 3. COUNT TRACKING: Duplicate SQLs increment count for consistency analysis
 4. CHECKPOINT/RESUME: to_dict/from_dict for serialization
 
+Critic Modes (5 options):
+1. No group (use_group_critic=False): Score each SQL individually
+2. Group (use_group_critic=True, use_cluster_mode=False): Score all SQLs in one prompt
+3. Group cluster no score (critic_clusters()): Filter/eliminate clusters without scoring
+4. Group cluster score (use_group_critic=True, use_cluster_mode=True): Score cluster representatives
+5. Pairwise reward (pairwise_reward.enabled=True): Reward model reranking
+
 Usage:
 - Iteration-Evolve: Markovian aggregation, pool tracks all candidates
 - Lineage-Evolve: Critic-based scoring, pool + target tracking

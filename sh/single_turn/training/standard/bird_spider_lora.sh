@@ -119,13 +119,18 @@ run_case() {
   local enable_thinking="$5"
   local output_dir="eval_tmp/single_turn/${LIMIT_PREFIX}${dataset}/${model_tag}"
   local log_dir="logs/single_turn/${LIMIT_PREFIX}${dataset}/${model_tag}"
+  if [ -n "${SINGLE_TURN_LOG_SUFFIX:-}" ]; then
+    output_dir="${output_dir}/${SINGLE_TURN_LOG_SUFFIX}"
+    log_dir="${log_dir}/${SINGLE_TURN_LOG_SUFFIX}"
+  fi
   local log_file="${log_dir}/shell.log"
 
   mkdir -p "$output_dir" "$log_dir"
 
+  read -r -a single_turn_method_argv <<< "${SINGLE_TURN_METHOD_ARGS}"
   local cmd=(
     python src/run.py
-    --method single
+    "${single_turn_method_argv[@]}"
     --model "$model_path"
     --model-tag "$model_tag"
     --dataset "$dataset"
@@ -141,8 +146,8 @@ run_case() {
   if [ "${EVAL_ONLY:-0}" = "1" ]; then
     cmd+=(--eval-only)
   fi
-  if [ -n "${LOG_SUFFIX:-}" ]; then
-    cmd+=(--log-suffix "$LOG_SUFFIX")
+  if [ -n "${SINGLE_TURN_LOG_SUFFIX:-}" ]; then
+    cmd+=(--log-suffix "$SINGLE_TURN_LOG_SUFFIX")
   fi
   if [ -n "$enable_thinking" ]; then
     cmd+=(--enable-thinking "$enable_thinking")

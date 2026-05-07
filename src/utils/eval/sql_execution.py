@@ -137,7 +137,7 @@ def _compute_all_metrics_variant(
     sampling_num: Optional[int],
     permute_columns: bool = False,
 ) -> Dict[str, Any]:
-    """Compute greedy / major voting / pass@k for one comparison mode."""
+    """Compute greedy / avg@k / major voting / pass@k for one comparison mode."""
     per_question_correctness = []
     for q_idx in range(num_questions):
         gold_result = gold_exec_results[q_idx].get("query_result") if gold_exec_results[q_idx].get("valid") else None
@@ -166,6 +166,17 @@ def _compute_all_metrics_variant(
     metrics["greedy"] = greedy_correct / num_questions if num_questions > 0 else 0.0
 
     metric_ks = build_metric_k_values(sampling_num)
+
+    for k_val in metric_ks:
+        per_question_avg = 0.0
+        for q_idx in range(num_questions):
+            actual_k = min(k_val, per_question_counts[q_idx])
+            if actual_k <= 0:
+                continue
+            k_correctness = per_question_correctness[q_idx][:actual_k]
+            per_question_avg += sum(1 for ok in k_correctness if ok) / actual_k
+
+        metrics[f"avg_at_{k_val}"] = per_question_avg / num_questions if num_questions > 0 else 0.0
 
     for k_val in metric_ks:
         correct_count = 0
@@ -967,6 +978,7 @@ def run_all_metrics(
 
     This is the SINGLE source of truth for all evaluation metrics:
     - greedy (first candidate)
+    - avg@k for k in [4, 8, 16] or halving steps from sampling_num
     - major_voting@k for k in [4, 8, 16]
     - pass@k for k in [1, 4, 8, 16]
 
@@ -990,6 +1002,7 @@ def run_all_metrics(
     Returns:
         Dict with:
             - 'greedy': float accuracy
+            - 'avg_at_<k>': mean candidate accuracy for each eval K
             - 'major_voting_<k>': float accuracy for each eval K
             - 'pass_at_<k>': float accuracy for each eval K
             - 'per_question_exec_results': List of per-question execution results
@@ -1115,7 +1128,7 @@ def run_all_metrics(
     return results
 
 
-def print_all_metrics(results: Dict[str, Any], dataset_name: str = ""):
+def print_all_metrics(results: Dict[str, Any], dataset_name: str = "", report_style: str = "all"):
     """Print all metrics in a formatted table."""
     print(f"\n{'='*80}")
     print(f"ALL METRICS EVALUATION RESULTS {f'({dataset_name})' if dataset_name else ''}")
@@ -1133,6 +1146,10 @@ def print_all_metrics(results: Dict[str, Any], dataset_name: str = ""):
             [int(key.split('_')[-1]) for key in metrics if key.startswith('major_voting_')],
             reverse=True,
         )
+        avg_ks = sorted(
+            [int(key.split('_')[-1]) for key in metrics if key.startswith('avg_at_')],
+            reverse=True,
+        )
         pass_ks = sorted(
             [int(key.split('_')[-1]) for key in metrics if key.startswith('pass_at_')],
             reverse=True,
@@ -1140,19 +1157,31 @@ def print_all_metrics(results: Dict[str, Any], dataset_name: str = ""):
 
         print(f"\n{title}")
         print(f"{'─'*80}")
-        print(f"Greedy Search:        {metrics['greedy']:.4f} ({metrics['greedy']*100:.2f}%)")
+        if report_style == "single_turn":
+            for k in avg_ks:
+                key = f'avg_at_{k}'
+                print(f"Avg@{k}:              {metrics[key]:.4f} ({metrics[key]*100:.2f}%)")
+        else:
+            print(f"Greedy Search:        {metrics['greedy']:.4f} ({metrics['greedy']*100:.2f}%)")
 
-        print(f"\nMajor Voting:")
-        for k in metric_ks:
-            key = f'major_voting_{k}'
-            if key in metrics:
+        if report_style == "all":
+            print(f"\nAvg@k:")
+            for k in avg_ks:
+                key = f'avg_at_{k}'
                 print(f"  k={k:2d}:  {metrics[key]:.4f} ({metrics[key]*100:.2f}%)")
 
-        print(f"\nPass@k:")
-        for k in pass_ks:
-            key = f'pass_at_{k}'
-            if key in metrics:
-                print(f"  k={k:2d}:  {metrics[key]:.4f} ({metrics[key]*100:.2f}%)")
+            print(f"\nMajor Voting:")
+            for k in metric_ks:
+                key = f'major_voting_{k}'
+                if key in metrics:
+                    print(f"  k={k:2d}:  {metrics[key]:.4f} ({metrics[key]*100:.2f}%)")
+
+        if report_style != "single_turn":
+            print(f"\nPass@k:")
+            for k in pass_ks:
+                key = f'pass_at_{k}'
+                if key in metrics:
+                    print(f"  k={k:2d}:  {metrics[key]:.4f} ({metrics[key]*100:.2f}%)")
 
     if "metrics_by_mode" in results:
         _print_mode_table("strict", "Strict Metrics (Column Order Sensitive)")

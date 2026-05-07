@@ -27,12 +27,16 @@ from typing import List, Dict, Optional
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../..'))
 
-from prompt.generator import build_elicit_prompt
+from prompt.generator import (
+    build_aggregated_mutation_prompt,
+    build_cluster_aggregation_prompt,
+    build_elicit_prompt,
+)
 from base import critic, generator
 # Experience router is disabled; do not import or run critic_router/critic_experience.
 # from base.router import critic_router, critic_experience
 from memory.pool import Pool
-from memory.selection import sample_top_k_candidates, softmax_sampling
+from memory.selection import sample_top_k_candidates, softmax_sampling, softmax_sampling_clusters
 from base.code_exec import execute_to_pool
 from base.early_stop import EarlyStopPolicy
 from utils.parser.llm import extract_sql_from_response
@@ -102,6 +106,8 @@ class CoEvolve:
         self.max_candidates_per_target = args.max_candidates_per_target
         self.use_group_critic = getattr(args, 'use_group_critic', False)
         self.group_critic_prompt = args.group_critic_prompt
+        self.use_cluster_mode = getattr(args, 'use_cluster_mode', True)
+        self.cluster_no_score = getattr(args, 'cluster_no_score', False)
 
         # Score computation
         self.gamma = args.gamma
@@ -351,6 +357,28 @@ class CoEvolve:
         T = kwargs['T']
         seed = kwargs['seed']
 
+        # Cluster mode: sample M unique clusters (not groups)
+        if self.use_cluster_mode:
+            total_M = num_groups * M
+            selected = softmax_sampling_clusters(
+                candidates,
+                M=total_M,
+                iteration=iteration,
+                T=T,
+                seed=seed,
+                use_linear_decay=self.use_linear_decay,
+                temperature_start=self.temperature_start,
+                temperature_end=self.temperature_end,
+                temperature_default=self.temperature_default,
+                score_offset=self.score_offset,
+            )
+            # Split into groups for compatibility
+            groups = []
+            for i in range(0, len(selected), M):
+                groups.append(selected[i:i+M])
+            return groups
+
+        # Standard mode: sample groups with possible repetition
         groups = softmax_sampling(
             candidates,
             num_groups=num_groups,
@@ -482,8 +510,16 @@ class CoEvolve:
                     n_solutions = n_sol_groups
 
                     if n_solutions > 0:
-                        from base.llm_exec import render_prompt, execute_with_generation_config
-                        prompt = render_prompt(build_elicit_prompt(problem.prompt), phase="elicit")
+                        from base.llm_exec import execute_with_generation_config
+                        schema = problem.schema
+                        question = problem.question
+                        hint = problem.hint
+                        prompt_text = build_elicit_prompt(
+                            schema=schema,
+                            question=question,
+                            hint=hint,
+                        )
+                        prompt = self.render_prompt(prompt_text, phase="elicit")
                         outputs = execute_with_generation_config(
                             self.llm, [prompt], n=n_solutions, temperature=temperature, max_tokens=max_tokens,
                             time_logger=self.time_logger, phase='llm_elicit',
@@ -515,7 +551,17 @@ class CoEvolve:
 
             # Batch generation for base co-evolve mode
             if not self.use_experience:
-                prompts = [self.render_prompt(build_elicit_prompt(p.prompt), phase="elicit") for p in problems]
+                prompts = []
+                for problem in problems:
+                    schema = problem.schema
+                    question = problem.question
+                    hint = problem.hint
+                    prompt_text = build_elicit_prompt(
+                        schema=schema,
+                        question=question,
+                        hint=hint,
+                    )
+                    prompts.append(self.render_prompt(prompt_text, phase="elicit"))
 
                 from base.llm_exec import execute_with_generation_config
                 outputs = execute_with_generation_config(
@@ -560,47 +606,65 @@ class CoEvolve:
                         problem.selected_candidates = selected
                         continue
 
-                    if not [c for c in pool.candidates if c.score_count > 0]:
+                    if not self.use_cluster_mode and not [c for c in pool.candidates if c.score_count > 0]:
                         continue
 
-                    # Get strategy for experience mode
-                    aux_groups = set()
-                    aux_types = {}
-                    suggestions = []
-                    if self.use_experience:
-                        strategy = problem._next_round_strategy or {}
-                        aux_groups = set(strategy.get('auxiliary_groups', []))
-                        aux_types = strategy.get('auxiliary_types', {})
-                        suggestions = strategy.get('suggestions', [])
-
-                    # Select candidate groups
-                    groups = self.select_candidates(
-                        pool.candidates, M=M, num_groups=num_payloads,
-                        iteration=iteration, T=T, seed=self.seed,
-                    )
-
-                    # Get experience for adaptive mode
-                    experience = pool.get_distributed_experience(iteration, top_k=self.experience_top_k) if self.use_experience else None
-
-                    for group_idx, selected_cands in enumerate(groups):
-                        if not selected_cands:
+                    if self.use_cluster_mode:
+                        from memory.score import get_top_clusters
+                        from collections import Counter
+                        cluster_reps = get_top_clusters(pool.candidates, top_m=M)
+                        if not cluster_reps:
                             continue
+                        hash_counts = Counter(
+                            c.exec_info.get('result_hash')
+                            for c in pool.candidates
+                            if c.valid and c.exec_info.get('result_hash')
+                        )
+                        cluster_sizes = [hash_counts.get(r.exec_info.get('result_hash'), 1) for r in cluster_reps]
+                        problem._cluster_reps = cluster_reps
+                        problem._cluster_sizes = cluster_sizes
+                        problem._prob_idx = prob_idx
+                    else:
+                        # Original softmax sampling → K/M groups of M candidates each
+                        groups = self.select_candidates(
+                            pool.candidates, M=M, num_groups=num_payloads,
+                            iteration=iteration, T=T, seed=self.seed,
+                        )
+                        for group_idx, selected_cands in enumerate(groups):
+                            if not selected_cands:
+                                continue
+                            schema = problem.schema
+                            question = problem.question
+                            hint = problem.hint
 
-                        # Handle auxiliary groups in experience mode
-                        if self.use_experience and group_idx in aux_groups:
-                            auxiliary_tasks.append({
-                                'problem': problem, 'prob_idx': prob_idx, 'n_aux': M,
-                                'aux_type': aux_types.get(group_idx, 'value_check'),
-                                'suggestions': suggestions, 'iteration': iteration,
-                            })
-                        else:
-                            # Build mutation prompt
-                            method = "adaptive" if self.use_experience else "co-evolve"
-                            prompt = generator.build_aggregated_prompt(
-                                problem=problem, candidates=selected_cands,
-                                render_prompt_fn=self.render_prompt,
-                                method=method, experience=experience,
+                            candidates_section = ""
+                            for cand_idx, cand in enumerate(selected_cands, 1):
+                                exec_status = generator.format_exec_status(cand.exec_info)
+                                candidates_section += f"""### Candidate {cand_idx}
+**SQL:**
+```sql
+{cand.sql}
+```
+**Execution:** {exec_status}
+"""
+                                if cand.issues:
+                                    candidates_section += f"**Issue:** {cand.issues}\n"
+                                candidates_section += "\n"
+
+                            cumulative_summary = getattr(problem, 'cumulative_summary', '') or ''
+                            summary_section = (
+                                f"## Cumulative Summary\n{cumulative_summary}"
+                                if cumulative_summary else ""
                             )
+                            prompt_text = build_aggregated_mutation_prompt(
+                                schema=schema,
+                                question=question,
+                                hint=hint,
+                                num_candidates=len(selected_cands),
+                                candidates_section=candidates_section.strip(),
+                                summary_section=summary_section,
+                            )
+                            prompt = self.render_prompt(prompt_text, phase="aggregate")
                             prompts.append(prompt)
                             metadata.append({
                                 'prob_idx': prob_idx, 'base_cands': selected_cands,
@@ -608,26 +672,85 @@ class CoEvolve:
                                 'role': 'aggregate', 'stage': 'mutation',
                             })
 
-                # Generate auxiliary SQLs for experience mode
-                if auxiliary_tasks:
-                    self.logger.info(f"[Auxiliary] Generating {len(auxiliary_tasks)} auxiliary SQL batches")
-                    for task in auxiliary_tasks:
-                        aux_sqls = generator.generate_auxiliary_sqls(
-                            problem=task['problem'], n_aux=task['n_aux'],
-                            aux_type=task['aux_type'], suggestions=task['suggestions'],
-                            render_prompt_fn=self.render_prompt, llm=self.critic_llm,
-                            temperature=self.verifier_temperature, logger=self.logger,
-                        )
-                        self._execute_and_store_auxiliary(
-                            task['problem'], task['prob_idx'], aux_sqls, task['iteration']
-                        )
-                        prompts.append(prompt)
-                        metadata.append({
-                            'prob_idx': prob_idx,
-                            'base_cands': selected_cands,
-                            'group_idx': group_idx,
-                            'n_candidates': len(selected_cands),
-                        })
+                if self.use_cluster_mode:
+                    from memory.score import get_all_clusters
+                    from base.critic import critic_clusters
+
+                    cl_problems, cl_reps_list, cl_sizes_list = [], [], []
+                    for problem in problems:
+                        if problem.early_stop or not problem.pool or problem.pool.valid_size == 0:
+                            continue
+                        reps, sizes = get_all_clusters(problem.pool.candidates)
+                        if reps:
+                            cl_problems.append(problem)
+                            cl_reps_list.append(reps)
+                            cl_sizes_list.append(sizes)
+
+                    if cl_problems:
+                        if self.pairwise_reward_enabled:
+                            ranked_reps_list = [
+                                sorted(
+                                    reps,
+                                    key=lambda c: (
+                                        getattr(c, 'utility', float('-inf')),
+                                        getattr(c, 'created_iter', 0),
+                                    ),
+                                    reverse=True,
+                                )
+                                for reps in cl_reps_list
+                            ]
+                        else:
+                            ranked_reps_list = critic_clusters(
+                                problems=cl_problems,
+                                cluster_reps_list=cl_reps_list,
+                                cluster_sizes_list=cl_sizes_list,
+                                render_prompt_fn=self.render_prompt,
+                                critic_llm=self.critic_llm,
+                                temperature=self.verifier_temperature,
+                                max_tokens=512,
+                                logger=self.logger,
+                                time_logger=self.time_logger,
+                                iteration=iteration,
+                            )
+                        for problem, ranked_reps, orig_reps, orig_sizes in zip(
+                            cl_problems, ranked_reps_list, cl_reps_list, cl_sizes_list
+                        ):
+                            top_m = ranked_reps[:M]
+                            size_map = {id(r): s for r, s in zip(orig_reps, orig_sizes)}
+                            top_sizes = [size_map.get(id(r), 1) for r in top_m]
+                            schema = problem.schema
+                            question = problem.question
+                            hint = problem.hint
+
+                            clusters_section = ""
+                            for cluster_idx, (rep, size) in enumerate(zip(top_m, top_sizes), 1):
+                                exec_status = generator.format_exec_status(rep.exec_info)
+                                clusters_section += f"""### Cluster {cluster_idx} (size={size})
+**SQL:**
+```sql
+{rep.sql}
+```
+**Execution:** {exec_status}
+
+"""
+
+                            prompt_text = build_cluster_aggregation_prompt(
+                                schema=schema,
+                                question=question,
+                                hint=hint,
+                                clusters_section=clusters_section.strip(),
+                                num_clusters=len(top_m),
+                                best_cluster=1,
+                                cumulative_summary=getattr(problem, 'cumulative_summary', '') or '',
+                            )
+                            prompt = self.render_prompt(prompt_text, phase="aggregate")
+                            prob_idx = problems.index(problem)
+                            prompts.append(prompt)
+                            metadata.append({
+                                'prob_idx': prob_idx, 'base_cands': [top_m[0]],
+                                'group_idx': 0, 'n_candidates': len(top_m),
+                                'role': 'aggregate', 'stage': 'mutation',
+                            })
 
                 if not prompts:
                     self.logger.info("[Skip] No candidates to mutate")
@@ -635,10 +758,11 @@ class CoEvolve:
 
                 from base.llm_exec import execute_with_generation_config
                 mut_prob_indices = [m['prob_idx'] for m in metadata]
+                n_per_prompt = K if self.use_cluster_mode else 1
                 outputs = execute_with_generation_config(
-                    self.llm, prompts, n=1, temperature=temperature, max_tokens=max_tokens,
+                    self.llm, prompts, n=n_per_prompt, temperature=temperature, max_tokens=max_tokens,
                     time_logger=self.time_logger, phase='llm_mutation',
-                    extra_metadata={'iteration': iteration, 'M': 1, 'stage': 'mutation'},
+                    extra_metadata={'iteration': iteration, 'M': n_per_prompt, 'stage': 'mutation'},
                     llm_logger=self.llm_logger, llm_phase="aggregate", iteration=iteration,
                     problem_indices=mut_prob_indices
                 )
@@ -656,33 +780,38 @@ class CoEvolve:
 
         # ===== Critic Phase =====
         if self.use_verifier:
-            self.logger.step(f"[LLM] Critic: Scoring candidates...")
-            self.time_logger.start('critic')
-            total_candidates_scored = critic.critic(
-                problems=problems,
-                render_prompt_fn=self.render_prompt,
-                critic_llm=self.critic_llm,
-                verifier_temperature=self.verifier_temperature,
-                verifier_max_tokens=self.verifier_max_tokens,
-                gamma=self.gamma,
-                consistency_weight=self.consistency_weight,
-                tau=self.tau,
-                logger=self.logger,
-                time_logger=self.time_logger,
-                critic_logger=self.critic_logger,
-                llm_logger=self.llm_logger,
-                iteration=iteration,
-                use_gold_answer_for_teacher=self.use_gold_answer_for_teacher,
-                use_group_critic=self.use_group_critic,
-                group_critic_prompt_name=self.group_critic_prompt,
-                pairwise_reward_llm=self.pairwise_reward_llm,
-                pairwise_reward_temperature=self.pairwise_reward_temperature,
-                pairwise_reward_max_tokens=self.pairwise_reward_max_tokens,
-                pairwise_reward_add_consistency_bonus=self.pairwise_reward_add_consistency_bonus,
-                pairwise_reward_consistency_weight=self.pairwise_reward_consistency_weight,
-                skip_llm_scoring=self.pairwise_reward_enabled,
-            )
-            self.time_logger.stop('critic', {'phase': 'critic', 'iteration': iteration})
+            if self.cluster_no_score:
+                # Cluster mode: no per-round scoring — critic_clusters runs only at finalize
+                self.logger.info(f"[Skip] Critic: cluster-no-score mode, scoring deferred to cluster elimination")
+            else:
+                self.logger.step(f"[LLM] Critic: Scoring candidates...")
+                self.time_logger.start('critic')
+                total_candidates_scored = critic.critic(
+                    problems=problems,
+                    render_prompt_fn=self.render_prompt,
+                    critic_llm=self.critic_llm,
+                    verifier_temperature=self.verifier_temperature,
+                    verifier_max_tokens=self.verifier_max_tokens,
+                    gamma=self.gamma,
+                    consistency_weight=self.consistency_weight,
+                    tau=self.tau,
+                    logger=self.logger,
+                    time_logger=self.time_logger,
+                    critic_logger=self.critic_logger,
+                    llm_logger=self.llm_logger,
+                    iteration=iteration,
+                    use_gold_answer_for_teacher=self.use_gold_answer_for_teacher,
+                    use_group_critic=self.use_group_critic,
+                    group_critic_prompt_name=self.group_critic_prompt,
+                    use_cluster_mode=self.use_cluster_mode,
+                    pairwise_reward_llm=self.pairwise_reward_llm,
+                    pairwise_reward_temperature=self.pairwise_reward_temperature,
+                    pairwise_reward_max_tokens=self.pairwise_reward_max_tokens,
+                    pairwise_reward_add_consistency_bonus=self.pairwise_reward_add_consistency_bonus,
+                    pairwise_reward_consistency_weight=self.pairwise_reward_consistency_weight,
+                    skip_llm_scoring=self.pairwise_reward_enabled,
+                )
+                self.time_logger.stop('critic', {'phase': 'critic', 'iteration': iteration})
 
             # Experience mode: score experience + decide next round strategy
             if self.use_experience:
@@ -750,14 +879,63 @@ class CoEvolve:
                     if not p.pool.early_stopped:
                         p.pool.mark_early_stop(iteration, f"global_terminate: {reason}")
 
-            for problem in problems:
-                pool = problem.pool
-                if pool is None:
-                    continue
-                top_k, selected = self._select_final_candidates(pool, K, M, iteration)
-                problem.top_k_candidates = top_k
-                problem.n_valid = pool.valid_size
-                problem.selected_candidates = selected
+            # Final round: greedy output
+            if self.use_cluster_mode:
+                from memory.score import get_top_clusters
+                from collections import Counter
+                from base.critic import critic_clusters
+                from memory.score import get_all_clusters
+
+                final_cl_problems, final_reps_list, final_sizes_list = [], [], []
+                for problem in problems:
+                    pool = problem.pool
+                    if pool is None:
+                        continue
+                    problem.n_valid = pool.valid_size
+                    reps, sizes = get_all_clusters(pool.candidates)
+                    if reps:
+                        if self.pairwise_reward_enabled:
+                            ranked_reps = sorted(
+                                reps,
+                                key=lambda c: (getattr(c, 'utility', float('-inf')), getattr(c, 'created_iter', 0)),
+                                reverse=True,
+                            )
+                            problem.top_k_candidates = ranked_reps[:K]
+                            problem.selected_candidates = [ranked_reps[0]]
+                            continue
+                        final_cl_problems.append(problem)
+                        final_reps_list.append(reps)
+                        final_sizes_list.append(sizes)
+                    else:
+                        top_k, selected = self._select_final_candidates(pool, K, M, iteration)
+                        problem.top_k_candidates = top_k
+                        problem.selected_candidates = selected
+
+                if final_cl_problems:
+                    ranked_reps_list = critic_clusters(
+                        problems=final_cl_problems,
+                        cluster_reps_list=final_reps_list,
+                        cluster_sizes_list=final_sizes_list,
+                        render_prompt_fn=self.render_prompt,
+                        critic_llm=self.critic_llm,
+                        temperature=self.verifier_temperature,
+                        max_tokens=512,
+                        logger=self.logger,
+                        time_logger=self.time_logger,
+                        iteration=iteration,
+                    )
+                    for problem, ranked_reps in zip(final_cl_problems, ranked_reps_list):
+                        problem.top_k_candidates = ranked_reps
+                        problem.selected_candidates = [ranked_reps[0]]
+            else:
+                for problem in problems:
+                    pool = problem.pool
+                    if pool is None:
+                        continue
+                    top_k, selected = self._select_final_candidates(pool, K, M, iteration)
+                    problem.top_k_candidates = top_k
+                    problem.n_valid = pool.valid_size
+                    problem.selected_candidates = selected
 
         for problem in problems:
             problem.pool.current_iter = max(problem.pool.current_iter, iteration)

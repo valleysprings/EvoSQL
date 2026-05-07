@@ -16,11 +16,10 @@ from utils.parser.llm import (
 from prompt.generator import (
     build_elicit_prompt as build_raw_elicit_prompt,
     build_aggregated_mutation_prompt as build_raw_aggregated_mutation_prompt,
-    build_aggregated_mutation_adaptive_prompt as build_raw_aggregated_mutation_adaptive_prompt,
+    # build_aggregated_mutation_adaptive_prompt as build_raw_aggregated_mutation_adaptive_prompt,
     build_none_exec_aggregate_prompt as build_raw_none_exec_aggregate_prompt,
     build_exec_aggregate_prompt as build_raw_exec_aggregate_prompt,
-    AUXILIARY_SQL_TEMPLATE,
-    AUX_TYPE_DESCRIPTIONS,
+    build_cluster_aggregation_prompt as build_raw_cluster_aggregation_prompt,
 )
 
 
@@ -71,8 +70,44 @@ def format_exec_status(exec_info: dict, result_preview_rows: int = 10) -> str:
     return "Invalid SQL"
 
 
-def build_aggregated_mutation_prompt(
+def build_cluster_aggregation_prompt(
+    schema: str,
     question: str,
+    hint: str,
+    cluster_reps: list,
+    cluster_sizes: list,
+    render_prompt_fn: Callable,
+    best_cluster: int = 1,
+    cumulative_summary: str = "",
+    result_preview_rows: int = 10,
+) -> str:
+    clusters_section = ""
+    for i, (rep, size) in enumerate(zip(cluster_reps, cluster_sizes), 1):
+        exec_status = format_exec_status(rep.exec_info, result_preview_rows)
+        clusters_section += f"""### Cluster {i} (size={size})
+**SQL:**
+```sql
+{rep.sql}
+```
+**Execution:** {exec_status}
+
+"""
+    prompt = build_raw_cluster_aggregation_prompt(
+        schema=schema,
+        question=question,
+        hint=hint,
+        clusters_section=clusters_section.strip(),
+        num_clusters=len(cluster_reps),
+        best_cluster=best_cluster,
+        cumulative_summary=cumulative_summary,
+    )
+    return render_prompt_fn(prompt, phase="aggregate")
+
+
+def build_aggregated_mutation_prompt(
+    schema: str,
+    question: str,
+    hint: str,
     candidates: list,
     result_preview_rows: int = 10,
     cumulative_summary: str = "",
@@ -118,7 +153,9 @@ def build_aggregated_mutation_prompt(
     summary_section = f"## Cumulative Summary\n{cumulative_summary}" if cumulative_summary else ""
 
     return build_raw_aggregated_mutation_prompt(
+        schema=schema,
         question=question,
+        hint=hint,
         num_candidates=num_candidates,
         candidates_section=candidates_section.strip(),
         summary_section=summary_section,
@@ -130,7 +167,9 @@ def build_aggregated_mutation_prompt(
 # =============================================================================
 
 def build_aggregated_mutation_adaptive_prompt(
+    schema: str,
     question: str,
+    hint: str,
     candidates: list,
     experience: list = None,
     result_preview_rows: int = 5,
@@ -193,11 +232,14 @@ def build_aggregated_mutation_adaptive_prompt(
 
         candidates_section += "\n"
 
-    return build_raw_aggregated_mutation_adaptive_prompt(
+    # Adaptive template is disabled; fall back to co-evolve mutation prompt
+    return build_raw_aggregated_mutation_prompt(
+        schema=schema,
         question=question,
-        experience_section=experience_section,
+        hint=hint,
         num_candidates=len(candidates),
         candidates_section=candidates_section.strip(),
+        summary_section="",
     )
 
 
@@ -229,7 +271,8 @@ def build_none_exec_aggregate_prompt(
 def build_exec_aggregate_prompt(
     question: str,
     candidates_with_exec_info: list,
-    result_preview_rows: int = 10
+    result_preview_rows: int = 10,
+    use_cluster_mode: bool = False
 ) -> str:
     """
     Build aggregation prompt with execution info.
@@ -238,6 +281,7 @@ def build_exec_aggregate_prompt(
         question: Original problem statement (orig_prompt)
         candidates_with_exec_info: List of dicts with exec info
         result_preview_rows: Number of result rows to show
+        use_cluster_mode: Whether candidates represent cluster representatives
 
     Returns:
         Formatted user message string
@@ -288,7 +332,7 @@ def build_exec_aggregate_prompt(
 
         parts.append(f"---- Candidate {i} {status} ----\n{sql_str}{result_preview}\n")
 
-    return build_raw_exec_aggregate_prompt(question, "".join(parts).rstrip())
+    return build_raw_exec_aggregate_prompt(question, "".join(parts).rstrip(), use_cluster_mode)
 
 
 # =============================================================================
@@ -330,14 +374,16 @@ def build_elicit_prompt(
     Build elicit prompt for initial generation (Round 0).
 
     Args:
-        problem: Problem dataclass with 'prompt'
+        problem: Problem dataclass with 'schema', 'question', 'hint'
         render_prompt_fn: Function to render with chat template
 
     Returns:
         Formatted prompt string
     """
-    question = problem.prompt
-    prompt = build_raw_elicit_prompt(question)
+    schema = problem.schema
+    question = problem.question
+    hint = problem.hint
+    prompt = build_raw_elicit_prompt(schema, question, hint)
     return render_prompt_fn(prompt, phase="elicit")
 
 
@@ -352,7 +398,7 @@ def build_aggregated_prompt(
     Build aggregated prompt (Round 1+).
 
     Args:
-        problem: Problem dataclass with 'prompt'
+        problem: Problem dataclass with 'schema', 'question', 'hint'
         candidates: List of candidates with execution info and critic issues
         render_prompt_fn: Function to render with chat template
         method: Method type ("co-evolve", "adaptive", "self-evolve_exec", "self-evolve_no_exec")
@@ -361,28 +407,37 @@ def build_aggregated_prompt(
     Returns:
         Formatted prompt string
     """
-    question = problem.prompt
+    schema = problem.schema
+    question = problem.question
+    hint = problem.hint
 
     if method == "adaptive":
         prompt = build_aggregated_mutation_adaptive_prompt(
+            schema=schema,
             question=question,
+            hint=hint,
             candidates=candidates,
             experience=experience or []
         )
     elif method == "self-evolve_exec":
+        formatted_question = f"Schema:\n{schema}\n\nQuestion: {question}\nHint: {hint}"
         prompt = build_exec_aggregate_prompt(
-            question=question,
-            candidates_with_exec_info=candidates
+            question=formatted_question,
+            candidates_with_exec_info=candidates,
+            use_cluster_mode=getattr(problem, 'use_cluster_mode', False)
         )
     elif method == "self-evolve_no_exec":
+        formatted_question = f"Schema:\n{schema}\n\nQuestion: {question}\nHint: {hint}"
         candidate_sqls = [c.sql for c in candidates]
         prompt = build_none_exec_aggregate_prompt(
-            question=question,
+            question=formatted_question,
             candidate_answers=candidate_sqls
         )
     else:  # co-evolve
         prompt = build_aggregated_mutation_prompt(
+            schema=schema,
             question=question,
+            hint=hint,
             candidates=candidates,
             cumulative_summary=getattr(problem, 'cumulative_summary', '') or '',
         )

@@ -29,6 +29,9 @@ DATASET="spider-test"
 
 # Output directories with version
 BASE_DIR="eval_tmp/${LIMIT_PREFIX}${RUN_LABEL}/${MODEL_TAG}/${METHOD_TAG}/${DATASET}"
+if [ -n "${LOG_SUFFIX:-}" ]; then
+    BASE_DIR="${BASE_DIR}/${LOG_SUFFIX}"
+fi
 
 # Append shard suffix if sharding is active
 if [ -n "$SHARD_ID" ] && [ -n "$NUM_SHARDS" ]; then
@@ -44,6 +47,7 @@ LOG_SUFFIX_ARG=$(get_log_suffix_arg)
 ENABLE_THINKING_ARG=$(get_enable_thinking_arg)
 MODEL_TAG_ARG="--model-tag ${MODEL_TAG}"
 TEACHER_ARGS_LOCAL=${TEACHER_ARGS:-}
+CRITIC_ARGS_LOCAL=${CRITIC_ARGS:-}
 
 # Print configuration
 print_config "$MODEL_TAG" "$METHOD_TAG" "$DATASET"
@@ -79,6 +83,6 @@ python src/run.py \
     --output "${BASE_DIR}" $LIMIT_ARG $RESUME_ARG $DEBUG_ARG \
     --K "${K}" --M-list "${EXP_M_LIST}" --T ${EXP_T} \
     --tp-size ${TP_SIZE:-1} --dtype bfloat16 --seed 42 \
-    $SHARD_ARGS $METHOD_ARGS $TEACHER_ARGS_LOCAL $LOG_SUFFIX_ARG $ENABLE_THINKING_ARG \
+    $SHARD_ARGS $METHOD_ARGS $TEACHER_ARGS_LOCAL $CRITIC_ARGS_LOCAL $LOG_SUFFIX_ARG $ENABLE_THINKING_ARG \
     || { echo "Error in experiment"; exit 1; }
 echo "✓ Phase 1 completed"

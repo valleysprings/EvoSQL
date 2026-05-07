@@ -555,6 +555,7 @@ def run_grid_eval(
                     save_dir=args.output,
                     sampling_num=args.K,
                     limit=args.limit,
+                    report_style='single_turn',
                 )
             elif args.dataset in ['spider-dev', 'spider-test']:
                 from utils.eval.evaluation_spider import run_spider_eval
@@ -569,6 +570,7 @@ def run_grid_eval(
                     save_dir=args.output,
                     sampling_num=args.K,
                     limit=args.limit,
+                    report_style='single_turn',
                 )
     else:
         eval_K_values = build_eval_k_values(args.K)
@@ -1390,10 +1392,6 @@ def run_grid_search_evaluation(
                             'success': True,
                         }
                         for k_val in metric_ks:
-                            result[f'maj@{k_val}'] = (
-                                mode_metrics.get(f'major_voting_{k_val}', 'N/A')
-                                if K >= k_val else 'N/A'
-                            )
                             result[f'pass@{k_val}'] = (
                                 mode_metrics.get(f'pass_at_{k_val}', 'N/A')
                                 if K >= k_val else 'N/A'
@@ -1414,25 +1412,15 @@ def run_grid_search_evaluation(
                         strict_pass_n = int(strict_pass_k * num_q) if isinstance(strict_pass_k, float) else 0
                         permute_pass_n = int(permute_pass_k * num_q) if isinstance(permute_pass_k, float) else 0
 
-                        # maj@K correct count
-                        strict_maj_key = f'major_voting_{K}'
-                        permute_maj_key = f'major_voting_{K}'
-                        strict_maj = strict_metrics.get(strict_maj_key, 'N/A')
-                        permute_maj = permute_metrics.get(permute_maj_key, 'N/A')
-                        strict_maj_n = int(strict_maj * num_q) if isinstance(strict_maj, float) else 0
-                        permute_maj_n = int(permute_maj * num_q) if isinstance(permute_maj, float) else 0
-
                         strict_greedy_str = f"{strict_greedy:.4f}" if isinstance(strict_greedy, float) else str(strict_greedy)
                         strict_pass_str = f"{strict_pass_k:.4f}" if isinstance(strict_pass_k, float) else str(strict_pass_k)
-                        strict_maj_str = f"{strict_maj:.4f}" if isinstance(strict_maj, float) else str(strict_maj)
                         permute_greedy_str = f"{permute_greedy:.4f}" if isinstance(permute_greedy, float) else str(permute_greedy)
                         permute_pass_str = f"{permute_pass_k:.4f}" if isinstance(permute_pass_k, float) else str(permute_pass_k)
-                        permute_maj_str = f"{permute_maj:.4f}" if isinstance(permute_maj, float) else str(permute_maj)
 
                         logger.info(
                             f"  T={t}, M={M}, K={K}: "
-                            f"strict(greedy={strict_greedy_str}({strict_greedy_n}), maj@{K}={strict_maj_str}({strict_maj_n}), pass@{K}={strict_pass_str}({strict_pass_n})) | "
-                            f"permute(greedy={permute_greedy_str}({permute_greedy_n}), maj@{K}={permute_maj_str}({permute_maj_n}), pass@{K}={permute_pass_str}({permute_pass_n}))"
+                            f"strict(greedy={strict_greedy_str}({strict_greedy_n}), pass@{K}={strict_pass_str}({strict_pass_n})) | "
+                            f"permute(greedy={permute_greedy_str}({permute_greedy_n}), pass@{K}={permute_pass_str}({permute_pass_n}))"
                         )
 
                 except Exception as e:
@@ -1443,7 +1431,6 @@ def run_grid_search_evaluation(
                             'success': False, 'error': str(e),
                         }
                         for k_val in metric_ks:
-                            failed_result[f'maj@{k_val}'] = 'N/A'
                             failed_result[f'pass@{k_val}'] = 'N/A'
                         all_results_by_mode[mode_name].append(failed_result)
                     if logger:
@@ -1519,8 +1506,6 @@ def run_grid_search_evaluation(
         if mode_results:
             csv_fields = ['M', 'T', 'K', 'greedy']
             for k_val in metric_ks:
-                csv_fields.append(f'maj@{k_val}')
-            for k_val in metric_ks:
                 csv_fields.append(f'pass@{k_val}')
             csv_rows = [{k: r.get(k, 'N/A') for k in csv_fields} for r in mode_results]
 
@@ -1555,7 +1540,6 @@ def print_grid_search_results(
         metric_ks = [16, 8, 4]
 
     headers = ['M', 'T', 'K', 'greedy']
-    headers.extend([f'maj@{k}' for k in metric_ks])
     headers.extend([f'pass@{k}' for k in metric_ks])
 
     print("\n" + "=" * 120)
@@ -1576,7 +1560,6 @@ def print_grid_search_results(
             f"{row['K']:<10}",
             f"{fmt(row['greedy']):<10}",
         ]
-        values.extend(f"{fmt(row.get(f'maj@{k}', 'N/A')):<10}" for k in metric_ks)
         values.extend(f"{fmt(row.get(f'pass@{k}', 'N/A')):<10}" for k in metric_ks)
         print(" ".join(values))
 

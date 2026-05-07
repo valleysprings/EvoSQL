@@ -12,13 +12,13 @@
 set -e
 
 VERSION=${1:-${VERSION:-self-evolve}}
-LIMIT=${LIMIT:-0}
+LIMIT=${LIMIT:-200}
 DEBUG=${DEBUG:-1}
 DELAY=${DELAY:-0}
 DATASET=${DATASET:-}
 TP_SIZE=${TP_SIZE:-1}
 NUM_GPUS=${NUM_GPUS:-${RLAUNCH_GPU:-4}}
-GPU_GROUPS="${GPU_GROUPS:-4;5;6;7}"
+GPU_GROUPS="${GPU_GROUPS:-0;1;2;3}"
 export TTS2_AUTO_RLAUNCH=${TTS2_AUTO_RLAUNCH:-0}
 export LOCAL_DEBUG=${LOCAL_DEBUG:-0}
 
@@ -29,6 +29,10 @@ export GPU_LAUNCHER="${GPU_LAUNCHER:-${PROJECT_ROOT}/sh/4gpu_luancher.sh}"
 source "${SCRIPT_DIR}/../../common_config.sh"
 
 LOG_VERSION="${RUN_LABEL}"
+LOG_TAG="${LOG_SUFFIX:-${CRITIC_LOG_SUFFIX:-}}"
+if [ -n "$LOG_TAG" ]; then
+    export LOG_SUFFIX="$LOG_TAG"
+fi
 export TP_SIZE
 
 if [ -n "$DATASET" ]; then
@@ -104,6 +108,7 @@ run_on_gpu_group() {
             LOCAL_DEBUG=$LOCAL_DEBUG \
             DEBUG=$DEBUG \
             PROMPT_STYLE=$PROMPT_STYLE \
+            LOG_SUFFIX=$LOG_SUFFIX \
             ENABLE_THINKING="$enable_thinking" \
             bash "$script" "$model_path" "$model_name"
         ) > "$log" 2>&1 &
@@ -120,6 +125,7 @@ run_on_gpu_group() {
         LOCAL_DEBUG=$LOCAL_DEBUG \
         DEBUG=$DEBUG \
         PROMPT_STYLE=$PROMPT_STYLE \
+        LOG_SUFFIX=$LOG_SUFFIX \
         ENABLE_THINKING="$enable_thinking" \
         bash "$script" "$model_path" "$model_name" > "$log" 2>&1 &
         echo "  GPUs $gpu_group: $model_name on $dataset (PID: $!)"
@@ -147,6 +153,9 @@ for dataset in "${DATASETS[@]}"; do
     for i in "${!CASES[@]}"; do
         IFS='|' read -r name model_path enable_thinking <<< "${CASES[$i]}"
         log_dir="logs/multi_turn/${LIMIT_PREFIX}${LOG_VERSION}/${dataset}/${name}"
+        if [ -n "$LOG_TAG" ]; then
+            log_dir="${log_dir}/${LOG_TAG}"
+        fi
         mkdir -p "$log_dir"
         group_index=$((i % ${#GPU_GROUP_ARRAY[@]}))
         run_on_gpu_group "${GPU_GROUP_ARRAY[$group_index]}" "${target_script}" "${log_dir}/shell.log" "$model_path" "$name" "$enable_thinking" "$dataset"
@@ -158,7 +167,11 @@ for dataset in "${DATASETS[@]}"; do
     done
 
     echo ""
-    echo "Monitor: tail -f logs/multi_turn/${LIMIT_PREFIX}${LOG_VERSION}/${dataset}/{qwen2.5-coder-3b,qwen2.5-coder-7b,sql-r1-7b,qwen3-4b}/shell.log"
+    monitor_dir="logs/multi_turn/${LIMIT_PREFIX}${LOG_VERSION}/${dataset}/{qwen2.5-coder-3b,qwen2.5-coder-7b,sql-r1-7b,qwen3-4b}"
+    if [ -n "$LOG_TAG" ]; then
+        monitor_dir="${monitor_dir}/${LOG_TAG}"
+    fi
+    echo "Monitor: tail -f ${monitor_dir}/shell.log"
     echo "Waiting for ${dataset} experiments to complete..."
     wait
     echo "${dataset} 4-model sweep completed!"

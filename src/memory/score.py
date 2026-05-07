@@ -213,27 +213,100 @@ def update_candidate_scores(
 
 
 # =============================================================================
+# Cluster-based Selection (Execution Equivalence Clustering)
+# =============================================================================
+
+def get_top_clusters(
+    candidates: List["Candidate"],
+    top_m: int,
+) -> List["Candidate"]:
+    """
+    Group valid candidates by result_hash, return one representative per cluster.
+
+    Clusters are ranked by size (most-voted result first). Within each cluster,
+    the representative is the candidate with the highest utility score.
+
+    Args:
+        candidates: All pool candidates
+        top_m: Number of clusters (top-M) to return
+
+    Returns:
+        List of up to top_m representative candidates, one per cluster,
+        ordered by cluster size descending.
+    """
+    from collections import defaultdict
+
+    clusters: dict = defaultdict(list)
+    for c in candidates:
+        if not c.valid:
+            continue
+        result_hash = c.exec_info.get('result_hash')
+        if result_hash is None:
+            continue
+        clusters[result_hash].append(c)
+
+    if not clusters:
+        return []
+
+    # Sort clusters by size desc, then pick best-utility representative
+    sorted_clusters = sorted(clusters.values(), key=len, reverse=True)
+    reps = []
+    for cluster in sorted_clusters[:top_m]:
+        rep = max(cluster, key=lambda c: c.utility)
+        reps.append(rep)
+    return reps
+
+
+def get_all_clusters(
+    candidates: List["Candidate"],
+) -> tuple:
+    """
+    Group valid candidates by result_hash, return all cluster reps + sizes.
+
+    Returns:
+        (reps, sizes): reps sorted by cluster size desc, sizes = cluster counts.
+    """
+    from collections import defaultdict
+    clusters: dict = defaultdict(list)
+    for c in candidates:
+        if not c.valid:
+            continue
+        result_hash = c.exec_info.get('result_hash')
+        if result_hash is None:
+            continue
+        clusters[result_hash].append(c)
+    if not clusters:
+        return [], []
+    sorted_clusters = sorted(clusters.values(), key=len, reverse=True)
+    reps, sizes = [], []
+    for cluster in sorted_clusters:
+        reps.append(max(cluster, key=lambda c: c.utility))
+        sizes.append(len(cluster))
+    return reps, sizes
+
+
+# =============================================================================
 # Experience Scoring (for adaptive mode)
 # =============================================================================
 
-def update_experience_scores(
-    experience_list: List[Dict],
-    score_results: List[Dict],
-) -> int:
-    """
-    Update experience scores from LLM scoring results.
+# def update_experience_scores(
+#     experience_list: List[Dict],
+#     score_results: List[Dict],
+# ) -> int:
+#     """
+#     Update experience scores from LLM scoring results.
 
-    Args:
-        experience_list: List of experience dicts to update
-        score_results: List of dicts with 'id' and 'usefulness' keys
+#     Args:
+#         experience_list: List of experience dicts to update
+#         score_results: List of dicts with 'id' and 'usefulness' keys
 
-    Returns:
-        Number of experience items scored
-    """
-    total_scored = 0
-    for score_info in score_results:
-        exp_id = score_info.get('id', 0) - 1  # 1-indexed to 0-indexed
-        if 0 <= exp_id < len(experience_list):
-            experience_list[exp_id]['score'] = score_info.get('usefulness', 5)
-            total_scored += 1
-    return total_scored
+#     Returns:
+#         Number of experience items scored
+#     """
+#     total_scored = 0
+#     for score_info in score_results:
+#         exp_id = score_info.get('id', 0) - 1  # 1-indexed to 0-indexed
+#         if 0 <= exp_id < len(experience_list):
+#             experience_list[exp_id]['score'] = score_info.get('usefulness', 5)
+#             total_scored += 1
+#     return total_scored

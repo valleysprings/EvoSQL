@@ -166,6 +166,13 @@ def create_parser(config: dict = None):
                        default=get_nested(config, 'co_evolve', 'group_critic_prompt'),
                        choices=["1_score", "4_score"],
                        help="Group critic prompt variant: one scalar score or four rubric scores")
+    parser.add_argument("--use-cluster-mode", action="store_true",
+                       default=(get_nested(config, 'self_evolve', 'use_cluster_mode', default=None) or
+                                get_nested(config, 'co_evolve', 'use_cluster_mode', default=False)),
+                       help="Use cluster-based selection/aggregation (execution equivalence clustering)")
+    parser.add_argument("--cluster-no-score", action="store_true",
+                       default=False,
+                       help="Use cluster elimination/ranking prompts and skip per-round numeric critic scoring")
     parser.add_argument("--gamma", type=float,
                        default=get_nested(config, 'co_evolve', 'gamma', default=0.9))
     parser.add_argument("--consistency-weight", type=float,
@@ -223,6 +230,9 @@ def create_parser(config: dict = None):
     # Log suffix (for machine-specific log directories)
     parser.add_argument("--log-suffix", type=str, default="",
                        help="Suffix appended to log directory path (e.g. 'machine1' or 'machine2')")
+    parser.add_argument("--single-turn-log-root", action="store_true",
+                       default=False,
+                       help="Write self-evolve debug logs under logs/single_turn for single-turn ablations")
 
     # Control options
     parser.add_argument("--skip-inference", action="store_true",

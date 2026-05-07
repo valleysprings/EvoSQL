@@ -115,17 +115,47 @@ def _multi_turn_run_label(args):
     return args.method
 
 
+def _multi_turn_problem_csv_suffix(args):
+    if getattr(args, "log_suffix", ""):
+        return args.log_suffix
+
+    for env_name in ("LOG_SUFFIX", "CRITIC_LOG_SUFFIX", "CRITIC_MODE"):
+        value = os.environ.get(env_name)
+        if value:
+            if env_name != "CRITIC_MODE":
+                return value
+            break
+
+    critic_mode = os.environ.get("CRITIC_MODE", "group")
+    if critic_mode in {"group-cluster-no-score", "pairwise-reward"}:
+        return critic_mode
+
+    critic_prompt = getattr(args, "group_critic_prompt", None) or os.environ.get("CRITIC_PROMPT")
+    if critic_prompt and str(critic_prompt).strip():
+        return f"{critic_mode}-{critic_prompt}"
+
+    return critic_mode
+
+
 def _build_problem_csv_dir(args, limit_prefix, model_tag):
-    if args.method == "single":
-        return os.path.join("logs", "single_turn", limit_prefix, args.dataset, model_tag)
-    return os.path.join(
+    if args.method == "single" or getattr(args, "single_turn_log_root", False):
+        path_parts = ["logs", "single_turn", limit_prefix, args.dataset, model_tag]
+        if getattr(args, "log_suffix", ""):
+            path_parts.append(args.log_suffix)
+        return os.path.join(*path_parts)
+
+    path_parts = [
         "logs",
         "multi_turn",
         limit_prefix,
         _multi_turn_run_label(args),
         args.dataset,
         model_tag,
-    )
+    ]
+    log_suffix = _multi_turn_problem_csv_suffix(args)
+    if log_suffix:
+        path_parts.append(log_suffix)
+    return os.path.join(*path_parts)
 
 
 def _load_inference_wandb_config():
@@ -628,7 +658,10 @@ def main():
             logger.info(f"Multi-M mode: M = {M_values}")
 
         prompt_style = getattr(args, 'prompt_style', 'exec')
-        method_tag = f"self-evolve_{prompt_style}" if prompt_style else "self-evolve"
+        if getattr(args, 'single_turn_log_root', False):
+            method_tag = "single_turn"
+        else:
+            method_tag = f"self-evolve_{prompt_style}" if prompt_style else "self-evolve"
 
         evolve = SelfEvolve(
             args=args,

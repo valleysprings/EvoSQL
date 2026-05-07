@@ -1,10 +1,47 @@
 """
-Candidate Selection Strategies for Self-Evolve.
+Candidate Selection Strategies.
 
 Selection Methods:
 1. Greedy: Top-K by utility
 2. Uniform: Random / exec-first sampling (for self-evolve)
-3. Softmax: Softmax over utility scores (Eq. 10, for co-evolve)
+3. Uniform Clusters: Uniform sampling from execution result clusters
+4. Softmax: Softmax over utility scores (for co-evolve)
+5. Softmax Clusters: Softmax over execution result clusters
+
+Critic Modes (6 options):
+1. **No group** (use_group_critic=False):
+   - Score each SQL candidate individually (one LLM call per candidate)
+   - Template: SCORE_AND_TARGET_TEMPLATE_NO_GT
+
+2. **Group** (use_group_critic=True, use_cluster_mode=False):
+   - Score all candidates together in one prompt (one LLM call per problem)
+   - Template: GROUP_SCORE_AND_TARGET_TEMPLATE_NO_GT_1_SCORE or _4_SCORE
+   - All candidates scored individually within the batch
+
+3. **Group cluster no score** (critic_clusters() function):
+   - Filter/eliminate wrong clusters without scoring (one LLM call per problem)
+   - Template: CLUSTER_CRITIC_TEMPLATE
+   - Returns surviving clusters ranked by confidence (no numeric scores)
+
+4. **Group cluster score** (use_group_critic=True, use_cluster_mode=True):
+   - Score cluster representatives only, propagate to members (one LLM call per problem)
+   - Template: GROUP_SCORE_AND_TARGET_TEMPLATE_NO_GT_1_SCORE or _4_SCORE
+   - Reduces scoring calls when many candidates have identical execution results
+
+5. **Pairwise reward** (pairwise_reward.enabled=True, use_cluster_mode=False):
+   - Rerank candidates using a trained reward model
+   - Can be combined with any of the above critic modes
+   - Provides additional signal for candidate selection
+
+6. **Pairwise reward cluster** (pairwise_reward.enabled=True, use_cluster_mode=True):
+   - Rerank cluster representatives using reward model
+   - Reduces randomness by grouping identical execution results
+   - Combines cluster efficiency with reward model signal
+
+Selection Functions:
+- uniform_cluster_sampling: Uniform sampling from clusters (for self-evolve)
+- softmax_sampling: Softmax over individual candidates (for co-evolve)
+- softmax_sampling_clusters: Softmax over clusters (for co-evolve cluster mode)
 """
 
 import random
@@ -121,6 +158,157 @@ def uniform_select(
         return exec_first_select(candidates, M, seed)
     else:
         return random_select(candidates, M, seed)
+
+
+# =============================================================================
+# Cluster-Based Selection (for cluster mode)
+# =============================================================================
+
+def uniform_cluster_sampling(
+    candidates: List[Any],
+    M: int,
+    seed: Optional[int],
+    strategy: str = 'random',
+) -> List[Any]:
+    """
+    Uniform sampling from execution result clusters (for self-evolve cluster mode).
+
+    Groups candidates by result_hash, then uniformly samples M clusters.
+    Returns one representative per selected cluster.
+
+    Args:
+        candidates: All candidates to select from
+        M: Number of clusters to select
+        seed: Random seed for reproducibility
+        strategy: 'random' (all valid) or 'exec_first' (has_result=True only)
+
+    Returns:
+        List of M cluster representatives (or all if fewer than M clusters)
+    """
+    from collections import defaultdict
+
+    # Filter candidates based on strategy
+    if strategy == 'exec_first':
+        pool = [c for c in candidates if c.exec_info.get('has_result', False)]
+        if not pool:
+            pool = candidates
+    else:
+        pool = candidates
+
+    # Group by result_hash
+    clusters = defaultdict(list)
+    for c in pool:
+        result_hash = c.exec_info.get('result_hash')
+        if result_hash:
+            clusters[result_hash].append(c)
+
+    if not clusters:
+        return []
+
+    # Get one representative per cluster (most recent)
+    cluster_reps = []
+    for cluster_members in clusters.values():
+        rep = max(cluster_members, key=lambda c: c.created_iter)
+        cluster_reps.append(rep)
+
+    # Uniform sampling from clusters
+    if len(cluster_reps) <= M:
+        return cluster_reps
+
+    rng = random.Random(seed)
+    return rng.sample(cluster_reps, M)
+
+
+def softmax_sampling_clusters(
+    candidates: List[Dict],
+    M: int,
+    iteration: int,
+    T: int,
+    seed: int,
+    use_linear_decay: bool,
+    temperature_start: float,
+    temperature_end: float,
+    temperature_default: float,
+    score_offset: float,
+) -> List[Dict]:
+    """
+    **Cluster Sampling Mode**: Sample M clusters (not M candidates) using softmax.
+
+    IMPORTANT: This is DIFFERENT from cluster scoring mode (use_cluster_mode in critic.py):
+    - Cluster scoring mode: Reduces LLM calls by scoring only cluster representatives
+    - Cluster sampling mode (this function): Samples M clusters instead of M candidates
+
+    Groups candidates by execution result (result_hash), computes cluster-level
+    utility (max utility within cluster), applies softmax, and samples M clusters
+    without replacement. Each cluster contributes one representative to aggregation.
+
+    Example: 16 candidates → 5 clusters → sample 4 clusters → 4 reps for aggregation
+    (vs regular softmax_sampling which samples 4 individual candidates from all 16)
+
+    Args:
+        candidates: All scored candidates from pool
+        M: Number of clusters to select (NOT number of candidates)
+        iteration: Current iteration
+        T: Total iterations
+        seed: Random seed
+        use_linear_decay: Whether to use linear temperature decay
+        temperature_start: Starting temperature
+        temperature_end: Ending temperature
+        temperature_default: Default temperature
+        score_offset: Score offset for numerical stability
+
+    Returns:
+        List of M cluster representatives (or all if fewer than M clusters)
+    """
+    from collections import defaultdict
+
+    # Group candidates by result_hash
+    clusters = defaultdict(list)
+    for cand in candidates:
+        result_hash = cand.exec_info.get('result_hash')
+        if result_hash and cand.valid:
+            clusters[result_hash].append(cand)
+
+    if not clusters:
+        return []
+
+    # Get cluster representatives (max utility within each cluster)
+    cluster_reps = []
+    for cluster_members in clusters.values():
+        rep = max(cluster_members, key=lambda c: c.utility)
+        cluster_reps.append(rep)
+
+    # If fewer than M clusters, return all
+    if len(cluster_reps) <= M:
+        return cluster_reps
+
+    # Compute temperature
+    if use_linear_decay:
+        if T <= 2:
+            temperature = temperature_start
+        else:
+            position = (iteration - 1) / (T - 2)
+            temperature = temperature_start - (temperature_start - temperature_end) * position
+    else:
+        temperature = temperature_default
+
+    # Compute softmax over cluster utilities
+    utility_scores = np.array([rep.utility for rep in cluster_reps], dtype=np.float64)
+    utility_scores = (utility_scores + score_offset) / temperature
+    utility_scores = utility_scores - utility_scores.max()
+    probs = np.exp(utility_scores)
+    probs = probs / probs.sum()
+
+    # Sample M clusters without replacement
+    rng = np.random.RandomState(seed + iteration)
+    indices = rng.choice(len(cluster_reps), size=M, replace=False, p=probs)
+    selected = [cluster_reps[i] for i in indices]
+
+    # Update selection_count on selected representatives
+    for rep in selected:
+        rep.selection_count += 1
+
+    return selected
 
 
 # =============================================================================

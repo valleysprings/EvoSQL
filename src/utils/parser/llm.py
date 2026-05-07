@@ -11,7 +11,6 @@ import re
 import json as json_module
 from typing import Dict, Any, Optional, List
 
-from prompt.critic import MUTATION_TARGETS
 from utils.parser.args import get_nested, load_yaml_config
 
 

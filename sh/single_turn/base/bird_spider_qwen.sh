@@ -10,13 +10,13 @@
 # ============================================================================
 set -euo pipefail
 
-LIMIT=${LIMIT:-0}
+LIMIT=${LIMIT:-200}
 K=${K:-16}
 CHUNK_SIZE=${CHUNK_SIZE:-400}
 DEBUG=${DEBUG:-1}
 DELAY=${DELAY:-0}
 DATASET=${DATASET:-}
-export TTS2_AUTO_RLAUNCH=${TTS2_AUTO_RLAUNCH:-1}
+export TTS2_AUTO_RLAUNCH=${TTS2_AUTO_RLAUNCH:-0}
 export LOCAL_DEBUG=${LOCAL_DEBUG:-0}
 export LIMIT K TP_SIZE=1 CHUNK_SIZE DEBUG DELAY DATASET TTS2_AUTO_RLAUNCH LOCAL_DEBUG
 
@@ -49,7 +49,7 @@ if [ -n "$DATASET" ]; then
     DATASETS=("$DATASET")
 else
     # DATASETS=("bird" "spider-dev" "spider-test")
-    DATASETS=("spider-dev")
+    DATASETS=("bird")
 fi
 
 echo "========================================================================"
@@ -60,9 +60,13 @@ echo "LIMIT: ${LIMIT} (0 = full dataset)"
 echo "LIMIT_PREFIX: ${LIMIT_PREFIX}"
 echo "DEBUG: ${DEBUG}"
 echo "DELAY: ${DELAY}s"
+echo "SINGLE_TURN_MODE: ${SINGLE_TURN_MODE}"
+echo "SINGLE_TURN_ARGS: ${SINGLE_TURN_METHOD_ARGS}"
+echo "SINGLE_TURN_TAG: ${SINGLE_TURN_LOG_SUFFIX:-<none>}"
 echo "========================================================================"
 
 trap '' HUP
+CHILD_PIDS=()
 
 GPU_IDS=("0" "1" "2" "3")
 CASES=(
@@ -80,14 +84,20 @@ run_on_gpu() {
     local dataset=$5
     local output_dir="eval_tmp/single_turn/${LIMIT_PREFIX}${dataset}/${name}"
     local log_dir="logs/single_turn/${LIMIT_PREFIX}${dataset}/${name}"
+    if [ -n "${SINGLE_TURN_LOG_SUFFIX:-}" ]; then
+        output_dir="${output_dir}/${SINGLE_TURN_LOG_SUFFIX}"
+        log_dir="${log_dir}/${SINGLE_TURN_LOG_SUFFIX}"
+    fi
     local log_file="${log_dir}/shell.log"
 
     mkdir -p "$output_dir" "$log_dir"
 
+    read -r -a single_turn_method_argv <<< "${SINGLE_TURN_METHOD_ARGS}"
     local cmd=(
         python src/run.py
-        --method single
+        "${single_turn_method_argv[@]}"
         --model "$model_path"
+        --model-tag "$name"
         --dataset "$dataset"
         --output "$output_dir"
         --K "$K"
@@ -96,8 +106,8 @@ run_on_gpu() {
         --limit "$LIMIT"
     )
 
-    if [ -n "${LOG_SUFFIX:-}" ]; then
-        cmd+=(--log-suffix "${LOG_SUFFIX}")
+    if [ -n "${SINGLE_TURN_LOG_SUFFIX:-}" ]; then
+        cmd+=(--log-suffix "${SINGLE_TURN_LOG_SUFFIX}")
     fi
     if [ -n "$enable_thinking" ]; then
         cmd+=(--enable-thinking "$enable_thinking")
@@ -111,9 +121,11 @@ run_on_gpu() {
             sleep "$DELAY"
             CUDA_VISIBLE_DEVICES="$gpu" "${cmd[@]}"
         ) > "$log_file" 2>&1 &
+        CHILD_PIDS+=("$!")
         echo "  GPU $gpu: $name on $dataset (PID: $!) [delayed ${DELAY}s]"
     else
         CUDA_VISIBLE_DEVICES="$gpu" "${cmd[@]}" > "$log_file" 2>&1 &
+        CHILD_PIDS+=("$!")
         echo "  GPU $gpu: $name on $dataset (PID: $!)"
     fi
 }
@@ -129,7 +141,17 @@ for dataset in "${DATASETS[@]}"; do
     echo ""
     echo "Monitor: tail -f logs/single_turn/${LIMIT_PREFIX}${dataset}/{qwen25-coder-3b,qwen25-coder-7b,sql-r1-7b,qwen3-4b}/shell.log"
     echo "Waiting for ${dataset} experiments to complete..."
-    wait
+    failed=0
+    for pid in "${CHILD_PIDS[@]}"; do
+        if ! wait "$pid"; then
+            failed=1
+        fi
+    done
+    CHILD_PIDS=()
+    if [ "$failed" -ne 0 ]; then
+        echo "${dataset} sweep failed; inspect logs/single_turn/${LIMIT_PREFIX}${dataset}/*/shell.log" >&2
+        exit 1
+    fi
     echo "${dataset} 4-GPU sweep completed!"
 done
 

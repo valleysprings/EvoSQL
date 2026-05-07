@@ -68,6 +68,10 @@ export LIMIT=${LIMIT:-0}
 export K=${K:-16}                    # Number of candidates (was N)
 export TP_SIZE=${TP_SIZE:-1}         # Tensor parallel size
 export DEBUG=${DEBUG:-1}
+export SINGLE_TURN_MODE=${SINGLE_TURN_MODE:-single}  # single / exec-single-sql / exec-cluster
+export SINGLE_TURN_T=${SINGLE_TURN_T:-${EXP_T:-2}}
+export SINGLE_TURN_M=${SINGLE_TURN_M:-1}
+export SINGLE_TURN_CLUSTER_M=${SINGLE_TURN_CLUSTER_M:-4}
 _tts2_export_if_set \
     TTS2_AUTO_RLAUNCH TTS2_LOCAL_DEBUG TTS2_RLAUNCH_FORWARD_ENV LOCAL_DEBUG CHUNK_SIZE DELAY DATASET EVAL_ONLY \
     LOG_SUFFIX ENABLE_THINKING TRAIN_DATASET STAGE_DIR MODEL_GROUP MODEL_SELECTOR MODEL MODELS STEP GPU_GROUPS AUTO_MERGE \
@@ -78,6 +82,11 @@ export VLLM_USE_FLASHINFER=0
 
 # Disable tokenizers parallelism warning after fork
 export TOKENIZERS_PARALLELISM=false
+
+# Disable W&B for single-turn inference scripts by default.
+export WANDB_INFERENCE_LOG="${WANDB_INFERENCE_LOG:-0}"
+export WANDB_MODE="${WANDB_MODE:-disabled}"
+export WANDB_DISABLED="${WANDB_DISABLED:-true}"
 
 # Force offline mode to avoid HuggingFace connection attempts
 export HF_HUB_OFFLINE=1
@@ -94,6 +103,41 @@ if [ "$LIMIT" -gt 0 ] 2>/dev/null; then
 else
     export LIMIT_PREFIX="full/"
 fi
+
+get_single_turn_method_args() {
+    case "${SINGLE_TURN_MODE:-single}" in
+        single)
+            echo "--method single"
+            ;;
+        exec-single-sql)
+            echo "--method self-evolve --prompt-style exec --T ${SINGLE_TURN_T:-2} --M ${SINGLE_TURN_M:-1} --M-list ${SINGLE_TURN_M:-1} --single-turn-log-root"
+            ;;
+        exec-cluster)
+            echo "--method self-evolve --prompt-style exec --use-cluster-mode --T ${SINGLE_TURN_T:-2} --M ${SINGLE_TURN_CLUSTER_M:-4} --M-list ${SINGLE_TURN_CLUSTER_M:-4} --single-turn-log-root"
+            ;;
+        *)
+            echo "ERROR: Unknown SINGLE_TURN_MODE=${SINGLE_TURN_MODE}" >&2
+            echo "Valid options: single, exec-single-sql, exec-cluster" >&2
+            return 1
+            ;;
+    esac
+}
+
+get_single_turn_log_suffix() {
+    local mode="${SINGLE_TURN_MODE:-single}"
+    local extra="${LOG_SUFFIX:-}"
+    if [ "$mode" = "single" ]; then
+        echo "$extra"
+    elif [ -n "$extra" ]; then
+        echo "${mode}-${extra}"
+    else
+        echo "$mode"
+    fi
+}
+
+SINGLE_TURN_METHOD_ARGS="$(get_single_turn_method_args)"
+SINGLE_TURN_LOG_SUFFIX="$(get_single_turn_log_suffix)"
+export SINGLE_TURN_METHOD_ARGS SINGLE_TURN_LOG_SUFFIX
 
 # ============================================================================
 # Model Paths
@@ -165,6 +209,9 @@ run_single_turn() {
 
     # Set output directory (LIMIT_PREFIX already has trailing slash)
     local OUTPUT_DIR="eval_tmp/single_turn/${LIMIT_PREFIX}${MODEL}/${ALGO}/${DATASET}"
+    if [ -n "${SINGLE_TURN_LOG_SUFFIX:-}" ]; then
+        OUTPUT_DIR="${OUTPUT_DIR}/${SINGLE_TURN_LOG_SUFFIX}"
+    fi
 
     echo "============================================================"
     echo "Single-Turn Pipeline (via unified run.py)"
@@ -176,6 +223,9 @@ run_single_turn() {
     echo "K:       $K candidates"
     echo "TP:      $TP_SIZE"
     echo "Limit:   $LIMIT"
+    echo "Mode:    ${SINGLE_TURN_MODE}"
+    echo "Args:    ${SINGLE_TURN_METHOD_ARGS}"
+    echo "Tag:     ${SINGLE_TURN_LOG_SUFFIX:-<none>}"
     echo "============================================================"
 
     # Build optional args
@@ -192,8 +242,8 @@ run_single_turn() {
     if [ "${EVAL_ONLY:-0}" = "1" ]; then
         EXTRA_ARGS="$EXTRA_ARGS --eval-only"
     fi
-    if [ -n "${LOG_SUFFIX:-}" ]; then
-        EXTRA_ARGS="$EXTRA_ARGS --log-suffix $LOG_SUFFIX"
+    if [ -n "${SINGLE_TURN_LOG_SUFFIX:-}" ]; then
+        EXTRA_ARGS="$EXTRA_ARGS --log-suffix $SINGLE_TURN_LOG_SUFFIX"
     fi
     if [ -n "${ENABLE_THINKING:-}" ]; then
         EXTRA_ARGS="$EXTRA_ARGS --enable-thinking $ENABLE_THINKING"
@@ -201,7 +251,7 @@ run_single_turn() {
 
     # Run unified pipeline with --method single
     python src/run.py \
-        --method single \
+        $SINGLE_TURN_METHOD_ARGS \
         --model "$MODEL_PATH" \
         --dataset "$DATASET" \
         --output "$OUTPUT_DIR" \
@@ -216,5 +266,5 @@ run_single_turn() {
 
 # Print config if verbose
 if [ -n "${VERBOSE:-}" ]; then
-    echo "[single_turn config] LIMIT=$LIMIT, K=$K, TP_SIZE=$TP_SIZE"
+    echo "[single_turn config] LIMIT=$LIMIT, K=$K, TP_SIZE=$TP_SIZE, SINGLE_TURN_MODE=$SINGLE_TURN_MODE, SINGLE_TURN_LOG_SUFFIX=${SINGLE_TURN_LOG_SUFFIX:-<none>}"
 fi

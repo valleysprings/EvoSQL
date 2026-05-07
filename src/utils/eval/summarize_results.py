@@ -70,7 +70,7 @@ def print_table(
 ):
     """Print a formatted results table."""
     if metrics is None:
-        metrics = ["greedy", f"maj@{K}"]
+        metrics = ["greedy", f"pass@{K}"]
 
     print(f"\n{'=' * 80}")
     print(f"  {title}")

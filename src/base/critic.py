@@ -19,20 +19,182 @@ from utils.parser.llm import (
 from utils.parser.args import get_nested, load_yaml_config
 
 from prompt.critic import (
-    SCORE_AND_TARGET_TEMPLATE_NO_GT,
     SCORE_AND_TARGET_TEMPLATE_WITH_GT,
     GROUP_SCORE_AND_TARGET_TEMPLATE_NO_GT_1_SCORE,
     GROUP_SCORE_AND_TARGET_TEMPLATE_NO_GT_4_SCORE,
     PAIRWISE_REWARD_CANDIDATE_TEMPLATE,
-    MUTATION_TARGETS,
-    MUTATION_INSTRUCTIONS,
+    build_cluster_critic_prompt,
 )
 from prompt.generator import GENERATION_INSTRUCTIONS
 
 
-# ==============================================================================
+MUTATION_TARGETS = [
+    "SELECT", "FROM", "JOIN", "WHERE", "GROUP_BY", "HAVING",
+    "ORDER_BY", "LIMIT", "AGGREGATION", "DISTINCT", "SUBQUERY", "GENERAL",
+]
+
+MUTATION_INSTRUCTIONS = {
+    "SELECT": "Fix selected columns, expressions, aliases, or remove extra outputs.",
+    "FROM": "Fix source tables, aliases, or remove unnecessary tables.",
+    "JOIN": "Fix missing joins, join type, join keys, or remove bad joins.",
+    "WHERE": "Fix filters, literals, entity/category constraints, or boolean logic.",
+    "GROUP_BY": "Fix grouping granularity and non-aggregated selected columns.",
+    "HAVING": "Fix post-aggregation filters.",
+    "ORDER_BY": "Fix sorting column or direction.",
+    "LIMIT": "Fix top/bottom row selection and limit count.",
+    "AGGREGATION": "Fix COUNT/SUM/AVG/MAX/MIN, arithmetic, or aggregate granularity.",
+    "DISTINCT": "Add or remove DISTINCT if it changes the requested answer.",
+    "SUBQUERY": "Fix subquery structure, correlation, or scalar/list semantics.",
+    "GENERAL": "Make any required semantic or execution repair.",
+}
+
+SCORE_AND_TARGET_TEMPLATE_NO_GT = """Evaluate this SQL query as a strict SQLite Text-to-SQL judge.
+
+Schema:
+{schema}
+
+Question: {question}
+Hint: {hint}
+
+SQL to evaluate:
+```sql
+{sql}
+```
+
+Precomputed execution evidence: {exec_status}
+
+## Task
+Score the candidate and write a concrete issue. No teacher-only reference answer is available.
+Use the schema, question, hint, SQL, and precomputed execution evidence only.
+Treat `Question` and `Hint` as separate fields; the hint is question-specific evidence.
+
+## Score field
+- `score`: overall Text-to-SQL correctness and usefulness, including question alignment, schema validity, SQL logic, requested output shape, and execution-result faithfulness.
+
+Use an integer score from -1 to 10. Scores 9-10 require a truly correct query.
+If any material or minor semantic/output/result issue exists, `score` should be <= 4.
+
+## Output
+Return exactly this JSON object shape:
+{{
+  "scores": {{"score": <0-10>}},
+  "issues": "<specific fix needed, or 'none' if correct>"
+}}
+"""
+
+SCORE_AND_TARGET_TEMPLATE_NO_GT_4_SCORE = """Evaluate this SQL query as a strict SQLite Text-to-SQL judge.
+
+Schema:
+{schema}
+
+Question: {question}
+Hint: {hint}
+
+SQL to evaluate:
+```sql
+{sql}
+```
+
+Precomputed execution evidence: {exec_status}
+
+## Task
+Score the candidate on four dimensions and write a concrete issue. No teacher-only reference answer is available.
+Use the schema, question, hint, SQL, and precomputed execution evidence only.
+Treat `Question` and `Hint` as separate fields; the hint is question-specific evidence.
+When the candidate is wrong, `issues` must name both the problem and the repair. Prefer this format: `"problem: ...; fix: ..."`.
+
+## Score fields
+- `alignment`: maps the natural-language question to the SQL, including metric, entity, filters, requested outputs, and execution-result faithfulness.
+- `schema`: valid SQLite tables/columns/aliases/literals and appropriate schema fields.
+- `logic`: joins, filters, grouping, aggregation, arithmetic, ordering, LIMIT, and NULL/zero handling.
+- `completeness`: returns exactly the requested columns/rows/shape, no missing or extra output.
+
+Use integer scores from -1 to 10. Scores 9-10 require a truly correct query.
+If any material or minor semantic/output/result issue exists, the affected dimension should be <= 4.
+Do not use 7-8 for "mostly correct with an issue".
+
+## Output
+Return exactly this JSON object shape:
+{{
+  "scores": {{"alignment": <0-10>, "schema": <0-10>, "logic": <0-10>, "completeness": <0-10>}},
+  "issues": "<specific fix needed, or 'none' if correct>"
+}}
+"""
+
+
+def _propagate_cluster_scores(candidates: List[Dict[str, Any]], scored_reps: List[Dict[str, Any]]) -> None:
+    """
+    Propagate scores from cluster representatives to all cluster members.
+
+    When in cluster mode, we only score one representative per cluster.
+    This function copies the score from the representative to all other
+    candidates with the same execution result.
+    """
+    from collections import defaultdict
+
+    # Build map: result_hash -> representative with score
+    rep_scores = {}
+    for rep in scored_reps:
+        result_hash = rep.exec_info.get('result_hash')
+        if result_hash and (getattr(rep, 'verifier_scores', None) or getattr(rep, 'raw_score', 0.0) > 0):
+            rep_scores[result_hash] = rep
+
+    # Propagate scores to all candidates with matching result_hash
+    for cand in candidates:
+        result_hash = cand.exec_info.get('result_hash')
+        if result_hash and result_hash in rep_scores:
+            rep = rep_scores[result_hash]
+            # Copy all score-related fields from representative
+            cand.raw_score = rep.raw_score
+            cand.verifier_scores = rep.verifier_scores
+            cand.next_target = rep.next_target
+            cand.targets = rep.targets
+            cand.issues = rep.issues
+            cand.reasoning = rep.reasoning
+            cand.discrepancy_summary = rep.discrepancy_summary
+            cand.root_causes = rep.root_causes
+            cand.requirement_checklist = rep.requirement_checklist
+            cand.matches_reference_semantics = rep.matches_reference_semantics
+            cand.used_reference_signal = rep.used_reference_signal
+            cand.verifier_raw_response = getattr(rep, 'verifier_raw_response', '')
+            cand.score_count = 1
+
+
+def _cluster_representative_indices(candidates: List[Dict[str, Any]]) -> List[int]:
+    """Return one candidate index per execution-result cluster, matching group prompt order."""
+    from collections import defaultdict
+
+    clusters = defaultdict(list)
+    for idx, cand in enumerate(candidates):
+        result_hash = cand.exec_info.get('result_hash')
+        if result_hash:
+            clusters[result_hash].append((idx, cand))
+
+    sorted_clusters = sorted(clusters.values(), key=len, reverse=True)
+    rep_indices = []
+    for cluster in sorted_clusters:
+        rep_idx, _rep = max(cluster, key=lambda item: getattr(item[1], 'utility', 0.0))
+        rep_indices.append(rep_idx)
+    return rep_indices
+
+
+def _score_execution_invalid_candidate(cand: Dict[str, Any]) -> None:
+    """Assign configured hard-cap score to invalid candidates skipped by cluster critic."""
+    status = _execution_assessment_from_exec_info(cand.exec_info)
+    score = _get_execution_hard_cap(status)
+    cand.raw_score = score
+    cand.verifier_scores = {'score': score}
+    cand.next_target = 'GENERAL'
+    cand.targets = ['GENERAL']
+    cand.issues = _repair_issue_for_execution(status, cand.exec_info)
+    cand.reasoning = ''
+    cand.verifier_raw_response = ''
+    cand.score_count = 1
+
+
+# =============================================================================
 # Parse Failure Helpers
-# ==============================================================================
+# =============================================================================
 
 def _parsed_ok(parsed: Dict[str, Any]) -> bool:
     """Return whether a critic parse produced usable scores."""
@@ -163,17 +325,22 @@ def _apply_execution_hard_cap(parsed: Dict[str, Any], exec_info: Dict[str, Any])
 # ==============================================================================
 
 def critic_prompt(
+    schema: str,
     question: str,
+    hint: str,
     sql: str,
     exec_status: str = "Not executed",
     available_targets: list = None,
     gold_sql: Optional[str] = None,
+    prompt_name: Optional[str] = None,
 ) -> str:
     """
     Build combined prompt for scoring AND target selection (one vLLM call).
 
     Args:
-        question: Original problem with schema (may contain generation instructions to strip)
+        schema: Database schema.
+        question: Natural language question.
+        hint: Per-question evidence/hint.
         sql: SQL query to evaluate
         exec_status: Execution status
         available_targets: List of mutation targets
@@ -184,24 +351,40 @@ def critic_prompt(
     if available_targets is None:
         available_targets = MUTATION_TARGETS
 
-    # Strip generation instructions from question (not relevant for evaluation)
-    clean_question = question
-    suffix = "\n\n" + GENERATION_INSTRUCTIONS
-    if clean_question.endswith(suffix):
-        clean_question = clean_question[:-len(suffix)].rstrip()
-
     targets_list = "\n".join([f"- {t}: {MUTATION_INSTRUCTIONS.get(t, '')}" for t in available_targets])
     if gold_sql:
         return SCORE_AND_TARGET_TEMPLATE_WITH_GT.format(
-            question=clean_question,
+            schema=schema,
+            question=question,
+            hint=hint,
             sql=sql,
             exec_status=exec_status,
             targets_list=targets_list,
             gold_sql=gold_sql,
         )
 
-    return SCORE_AND_TARGET_TEMPLATE_NO_GT.format(
-        question=clean_question,
+    if prompt_name is None:
+        prompt_name = get_nested(
+            load_yaml_config(),
+            'co_evolve',
+            'group_critic_prompt',
+            default='1_score',
+        )
+    prompt_name = str(prompt_name).strip().lower()
+    if prompt_name in {'1', '1_score', 'one_score', 'single', 'single_score'}:
+        template = SCORE_AND_TARGET_TEMPLATE_NO_GT
+    elif prompt_name in {'4', '4_score', 'four_score', 'multi', 'multi_score'}:
+        template = SCORE_AND_TARGET_TEMPLATE_NO_GT_4_SCORE
+    else:
+        raise ValueError(
+            "Unknown co_evolve.group_critic_prompt: "
+            f"{prompt_name}. Expected 1_score or 4_score."
+        )
+
+    return template.format(
+        schema=schema,
+        question=question,
+        hint=hint,
         sql=sql,
         exec_status=exec_status,
         targets_list=targets_list,
@@ -209,35 +392,62 @@ def critic_prompt(
 
 
 def critic_group_prompt(
+    schema: str,
     question: str,
+    hint: str,
     candidates: List[Dict[str, Any]],
     prior_cumulative_summary: str = "",
     available_targets: list = None,
     prompt_name: Optional[str] = None,
+    use_cluster_mode: bool = True,
 ) -> str:
     """Build one critic prompt for a whole candidate batch of a problem."""
     if available_targets is None:
         available_targets = MUTATION_TARGETS
 
-    clean_question = question
-    suffix = "\n\n" + GENERATION_INSTRUCTIONS
-    if clean_question.endswith(suffix):
-        clean_question = clean_question[:-len(suffix)].rstrip()
-
     targets_list = "\n".join([f"- {t}: {MUTATION_INSTRUCTIONS.get(t, '')}" for t in available_targets])
 
-    parts = []
-    for idx, cand in enumerate(candidates, 1):
-        exec_status = get_exec_status_string(cand.exec_info, include_preview=True)
-        parts.append(
-            f"""### Candidate {idx}
+    # Cluster mode: group by execution result
+    if use_cluster_mode:
+        from collections import defaultdict
+        clusters = defaultdict(list)
+        for cand in candidates:
+            result_hash = cand.exec_info.get('result_hash')
+            if result_hash:
+                clusters[result_hash].append(cand)
+
+        # Sort clusters by size (most common result first)
+        sorted_clusters = sorted(clusters.values(), key=len, reverse=True)
+
+        parts = []
+        mode_note = "Note: Candidates are grouped by execution result (clusters). Each entry represents one unique result with its cluster size."
+        for idx, cluster in enumerate(sorted_clusters, 1):
+            rep = max(cluster, key=lambda c: getattr(c, 'utility', 0.0))
+            exec_status = get_exec_status_string(rep.exec_info, include_preview=True)
+            parts.append(
+                f"""### Cluster {idx} (size={len(cluster)})
+SQL:
+```sql
+{rep.sql}
+```
+Precomputed execution evidence: {exec_status}
+"""
+            )
+    else:
+        # Individual mode: score each candidate separately
+        parts = []
+        mode_note = ""
+        for idx, cand in enumerate(candidates, 1):
+            exec_status = get_exec_status_string(cand.exec_info, include_preview=True)
+            parts.append(
+                f"""### Candidate {idx}
 SQL:
 ```sql
 {cand.sql}
 ```
 Precomputed execution evidence: {exec_status}
 """
-        )
+            )
 
     if prompt_name is None:
         prompt_name = get_nested(
@@ -258,8 +468,11 @@ Precomputed execution evidence: {exec_status}
         )
 
     return template.format(
-        question=clean_question,
+        schema=schema,
+        question=question,
+        hint=hint,
         prior_cumulative_summary=prior_cumulative_summary or "None yet.",
+        mode_note=mode_note,
         candidates_block="\n".join(parts).strip(),
         targets_list=targets_list,
         execution_error_score=_get_execution_hard_cap('error'),
@@ -391,11 +604,13 @@ def apply_pairwise_reward_judge(
     iteration: int = 0,
     add_consistency_bonus: bool = False,
     consistency_weight: float = 0.0,
+    use_cluster_mode: bool = True,
 ) -> int:
     """Use a separate reward model to set valid-candidate utilities."""
     prompts = []
     candidate_refs = []  # (problem_idx, valid_i)
     valid_lists = []
+    cluster_maps = []  # result_hash -> [valid_indices]
 
     for prob_idx, problem in enumerate(problems):
         pool = getattr(problem, "pool", None)
@@ -410,11 +625,31 @@ def apply_pairwise_reward_judge(
                     cand.pairwise_utility = None
                     cand.utility = -1.0
 
-        for i, cand in enumerate(valid):
-            prompt = pairwise_reward_candidate_prompt(problem.prompt, cand)
-            rendered = render_prompt_fn(prompt, phase="critic")
-            prompts.append(_messages_to_reward_text(reward_judge_llm, rendered))
-            candidate_refs.append((prob_idx, i))
+        # Cluster mode: group by result_hash, score one rep per cluster
+        if use_cluster_mode:
+            from collections import defaultdict
+            clusters = defaultdict(list)
+            for i, cand in enumerate(valid):
+                result_hash = cand.exec_info.get('result_hash')
+                if result_hash:
+                    clusters[result_hash].append(i)
+            cluster_maps.append(clusters)
+
+            # Score one representative per cluster (highest utility)
+            for cluster_indices in clusters.values():
+                rep_idx = max(cluster_indices, key=lambda i: getattr(valid[i], 'utility', 0.0))
+                cand = valid[rep_idx]
+                prompt = pairwise_reward_candidate_prompt(problem.prompt, cand)
+                rendered = render_prompt_fn(prompt, phase="critic")
+                prompts.append(_messages_to_reward_text(reward_judge_llm, rendered))
+                candidate_refs.append((prob_idx, rep_idx))
+        else:
+            cluster_maps.append({})
+            for i, cand in enumerate(valid):
+                prompt = pairwise_reward_candidate_prompt(problem.prompt, cand)
+                rendered = render_prompt_fn(prompt, phase="critic")
+                prompts.append(_messages_to_reward_text(reward_judge_llm, rendered))
+                candidate_refs.append((prob_idx, i))
 
     if not prompts:
         for valid in valid_lists:
@@ -426,7 +661,8 @@ def apply_pairwise_reward_judge(
         return sum(len(v) for v in valid_lists)
 
     if logger:
-        logger.detail(f"Reward model: scoring {len(prompts)} valid candidates")
+        mode_str = "cluster representatives" if use_cluster_mode else "valid candidates"
+        logger.detail(f"Reward model: scoring {len(prompts)} {mode_str}")
 
     if llm_logger:
         llm_logger.log(
@@ -460,6 +696,16 @@ def apply_pairwise_reward_judge(
     for score, (prob_idx, i) in zip(scores, candidate_refs):
         score_lists[prob_idx][i] = score
         valid_lists[prob_idx][i].reward_score = score
+
+    # Propagate scores to cluster members in cluster mode
+    if use_cluster_mode:
+        for prob_idx, (valid, clusters) in enumerate(zip(valid_lists, cluster_maps)):
+            for result_hash, cluster_indices in clusters.items():
+                rep_idx = max(cluster_indices, key=lambda i: getattr(valid[i], 'utility', 0.0))
+                rep_score = score_lists[prob_idx][rep_idx]
+                for idx in cluster_indices:
+                    score_lists[prob_idx][idx] = rep_score
+                    valid[idx].reward_score = rep_score
 
     total_valid = 0
     for valid, raw_scores in zip(valid_lists, score_lists):
@@ -517,6 +763,7 @@ def critic(
     use_gold_answer_for_teacher: bool = False,
     use_group_critic: bool = False,
     group_critic_prompt_name: Optional[str] = None,
+    use_cluster_mode: bool = True,
     pairwise_reward_llm = None,
     pairwise_reward_temperature: float = 0.0,
     pairwise_reward_max_tokens: int = 32,
@@ -586,6 +833,9 @@ def critic(
                 else:
                     invalid_reasons[(prob_idx, cand_idx)] = 'empty_result'
                 n_invalid_scored_zero += 1
+                if use_group_critic and use_cluster_mode:
+                    _score_execution_invalid_candidate(cand)
+                    continue
 
             if skip_llm_scoring:
                 cand.score_count = 1
@@ -597,23 +847,32 @@ def critic(
                 # Build prompt for critic
                 exec_status = get_exec_status_string(exec_info, include_preview=True)
                 prompt = critic_prompt(
-                    question=problem.prompt,
+                    schema=problem.schema,
+                    question=problem.question,
+                    hint=problem.hint,
                     sql=sql,
                     exec_status=exec_status,
                     gold_sql=problem.gold_sql if use_gold_answer_for_teacher else None,
+                    prompt_name=group_critic_prompt_name,
                 )
                 all_prompts.append(render_prompt_fn(prompt, phase="critic"))
                 prompt_to_idx.append((prob_idx, cand_idx))
 
         if use_group_critic and not skip_llm_scoring:
-            scored_candidate_indices = [i for i, cand in enumerate(unscored) if cand.sql]
+            if use_cluster_mode:
+                scored_candidate_indices = _cluster_representative_indices(unscored)
+            else:
+                scored_candidate_indices = [i for i, cand in enumerate(unscored) if cand.sql]
             if scored_candidate_indices:
                 group_candidates = [unscored[i] for i in scored_candidate_indices]
                 prompt = critic_group_prompt(
-                    question=problem.prompt,
+                    schema=problem.schema,
+                    question=problem.question,
+                    hint=problem.hint,
                     candidates=group_candidates,
                     prior_cumulative_summary=getattr(problem, 'cumulative_summary', '') or '',
                     prompt_name=group_critic_prompt_name,
+                    use_cluster_mode=use_cluster_mode,
                 )
                 grouped_prompts.append((prob_idx, scored_candidate_indices, render_prompt_fn(prompt, phase="critic")))
 
@@ -710,6 +969,8 @@ def critic(
                 cumulative_summary = parsed_bundle.get('cumulative_summary', '').strip()
                 if cumulative_summary:
                     problem.cumulative_summary = cumulative_summary
+
+                scored_reps = []
                 for local_idx, cand_idx in enumerate(cand_indices, 1):
                     parsed = parsed_map.get(local_idx, parse_score_and_target(""))
                     cand = unscored_lists[prob_idx][cand_idx]
@@ -730,6 +991,11 @@ def critic(
                     cand.matches_reference_semantics = parsed.get('matches_reference_semantics')
                     cand.used_reference_signal = parsed.get('used_reference_signal')
                     cand.verifier_raw_response = response
+                    scored_reps.append(cand)
+
+                # Propagate cluster scores to all members if in cluster mode
+                if use_cluster_mode:
+                    _propagate_cluster_scores(unscored_lists[prob_idx], scored_reps)
             if skipped_group_candidates and logger:
                 logger.detail(
                     f"Skipped {skipped_group_candidates} candidate critic evaluations after OpenAI timeouts"
@@ -842,6 +1108,7 @@ def critic(
             iteration=iteration,
             add_consistency_bonus=pairwise_reward_add_consistency_bonus,
             consistency_weight=pairwise_reward_consistency_weight,
+            use_cluster_mode=use_cluster_mode,
         )
         if logger:
             logger.detail(f"Reward model reranked {total_pairwise_valid} valid candidates")
@@ -867,3 +1134,125 @@ def critic(
         logger.detail(f"Scored {total_unscored} candidates, {total_valid} valid in pools")
 
     return total_unscored
+
+
+# ==============================================================================
+# Cluster Critic: contrastive elimination over execution-equivalent clusters
+# ==============================================================================
+
+def _parse_cluster_selection(response: str) -> Dict[str, Any]:
+    """Parse cluster critic JSON response. Returns best_cluster (1-indexed), surviving_clusters, cumulative_summary."""
+    import json, re
+    if not response:
+        return {}
+    match = re.search(r'\{.*\}', response, re.DOTALL)
+    if not match:
+        return {}
+    try:
+        data = json.loads(match.group())
+        return {
+            'best_cluster': int(data.get('best_cluster', 1)),
+            'surviving_clusters': [int(x) for x in data.get('surviving_clusters', [])],
+            'reasoning': data.get('reasoning', ''),
+            'cumulative_summary': data.get('cumulative_summary', ''),
+        }
+    except Exception:
+        return {}
+
+
+def critic_clusters(
+    problems,
+    cluster_reps_list: List[List],
+    cluster_sizes_list: List[List[int]],
+    render_prompt_fn,
+    critic_llm,
+    temperature: float = 0.1,
+    max_tokens: int = 512,
+    logger=None,
+    time_logger=None,
+    iteration: int = 0,
+) -> List[List]:
+    """
+    Run contrastive cluster critic over all problems.
+
+    For each problem, builds a cluster-comparison prompt and asks the LLM to
+    eliminate wrong clusters and rank survivors. Updates problem.cumulative_summary.
+
+    Returns:
+        List of ranked cluster rep lists (one per problem, ordered best-first).
+        Falls back to original order if parsing fails.
+    """
+    prompts = []
+    active_indices = []
+
+    for prob_idx, (problem, reps, sizes) in enumerate(
+        zip(problems, cluster_reps_list, cluster_sizes_list)
+    ):
+        if not reps:
+            continue
+
+        clean_question = problem.prompt
+        suffix = "\n\n" + __import__('prompt.generator', fromlist=['GENERATION_INSTRUCTIONS']).GENERATION_INSTRUCTIONS
+        if clean_question.endswith(suffix):
+            clean_question = clean_question[:-len(suffix)].rstrip()
+
+        prompt_text = build_cluster_critic_prompt(
+            schema=problem.schema,
+            question=problem.question,
+            hint=problem.hint,
+            cluster_reps=reps,
+            cluster_sizes=sizes,
+            exec_status_fn=lambda ei: get_exec_status_string(ei, include_preview=True),
+            prior_cumulative_summary=getattr(problem, 'cumulative_summary', '') or '',
+        )
+        prompts.append(render_prompt_fn(prompt_text, phase="critic"))
+        active_indices.append(prob_idx)
+
+    # Default: original order
+    ranked_reps = [list(reps) for reps in cluster_reps_list]
+
+    if not prompts:
+        return ranked_reps
+
+    if logger:
+        logger.detail(f"[ClusterCritic] Scoring {len(prompts)} problems via cluster elimination...")
+
+    from base.llm_exec import execute_with_critic_config
+    outputs = execute_with_critic_config(
+        critic_llm, prompts, temperature, max_tokens,
+        time_logger=time_logger, phase='cluster_critic',
+    )
+
+    for list_idx, (prob_idx, output) in enumerate(zip(active_indices, outputs)):
+        response = _first_output_text(output)
+        if not response:
+            continue
+        parsed = _parse_cluster_selection(response)
+        reps = cluster_reps_list[list_idx]
+
+        # Reorder reps: best_cluster first, then surviving order, rest appended
+        best_idx = parsed.get('best_cluster', 1)
+        surviving = parsed.get('surviving_clusters', [])
+        if best_idx or surviving:
+            order = []
+            if best_idx and 1 <= best_idx <= len(reps):
+                order.append(best_idx - 1)
+            for s in surviving:
+                si = s - 1
+                if 0 <= si < len(reps) and si not in order:
+                    order.append(si)
+            for i in range(len(reps)):
+                if i not in order:
+                    order.append(i)
+            ranked_reps[list_idx] = [reps[i] for i in order]
+
+        summary_raw = parsed.get('cumulative_summary', '')
+        summary = summary_raw.strip() if isinstance(summary_raw, str) else ''
+        if summary:
+            problems[prob_idx].cumulative_summary = summary
+        if logger:
+            logger.detail(
+                f"  P{prob_idx}: best=Cluster{best_idx}, surviving={surviving}"
+            )
+
+    return ranked_reps

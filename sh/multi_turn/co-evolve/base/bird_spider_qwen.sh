@@ -11,7 +11,7 @@
 set -e
 
 VERSION=${1:-${VERSION:-co-evolve}}
-LIMIT=${LIMIT:-200}
+LIMIT=${LIMIT:-20}
 DEBUG=${DEBUG:-1}
 DELAY=${DELAY:-0}
 DATASET=${DATASET:-}
@@ -73,13 +73,19 @@ run_on_gpu() {
             LOCAL_DEBUG=$LOCAL_DEBUG \
             DEBUG=$DEBUG \
             PROMPT_STYLE=$PROMPT_STYLE \
+            CRITIC_MODE=$CRITIC_MODE \
+            CRITIC_PROMPT=$CRITIC_PROMPT \
+            LOG_SUFFIX=$LOG_SUFFIX \
             WANDB_INFERENCE_LOG=$WANDB_INFERENCE_LOG \
             WANDB_MODE=$WANDB_MODE \
             WANDB_DISABLED=$WANDB_DISABLED \
             ENABLE_THINKING="$enable_thinking" \
             bash "$script" "$model_path" "$model_name"
         ) > "$log" 2>&1 &
-        echo "  GPU $gpu: $model_name on $dataset (PID: $!) [delayed ${DELAY}s]"
+        local pid=$!
+        RUN_PIDS+=("$pid")
+        RUN_DESCS+=("$model_name on $dataset GPU $gpu")
+        echo "  GPU $gpu: $model_name on $dataset (PID: $pid) [delayed ${DELAY}s]"
     else
         CUDA_VISIBLE_DEVICES=$gpu \
         TP_SIZE=1 \
@@ -92,12 +98,18 @@ run_on_gpu() {
         LOCAL_DEBUG=$LOCAL_DEBUG \
         DEBUG=$DEBUG \
         PROMPT_STYLE=$PROMPT_STYLE \
+        CRITIC_MODE=$CRITIC_MODE \
+        CRITIC_PROMPT=$CRITIC_PROMPT \
+        LOG_SUFFIX=$LOG_SUFFIX \
         WANDB_INFERENCE_LOG=$WANDB_INFERENCE_LOG \
         WANDB_MODE=$WANDB_MODE \
         WANDB_DISABLED=$WANDB_DISABLED \
         ENABLE_THINKING="$enable_thinking" \
         bash "$script" "$model_path" "$model_name" > "$log" 2>&1 &
-        echo "  GPU $gpu: $model_name on $dataset (PID: $!)"
+        local pid=$!
+        RUN_PIDS+=("$pid")
+        RUN_DESCS+=("$model_name on $dataset GPU $gpu")
+        echo "  GPU $gpu: $model_name on $dataset (PID: $pid)"
     fi
 }
 
@@ -112,28 +124,36 @@ run_debug_diagnostics() {
     echo "DEBUG diagnostics: greedy miss but pass@K hit (${dataset})"
     for case in "${CASES[@]}"; do
         IFS='|' read -r name _model_path _enable_thinking <<< "$case"
-        local pred_file="eval_tmp/${LIMIT_PREFIX}${RUN_LABEL}/${name}/origin/${dataset}/${dataset}_results.json"
-        local candidate_file="logs/multi_turn/${LIMIT_PREFIX}${RUN_LABEL}/${dataset}/${name}/candidate/${name}_candidates.jsonl"
-        local output_json="logs/multi_turn/${LIMIT_PREFIX}${RUN_LABEL}/${dataset}/${name}/candidate/${name}_greedy_miss_pass_hit.json"
-        local output_csv="logs/multi_turn/${LIMIT_PREFIX}${RUN_LABEL}/${dataset}/${name}/candidate/${name}_greedy_miss_pass_hit.csv"
+        local critic_log_suffix="${LOG_SUFFIX:-${CRITIC_LOG_SUFFIX:-${CRITIC_MODE:-group}}}"
+        local pred_file="eval_tmp/${LIMIT_PREFIX}${RUN_LABEL}/${name}/origin/${dataset}/${dataset}_T${EXP_T}_results.json"
+        local fallback_pred_file="eval_tmp/${LIMIT_PREFIX}${RUN_LABEL}/${name}/origin/${dataset}/${dataset}_results.json"
+        local candidate_file="logs/multi_turn/${LIMIT_PREFIX}${RUN_LABEL}/${dataset}/${name}/${critic_log_suffix}/candidate/${name}_candidates.jsonl"
+        local output_json="logs/multi_turn/${LIMIT_PREFIX}${RUN_LABEL}/${dataset}/${name}/${critic_log_suffix}/candidate/${name}_greedy_miss_pass_hit.json"
+        local output_csv="logs/multi_turn/${LIMIT_PREFIX}${RUN_LABEL}/${dataset}/${name}/${critic_log_suffix}/candidate/${name}_greedy_miss_pass_hit.csv"
 
         if [ ! -f "$pred_file" ]; then
-            echo "  skip ${name}: missing ${pred_file}"
-            continue
-        fi
-        if [ ! -f "$candidate_file" ]; then
-            echo "  skip ${name}: missing ${candidate_file}"
-            continue
+            if [ -f "$fallback_pred_file" ]; then
+                pred_file="$fallback_pred_file"
+            else
+                echo "  skip ${name}: missing ${pred_file}"
+                continue
+            fi
         fi
 
         echo "  diagnosing ${name}..."
-        python "${PROJECT_ROOT}/src/utils/eval/diagnose_greedy_miss_pass_hit.py" \
+        local diagnose_cmd=(
+            python "${PROJECT_ROOT}/src/utils/eval/diagnose_greedy_miss_pass_hit.py"
             --pred-file "$pred_file" \
-            --candidate-file "$candidate_file" \
             --output-json "$output_json" \
             --output-csv "$output_csv" \
-            --k "$K" \
-            || echo "  warning: diagnosis failed for ${name}"
+            --k "$K"
+        )
+        if [ -f "$candidate_file" ]; then
+            diagnose_cmd+=(--candidate-file "$candidate_file")
+        else
+            echo "  candidate metadata missing for ${name}; running diagnosis without ${candidate_file}"
+        fi
+        "${diagnose_cmd[@]}" || echo "  warning: diagnosis failed for ${name}"
     done
 }
 
@@ -153,19 +173,32 @@ for dataset in "${DATASETS[@]}"; do
 
     echo ""
     echo "Starting ${dataset} 4-GPU experiments (4 models, GPU_GROUPS=${GPU_GROUPS})..."
+    RUN_PIDS=()
+    RUN_DESCS=()
 
     for i in "${!CASES[@]}"; do
         IFS='|' read -r name model_path enable_thinking <<< "${CASES[$i]}"
-        log_dir="logs/multi_turn/${LIMIT_PREFIX}${RUN_LABEL}/${dataset}/${name}"
+        export LOG_SUFFIX="${LOG_SUFFIX:-${CRITIC_LOG_SUFFIX:-${CRITIC_MODE:-group}}}"
+        log_dir="logs/multi_turn/${LIMIT_PREFIX}${RUN_LABEL}/${dataset}/${name}/${LOG_SUFFIX}"
         mkdir -p "$log_dir"
         group_index=$((i % ${#GPU_GROUP_ARRAY[@]}))
         run_on_gpu "${GPU_GROUP_ARRAY[$group_index]}" "${target_script}" "${log_dir}/shell.log" "$model_path" "$name" "$enable_thinking" "$dataset"
     done
 
     echo ""
-    printf '%s\n' "Monitor: tail -f logs/multi_turn/${LIMIT_PREFIX}${RUN_LABEL}/${dataset}/{qwen2.5-coder-3b,qwen2.5-coder-7b,sql-r1-7b,qwen3-4b}/shell.log"
+    printf '%s\n' "Monitor: tail -f logs/multi_turn/${LIMIT_PREFIX}${RUN_LABEL}/${dataset}/{qwen2.5-coder-3b,qwen2.5-coder-7b,sql-r1-7b,qwen3-4b}/${LOG_SUFFIX}/shell.log"
     echo "Waiting for ${dataset} experiments to complete..."
-    wait
+    run_failed=0
+    for i in "${!RUN_PIDS[@]}"; do
+        if ! wait "${RUN_PIDS[$i]}"; then
+            echo "  failed: ${RUN_DESCS[$i]} (PID: ${RUN_PIDS[$i]})" >&2
+            run_failed=1
+        fi
+    done
+    if [ "$run_failed" -ne 0 ]; then
+        echo "${dataset} 4-GPU sweep failed!" >&2
+        exit 1
+    fi
     echo "${dataset} 4-GPU sweep completed!"
     run_debug_diagnostics "$dataset"
 done
