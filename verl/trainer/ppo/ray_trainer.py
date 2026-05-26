@@ -437,6 +437,30 @@ class RayPPOTrainer:
             collate_fn=collate_fn,
         )
 
+        self.extra_val_dataloaders = {}
+        extra_val_prompt_keys = self.config.data.get("extra_val_prompt_keys", [])
+        if isinstance(extra_val_prompt_keys, str):
+            extra_val_prompt_keys = [key.strip() for key in extra_val_prompt_keys.split(",") if key.strip()]
+        for prompt_key in extra_val_prompt_keys:
+            extra_data_config = deepcopy(self.config.data)
+            with open_dict(extra_data_config):
+                extra_data_config.prompt_key = prompt_key
+            extra_val_dataset = create_rl_dataset(
+                extra_data_config.val_files,
+                extra_data_config,
+                self.tokenizer,
+                self.processor,
+                max_samples=extra_data_config.get("val_max_samples", -1),
+            )
+            self.extra_val_dataloaders[str(prompt_key)] = StatefulDataLoader(
+                dataset=extra_val_dataset,
+                batch_size=val_batch_size,
+                num_workers=num_workers,
+                shuffle=self.config.data.get("validation_shuffle", True),
+                drop_last=False,
+                collate_fn=collate_fn,
+            )
+
         assert len(self.train_dataloader) >= 1, "Train dataloader is empty!"
         assert len(self.val_dataloader) >= 1, "Validation dataloader is empty!"
 
@@ -780,9 +804,20 @@ class RayPPOTrainer:
         if not feedback:
             return messages
 
-        append_text = "\n\n" + feedback
+        try:
+            from prompt.system import SDPO_TEACHER_SYSTEM_PROMPT
+        except Exception:
+            SDPO_TEACHER_SYSTEM_PROMPT = None
+
+        if SDPO_TEACHER_SYSTEM_PROMPT:
+            if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
+                messages[0]["content"] = SDPO_TEACHER_SYSTEM_PROMPT
+            else:
+                messages.insert(0, {"role": "system", "content": SDPO_TEACHER_SYSTEM_PROMPT})
+
+        append_text = "\n\n## Teacher-Only Privileged Target\n" + feedback
         if not messages:
-            return [{"role": "user", "content": feedback}]
+            return [{"role": "user", "content": append_text.lstrip()}]
 
         last_message = messages[-1]
         if not isinstance(last_message, dict):
@@ -801,33 +836,104 @@ class RayPPOTrainer:
     @staticmethod
     def _infer_sdpo_stage(prompt_key: Any, prompt_text: str) -> Optional[str]:
         prompt_key_text = str(prompt_key or "").lower()
-        if "prompt_stage1" in prompt_key_text or "stage1" in prompt_key_text:
+        if "prompt_deduction" in prompt_key_text or "deduction" in prompt_key_text:
             return "stage1"
-        if "prompt_stage2" in prompt_key_text or "stage2" in prompt_key_text:
+        if "prompt_induction" in prompt_key_text or "induction" in prompt_key_text:
             return "stage2"
 
         prompt_text_lower = (prompt_text or "").lower()
-        if "<execution>" in prompt_text_lower:
+        if "## direction\ndeduction" in prompt_text_lower or "deduction:" in prompt_text_lower:
             return "stage1"
-        if "<answer>" in prompt_text_lower and "```sql" in prompt_text_lower:
+        if "## direction\ninduction" in prompt_text_lower or "induction:" in prompt_text_lower:
+            return "stage2"
+        if '"execution_result"' in prompt_text_lower:
+            return "stage1"
+        if '"execution_result_sketch"' in prompt_text_lower:
+            return "stage1"
+        if '"sql"' in prompt_text_lower:
             return "stage2"
         return None
 
     @staticmethod
-    def _find_execution_body_span(response_text: str) -> tuple[Optional[tuple[int, int]], bool]:
-        start_tag = "<execution>"
-        end_tag = "</execution>"
-        start = response_text.find(start_tag)
-        if start < 0:
+    def _json_string_value_span(response_text: str, field_name: str) -> tuple[Optional[tuple[int, int]], bool]:
+        pattern = re.compile(rf'"{re.escape(field_name)}"\s*:\s*"')
+        match = pattern.search(response_text or "")
+        if match is None:
             return None, False
-        body_start = start + len(start_tag)
-        body_end = response_text.find(end_tag, body_start)
-        if body_end < 0:
+
+        value_start = match.end()
+        escaped = False
+        pos = value_start
+        while pos < len(response_text):
+            char = response_text[pos]
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                return (value_start, pos), True
+            pos += 1
+        return None, False
+
+    @staticmethod
+    def _json_field_value_span(response_text: str, field_name: str) -> tuple[Optional[tuple[int, int]], bool]:
+        text = response_text or ""
+        pattern = re.compile(rf'"{re.escape(field_name)}"\s*:')
+        match = pattern.search(text)
+        if match is None:
             return None, False
-        return (body_start, body_end), True
+
+        value_start = match.end()
+        while value_start < len(text) and text[value_start].isspace():
+            value_start += 1
+        if value_start >= len(text):
+            return None, False
+
+        if text[value_start] == '"':
+            string_span, found = RayPPOTrainer._json_string_value_span(text, field_name)
+            return string_span, found
+
+        opening = text[value_start]
+        closing = "}" if opening == "{" else "]" if opening == "[" else None
+        if closing is None:
+            return None, False
+
+        depth = 0
+        in_string = False
+        escaped = False
+        for pos in range(value_start, len(text)):
+            char = text[pos]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+                continue
+            if char == '"':
+                in_string = True
+            elif char == opening:
+                depth += 1
+            elif char == closing:
+                depth -= 1
+                if depth == 0:
+                    return (value_start, pos + 1), True
+        return None, False
+
+    @staticmethod
+    def _find_execution_sketch_json_span(response_text: str) -> tuple[Optional[tuple[int, int]], bool]:
+        span, found = RayPPOTrainer._json_field_value_span(response_text, "execution_result")
+        if found:
+            return span, True
+        return RayPPOTrainer._json_field_value_span(response_text, "execution_result_sketch")
 
     @staticmethod
     def _find_answer_sql_body_span(response_text: str) -> tuple[Optional[tuple[int, int]], bool]:
+        sql_json_span, sql_json_found = RayPPOTrainer._json_string_value_span(response_text, "sql")
+        if sql_json_found:
+            return sql_json_span, True
+
         parsed_sql = ""
         try:
             from trainer.rewards.single_turn import extract_solution, validate_response_structure
@@ -1021,7 +1127,7 @@ class RayPPOTrainer:
             span = None
             found = False
             if stage == "stage1":
-                span, found = self._find_execution_body_span(response_texts[i])
+                span, found = self._find_execution_sketch_json_span(response_texts[i])
                 stage1_found.append(found)
                 stage2_found.append(False)
             elif stage == "stage2":
@@ -1041,22 +1147,29 @@ class RayPPOTrainer:
                 )
             )
 
-        sdpo_target_mask = torch.stack(sdpo_target_masks, dim=0).to(device=device, dtype=torch.float32)
+        sdpo_span_mask = torch.stack(sdpo_target_masks, dim=0).to(device=device, dtype=torch.float32)
+        response_mask_float = response_mask.to(dtype=torch.float32)
+        use_span_target_mask = bool(self_distillation_cfg.get("use_span_target_mask", False))
+        sdpo_target_mask = sdpo_span_mask * response_mask_float if use_span_target_mask else response_mask_float
 
         feedback_used = [feedback_list[i] is not None for i in range(batch_size)]
         num_with_feedback_available = sum(1 for f in feedback_list if f is not None)
         num_with_feedback_used = sum(1 for f in feedback_used if f)
-        response_mask_float = response_mask.to(dtype=torch.float32)
+        span_tokens_per_sample = (sdpo_span_mask * response_mask_float).sum(dim=-1)
         target_tokens_per_sample = (sdpo_target_mask * response_mask_float).sum(dim=-1)
         total_response_tokens = response_mask_float.sum().clamp(min=1.0)
+        active_span_fraction = (span_tokens_per_sample.sum() / total_response_tokens).item()
         active_target_fraction = (target_tokens_per_sample.sum() / total_response_tokens).item()
         metrics = {
             "self_distillation/feedback_available_fraction": num_with_feedback_available / batch_size,
             "self_distillation/feedback_used_fraction": num_with_feedback_used / batch_size,
+            "sdpo_target_mask/use_span_target_mask": float(use_span_target_mask),
             "sdpo_target_mask/active_token_fraction": active_target_fraction,
             "sdpo_target_mask/empty_sample_fraction": (target_tokens_per_sample == 0).float().mean().item(),
-            "sdpo_target_mask/stage1_execution_span_found_fraction": sum(stage1_found) / batch_size,
-            "sdpo_target_mask/stage2_sql_span_found_fraction": sum(stage2_found) / batch_size,
+            "sdpo_span/active_token_fraction": active_span_fraction,
+            "sdpo_span/empty_sample_fraction": (span_tokens_per_sample == 0).float().mean().item(),
+            "sdpo_target_mask/deduction_execution_json_value_found_fraction": sum(stage1_found) / batch_size,
+            "sdpo_target_mask/induction_sql_json_value_found_fraction": sum(stage2_found) / batch_size,
         }
         return DataProto.from_dict(tensors={
             "teacher_input_ids": teacher_input_ids,
@@ -1094,92 +1207,104 @@ class RayPPOTrainer:
         sample_turns = []
         sample_uids = []
 
-        for test_data in self.val_dataloader:
-            test_batch = DataProto.from_single_dict(test_data)
+        val_runs = [] if self.config.data.get("skip_primary_val", False) else [("", self.val_dataloader)]
+        val_runs.extend(
+            (str(prompt_key).removeprefix("prompt_"), dataloader)
+            for prompt_key, dataloader in getattr(self, "extra_val_dataloaders", {}).items()
+        )
 
-            if "uid" not in test_batch.non_tensor_batch:
-                test_batch.non_tensor_batch["uid"] = np.array(
-                    [str(uuid.uuid4()) for _ in range(len(test_batch.batch))], dtype=object
+        for validation_label, val_dataloader in val_runs:
+            for test_data in val_dataloader:
+                test_batch = DataProto.from_single_dict(test_data)
+
+                if "uid" not in test_batch.non_tensor_batch:
+                    test_batch.non_tensor_batch["uid"] = np.array(
+                        [str(uuid.uuid4()) for _ in range(len(test_batch.batch))], dtype=object
+                    )
+
+                # repeat test batch
+                test_batch = test_batch.repeat(
+                    repeat_times=self.config.actor_rollout_ref.rollout.val_kwargs.n, interleave=True
                 )
 
-            # repeat test batch
-            test_batch = test_batch.repeat(
-                repeat_times=self.config.actor_rollout_ref.rollout.val_kwargs.n, interleave=True
-            )
+                # we only do validation on rule-based rm
+                if self.config.reward_model.enable and test_batch[0].non_tensor_batch["reward_model"]["style"] == "model":
+                    return {}
 
-            # we only do validation on rule-based rm
-            if self.config.reward_model.enable and test_batch[0].non_tensor_batch["reward_model"]["style"] == "model":
-                return {}
+                ground_truths = [
+                    item.non_tensor_batch.get("reward_model", {}).get("ground_truth", None) for item in test_batch
+                ]
+                sample_gts.extend(ground_truths)
 
-            ground_truths = [
-                item.non_tensor_batch.get("reward_model", {}).get("ground_truth", None) for item in test_batch
-            ]
-            sample_gts.extend(ground_truths)
+                test_gen_batch = self._get_gen_batch(test_batch)
+                test_gen_batch.meta_info = {
+                    "eos_token_id": self.tokenizer.eos_token_id,
+                    "pad_token_id": self.tokenizer.pad_token_id,
+                    "recompute_log_prob": False,
+                    "do_sample": self.config.actor_rollout_ref.rollout.val_kwargs.do_sample,
+                    "validate": True,
+                    "validation_label": validation_label,
+                    "global_steps": self.global_steps,
+                }
+                print(f"test_gen_batch meta info: {test_gen_batch.meta_info}")
 
-            test_gen_batch = self._get_gen_batch(test_batch)
-            test_gen_batch.meta_info = {
-                "eos_token_id": self.tokenizer.eos_token_id,
-                "pad_token_id": self.tokenizer.pad_token_id,
-                "recompute_log_prob": False,
-                "do_sample": self.config.actor_rollout_ref.rollout.val_kwargs.do_sample,
-                "validate": True,
-                "global_steps": self.global_steps,
-            }
-            print(f"test_gen_batch meta info: {test_gen_batch.meta_info}")
-
-            # pad to be divisible by dp_size
-            size_divisor = (
-                self.actor_rollout_wg.world_size
-                if not self.async_rollout_mode
-                else self.config.actor_rollout_ref.rollout.agent.num_workers
-            )
-            test_gen_batch_padded, pad_size = pad_dataproto_to_divisor(test_gen_batch, size_divisor)
-            if not self.async_rollout_mode:
-                test_output_gen_batch_padded = self.actor_rollout_wg.generate_sequences(test_gen_batch_padded)
-            else:
-                test_output_gen_batch_padded = self.async_rollout_manager.generate_sequences(test_gen_batch_padded)
-
-            # unpad
-            test_output_gen_batch = unpad_dataproto(test_output_gen_batch_padded, pad_size=pad_size)
-
-            print("validation generation end")
-
-            # Store generated outputs
-            output_ids = test_output_gen_batch.batch["responses"]
-            output_texts = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in output_ids]
-            sample_outputs.extend(output_texts)
-
-            test_batch = test_batch.union(test_output_gen_batch)
-            test_batch.meta_info["validate"] = True
-
-            # Store original inputs
-            input_ids = test_batch.batch["prompts"]
-            # TODO: Can we keep special tokens except for padding tokens?
-            input_texts = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in input_ids]
-            sample_inputs.extend(input_texts)
-            sample_uids.extend(test_batch.non_tensor_batch["uid"])
-
-            # evaluate using reward_function
-            result = self._compute_or_extract_reward(test_batch, reward_fn=self.val_reward_fn, return_dict=True)
-            reward_tensor = result["reward_tensor"]
-            scores = reward_tensor.sum(-1).cpu().tolist()
-            sample_scores.extend(scores)
-
-            reward_extra_infos_dict["reward"].extend(scores)
-            reward_extra_info = result.get("reward_extra_info", {})
-            for key, values in reward_extra_info.items():
-                if key not in reward_extra_infos_dict:
-                    reward_extra_infos_dict[key] = []
-                if isinstance(values, np.ndarray):
-                    reward_extra_infos_dict[key].extend(values.tolist())
+                # pad to be divisible by dp_size
+                size_divisor = (
+                    self.actor_rollout_wg.world_size
+                    if not self.async_rollout_mode
+                    else self.config.actor_rollout_ref.rollout.agent.num_workers
+                )
+                test_gen_batch_padded, pad_size = pad_dataproto_to_divisor(test_gen_batch, size_divisor)
+                if not self.async_rollout_mode:
+                    test_output_gen_batch_padded = self.actor_rollout_wg.generate_sequences(test_gen_batch_padded)
                 else:
-                    reward_extra_infos_dict[key].extend(values if isinstance(values, list) else [values])
+                    test_output_gen_batch_padded = self.async_rollout_manager.generate_sequences(test_gen_batch_padded)
 
-            # collect num_turns of each prompt
-            if "__num_turns__" in test_batch.non_tensor_batch:
-                sample_turns.append(test_batch.non_tensor_batch["__num_turns__"])
+                # unpad
+                test_output_gen_batch = unpad_dataproto(test_output_gen_batch_padded, pad_size=pad_size)
 
-            data_source_lst.append(test_batch.non_tensor_batch.get("data_source", ["unknown"] * reward_tensor.shape[0]))
+                print("validation generation end")
+
+                # Store generated outputs
+                output_ids = test_output_gen_batch.batch["responses"]
+                output_texts = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in output_ids]
+                sample_outputs.extend(output_texts)
+
+                test_batch = test_batch.union(test_output_gen_batch)
+                test_batch.meta_info["validate"] = True
+                test_batch.meta_info["validation_label"] = validation_label
+
+                # Store original inputs
+                input_ids = test_batch.batch["prompts"]
+                # TODO: Can we keep special tokens except for padding tokens?
+                input_texts = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in input_ids]
+                sample_inputs.extend(input_texts)
+                sample_uids.extend(test_batch.non_tensor_batch["uid"])
+
+                # evaluate using reward_function
+                result = self._compute_or_extract_reward(test_batch, reward_fn=self.val_reward_fn, return_dict=True)
+                reward_tensor = result["reward_tensor"]
+                scores = reward_tensor.sum(-1).cpu().tolist()
+                sample_scores.extend(scores)
+
+                reward_extra_infos_dict["reward"].extend(scores)
+                reward_extra_info = result.get("reward_extra_info", {})
+                for key, values in reward_extra_info.items():
+                    if key not in reward_extra_infos_dict:
+                        reward_extra_infos_dict[key] = []
+                    if isinstance(values, np.ndarray):
+                        reward_extra_infos_dict[key].extend(values.tolist())
+                    else:
+                        reward_extra_infos_dict[key].extend(values if isinstance(values, list) else [values])
+
+                # collect num_turns of each prompt
+                if "__num_turns__" in test_batch.non_tensor_batch:
+                    sample_turns.append(test_batch.non_tensor_batch["__num_turns__"])
+
+                batch_data_sources = test_batch.non_tensor_batch.get("data_source", ["unknown"] * reward_tensor.shape[0])
+                if validation_label:
+                    batch_data_sources = np.array([f"{data_source}/{validation_label}" for data_source in batch_data_sources], dtype=object)
+                data_source_lst.append(batch_data_sources)
 
         self._maybe_log_val_generations(inputs=sample_inputs, outputs=sample_outputs, scores=sample_scores)
 

@@ -466,10 +466,17 @@ class AgentLoopWorker:
             batch.meta_info.get("global_steps", -1), index.tolist(), batch.meta_info.get("validate", False)
         )
 
+        is_validate = bool(batch.meta_info.get("validate", False))
+        validation_label = str(batch.meta_info.get("validation_label", "") or "")
+
         tasks = []
         for i in range(len(batch)):
             trace_this_sample = i in traced_indices
             kwargs = {k: v[i] for k, v in batch.non_tensor_batch.items()}
+            extra_info = dict(kwargs.get("extra_info", {}) or {})
+            extra_info["validate"] = is_validate
+            extra_info["validation_label"] = validation_label
+            kwargs["extra_info"] = extra_info
             tasks.append(
                 asyncio.create_task(
                     self._run_agent_loop(sampling_params, trajectory_info[i], trace=trace_this_sample, **kwargs)

@@ -51,6 +51,7 @@ class SelfDistillationConfig(BaseConfig):
         max_reprompt_len (int): Maximum length of the reprompted prompt.
         reprompt_truncation (str): Truncation method for the reprompted prompt (recommended to use "right" or "error").
         dont_reprompt_on_self_success (bool): Whether to not reprompt on self-success.
+        use_span_target_mask (bool): If True, train SDPO only on parsed target spans instead of the full response.
         remove_thinking_from_demonstration (bool): Whether to remove <think>...</think> tags from successful demonstrations before reprompting.
         is_clip (Optional[float]): Clip value for distillation IS ratio; None disables IS weighting.
         reprompt_template (str): Template for reprompting. Uses {prompt}, {solution}, {feedback} placeholders.
@@ -75,6 +76,7 @@ class SelfDistillationConfig(BaseConfig):
     max_reprompt_len: int = 10240
     reprompt_truncation: str = "right"
     dont_reprompt_on_self_success: bool = False
+    use_span_target_mask: bool = False
     remove_thinking_from_demonstration: bool = False
     is_clip: Optional[float] = None
     reprompt_template: str = (

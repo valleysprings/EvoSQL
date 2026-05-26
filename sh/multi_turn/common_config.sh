@@ -96,24 +96,27 @@ VERSION=${VERSION:-co-evolve}
 # ============================================================
 
 # Self-Evolve specific flags
-: ${PROMPT_STYLE:=exec}           # Prompt style: exec (with execution info) / no_exec
+: ${PROMPT_STYLE:=no_exec}           # Prompt style: exec (with execution info) / no_exec
 : ${USE_CLUSTER_MODE_SELF:=false} # Cluster-based selection for self-evolve
 
 # Co-Evolve specific flags
 : ${TEACHER_MODE:=env}            # Teacher mode: env (execution feedback) / gold (with gold answer)
-: ${CRITIC_MODE:=group-cluster-no-score}  # Critic mode: no-group / group / group-cluster-no-score / group-cluster-score / pairwise-reward
-: ${CRITIC_PROMPT:=1_score}       # Critic prompt: 1_score (single score) / 4_score (4 dimensions)
+: ${CRITIC_MODE:=no-group}  # Critic mode: no-group / group / group-cluster-no-score / group-cluster-score / pairwise-reward
+: ${CRITIC_PROMPT:=1_score}       # Critic prompt: 1_score (s ingle score) / 4_score (4 dimensions)
+: ${CO_EVOLVE_CRITIC_IN_RUN_LABEL:=0}  # Put critic type in RUN_LABEL, e.g. co-evolve_group-cluster-no-score
 
 # ============================================================
 # COMMON PARAMETERS
 # ============================================================
 # Set defaults only if not already set (allows scripts to override before sourcing)
 : ${LIMIT:=0}        # 样本数限制 (0 = full dataset)
-: ${K:=4}           # 候选数
+: ${K:=16}           # 候选数
 : ${DELAY:=0}          # 延迟启动秒数
-: ${RESUME:=0}        # 断点续跑 (1 = resume from checkpoint)
+: ${RESUME:=0}  # 兼容旧入口，等价于 RESUME_FROM_ELICIT
+: ${RESUME_FROM_ELICIT:=0}  # Resume is disabled in this common config.
 : ${DEBUG:=0}          # 调试模式 (1 = enable debug)
 : ${EVAL_ONLY:=0}      # 只运行评估 (1 = skip inference/model loading)
+: ${BEST_OF_K_RERANK:=1}  # Eval-only 时加载模型重跑 BestOfK rerank (topk + distinct)
 : ${NUM_WORKERS:=32}   # SQL execution workers
 : ${EXP_T:=3}          # 实验轮数
 : ${EXP_M_LIST:="1"}  # M 值列表
@@ -148,9 +151,14 @@ if [ -n "${CONDA_PREFIX:-}" ]; then
 fi
 
 # Export for child processes
-export VERSION LIMIT K DELAY RESUME EVAL_ONLY NUM_WORKERS DEBUG EXP_T EXP_M_LIST CHUNK_SIZE PROMPT_STYLE TEACHER_MODE CRITIC_MODE CRITIC_PROMPT
+export VERSION LIMIT K DELAY RESUME RESUME_FROM_ELICIT EVAL_ONLY BEST_OF_K_RERANK NUM_WORKERS DEBUG EXP_T EXP_M_LIST CHUNK_SIZE PROMPT_STYLE USE_CLUSTER_MODE_SELF TEACHER_MODE CRITIC_MODE CRITIC_PROMPT CO_EVOLVE_CRITIC_IN_RUN_LABEL
 _tts2_export_if_set \
     TTS2_AUTO_RLAUNCH TTS2_LOCAL_DEBUG TTS2_RLAUNCH_FORWARD_ENV LOCAL_DEBUG RUN_FAMILY TP_SIZE DATASET LOG_SUFFIX ENABLE_THINKING \
+    TTS2_CRITIC_MODEL \
+    TTS2_BESTOFK_CONTEXT_K TTS2_BESTOFK_TEMPERATURE TTS2_BESTOFK_MAX_TOKENS TTS2_BESTOFK_EXACT_HEURISTIC TTS2_BESTOFK_EXACT_HEURISTIC_MAX_RANK TTS2_BESTOFK_REQUIRE_CANDIDATE_1_FATAL_ERROR TTS2_BESTOFK_REQUIRE_FATAL TTS2_BESTOFK_NO_SCHEMA_ABLATION \
+    TTS2_CLUSTER_CRITIC_MAX_CLUSTERS TTS2_CLUSTER_CRITIC_MAX_SQL_VARIANTS TTS2_CLUSTER_CRITIC_MAX_SCHEMA_CHARS TTS2_CLUSTER_CRITIC_MAX_PRIOR_SUMMARY_CHARS TTS2_CLUSTER_CRITIC_MAX_TOKENS TTS2_CLUSTER_CRITIC_MIN_ERROR_CLUSTERS \
+    TTS2_CLUSTER_AGG_MAX_SQL_VARIANTS TTS2_CLUSTER_AGG_MAX_SCHEMA_CHARS TTS2_CLUSTER_AGG_MAX_TOKENS TTS2_EXPERIENCE_ROUTER_MAX_TOKENS \
+    TTS2_CRITIC_MISSING_EVAL_SCORE \
     TRAIN_DATASET STAGE_DIR MODEL_GROUP MODEL_SELECTOR MODEL MODELS STEP GPU_GROUPS AUTO_MERGE \
     SDPO_CHECKPOINT_BASE FULL_CHECKPOINT_ROOT LORA_CHECKPOINT_ROOT CHECKPOINT_ROOT MERGED_ROOT DTYPE DEVICE_MAP OVERWRITE \
     WANDB_INFERENCE_LOG WANDB_MODE WANDB_DISABLED WANDB_SILENT WANDB_PROJECT WANDB_ENTITY
@@ -166,7 +174,13 @@ get_method_args() {
     case $VERSION_CANONICAL in
         self-evolve)
             # Self-evolve (PROMPT_STYLE: exec / no_exec, default: no_exec)
-            echo "--method self-evolve --prompt-style ${PROMPT_STYLE:-no_exec}"
+            local args="--method self-evolve --prompt-style ${PROMPT_STYLE:-no_exec}"
+            case "${USE_CLUSTER_MODE_SELF:-false}" in
+                1|true|True|TRUE|yes|Yes|YES|on|On|ON)
+                    args="$args --use-cluster-mode"
+                    ;;
+            esac
+            echo "$args"
             ;;
         co-evolve)
             # Co-evolve with LLM critic (critic mode configured via CRITIC_MODE)
@@ -194,6 +208,11 @@ get_teacher_args() {
 TEACHER_ARGS=$(get_teacher_args)
 
 get_critic_args() {
+    if [ "$VERSION_CANONICAL" != "co-evolve" ]; then
+        echo ""
+        return 0
+    fi
+
     local args=""
     case "${CRITIC_MODE:-group}" in
         no-group)
@@ -228,6 +247,11 @@ get_critic_args() {
 CRITIC_ARGS=$(get_critic_args)
 
 get_critic_log_suffix() {
+    if [ "$VERSION_CANONICAL" != "co-evolve" ]; then
+        echo ""
+        return 0
+    fi
+
     local mode="${CRITIC_MODE:-group}"
     local prompt="${CRITIC_PROMPT:-}"
 
@@ -259,6 +283,17 @@ get_run_label() {
     local version_label="$VERSION_CANONICAL"
     if [ "$VERSION_CANONICAL" = "self-evolve" ]; then
         version_label="self-evolve_${PROMPT_STYLE}"
+        case "${USE_CLUSTER_MODE_SELF:-false}" in
+            1|true|True|TRUE|yes|Yes|YES|on|On|ON)
+                version_label="${version_label}_cluster"
+                ;;
+        esac
+    elif [ "$VERSION_CANONICAL" = "co-evolve" ]; then
+        case "${CO_EVOLVE_CRITIC_IN_RUN_LABEL:-0}" in
+            1|true|True|TRUE|yes|Yes|YES|on|On|ON)
+                version_label="co-evolve_${CRITIC_LOG_SUFFIX:-${CRITIC_MODE:-group}}"
+                ;;
+        esac
     elif [ "$VERSION_CANONICAL" = "adaptive" ]; then
         version_label="co-evolve-adaptive"
     fi
@@ -312,6 +347,7 @@ print_critic_config() {
     echo ""
     echo "Runtime CRITIC_MODE: ${CRITIC_MODE:-group}"
     echo "Runtime CRITIC_PROMPT: ${CRITIC_PROMPT:-1_score}"
+    echo "Runtime TTS2_CRITIC_MODEL: ${TTS2_CRITIC_MODEL:-<config:model.critic_path>}"
     echo "Runtime Critic Args: ${CRITIC_ARGS:-<none>}"
     echo "Active Mode: ${active_mode}"
     echo ""
@@ -341,14 +377,21 @@ print_config() {
     echo "Teacher Mode: ${TEACHER_MODE}"
     echo "Sample Limit: ${LIMIT} (0 = full dataset)"
     echo "K: ${K}"
-    echo "Resume: ${RESUME} (1 = resume from checkpoint)"
+    echo "Resume From Elicit: ${RESUME_FROM_ELICIT} (1 = load elicit checkpoint and continue from iteration 1)"
     echo "Eval Only: ${EVAL_ONLY} (1 = skip inference/model loading)"
+    echo "BestOfK Rerank: ${BEST_OF_K_RERANK} (eval-only: rerank topk + distinct)"
     echo "Num Workers: ${NUM_WORKERS}"
     if [ -n "$LIMIT_PREFIX" ]; then
         echo "Output Prefix: ${LIMIT_PREFIX}"
     fi
     echo "------------------------------------------------------------------------"
-    print_critic_config
+    if [ "$VERSION_CANONICAL" = "co-evolve" ]; then
+        print_critic_config
+    elif [ "$VERSION_CANONICAL" = "self-evolve" ]; then
+        echo "Self-Evolve Mode:"
+        echo "  Prompt style: ${PROMPT_STYLE:-no_exec}"
+        echo "  Cluster selection: ${USE_CLUSTER_MODE_SELF:-false}"
+    fi
     echo "========================================================================"
 }
 
@@ -360,20 +403,16 @@ get_output_dir() {
 
 # Get LIMIT argument
 get_limit_arg() {
-    if [ "$LIMIT" -gt 0 ] 2>/dev/null; then
-        echo "--limit $LIMIT"
-    else
-        echo ""
-    fi
+    echo "--limit $LIMIT"
 }
 
-# Get RESUME argument
+# Get RESUME_FROM_ELICIT argument
+get_resume_from_elicit_arg() {
+    echo ""
+}
+
 get_resume_arg() {
-    if [ "$RESUME" = "1" ] 2>/dev/null; then
-        echo "--resume"
-    else
-        echo ""
-    fi
+    get_resume_from_elicit_arg
 }
 
 # Get EVAL_ONLY argument
@@ -383,6 +422,17 @@ get_eval_only_arg() {
     else
         echo ""
     fi
+}
+
+get_best_of_k_rerank_arg() {
+    case "${BEST_OF_K_RERANK:-1}" in
+        1|true|True|TRUE|yes|Yes|YES|on|On|ON)
+            echo "--best-of-k-rerank"
+            ;;
+        *)
+            echo ""
+            ;;
+    esac
 }
 
 # Get DEBUG argument
@@ -425,7 +475,25 @@ get_limit_prefix() {
 
 # Export LIMIT_PREFIX for use in scripts
 LIMIT_PREFIX=$(get_limit_prefix)
-export LIMIT_PREFIX
+
+get_m_log_tag() {
+    local m_list="${EXP_M_LIST:-${M:-1}}"
+    m_list="${m_list//,/ }"
+    # shellcheck disable=SC2206
+    local values=($m_list)
+    if [ "${#values[@]}" -eq 0 ]; then
+        values=("1")
+    fi
+    local tag="M${values[0]}"
+    local i
+    for ((i=1; i<${#values[@]}; i++)); do
+        tag="${tag}_${values[$i]}"
+    done
+    echo "$tag"
+}
+
+M_LOG_TAG=$(get_m_log_tag)
+export LIMIT_PREFIX M_LOG_TAG
 
 # ============================================================
 # MODEL DEFINITIONS

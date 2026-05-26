@@ -20,7 +20,6 @@ Disabled flow (use_experience=True):
 
 import os
 import sys
-import yaml
 import random
 from typing import List, Dict, Optional
 
@@ -37,21 +36,16 @@ from base import critic, generator
 # from base.router import critic_router, critic_experience
 from memory.pool import Pool
 from memory.selection import sample_top_k_candidates, softmax_sampling, softmax_sampling_clusters
-from base.code_exec import execute_to_pool
+from base.code_exec import execute_to_pool, get_problem_log_idx
 from base.early_stop import EarlyStopPolicy
 from utils.parser.llm import extract_sql_from_response
+from utils.parser.args import load_yaml_config, require_config_int
 
 
-def _load_config():
-    """Load configuration from evolve_config.yaml."""
-    config_path = os.path.join(os.path.dirname(__file__), '../config/evolve_config.yaml')
-    if os.path.exists(config_path):
-        with open(config_path, 'r') as f:
-            return yaml.safe_load(f)
-    return {}
-
-
-_CONFIG = _load_config()
+def _truncate_config_text(text: str, max_chars: int) -> str:
+    if max_chars <= 0 or not text or len(text) <= max_chars:
+        return text
+    return text[:max_chars].rstrip() + "\n... [truncated]"
 
 
 class CoEvolve:
@@ -98,6 +92,7 @@ class CoEvolve:
         # Consistency check
         self.consistency_threshold = getattr(args, 'consistency_threshold', 0.8)
         self.valid_ratio_threshold = getattr(args, 'valid_ratio_threshold', 0.5)
+        self.min_rounds = getattr(args, 'min_rounds', 0)
         self.skip_evolve_if_consistent = getattr(args, 'skip_evolve_if_consistent', False)
 
         # Evolution strategy
@@ -106,14 +101,53 @@ class CoEvolve:
         self.max_candidates_per_target = args.max_candidates_per_target
         self.use_group_critic = getattr(args, 'use_group_critic', False)
         self.group_critic_prompt = args.group_critic_prompt
+        self.critic_output_checklist = getattr(args, 'critic_output_checklist', False)
         self.use_cluster_mode = getattr(args, 'use_cluster_mode', True)
         self.cluster_no_score = getattr(args, 'cluster_no_score', False)
+        self.evolve_config = load_yaml_config(getattr(args, 'config', None))
+        self.cluster_critic_max_tokens = require_config_int(
+            self.evolve_config,
+            'cluster_critic',
+            'max_tokens',
+            env_name='TTS2_CLUSTER_CRITIC_MAX_TOKENS',
+        )
+        self.cluster_aggregation_max_sql_variants = require_config_int(
+            self.evolve_config,
+            'cluster_aggregation',
+            'max_sql_variants',
+            env_name='TTS2_CLUSTER_AGG_MAX_SQL_VARIANTS',
+        )
+        self.cluster_aggregation_max_schema_chars = require_config_int(
+            self.evolve_config,
+            'cluster_aggregation',
+            'max_schema_chars',
+            env_name='TTS2_CLUSTER_AGG_MAX_SCHEMA_CHARS',
+        )
+        self.cluster_aggregation_max_tokens = require_config_int(
+            self.evolve_config,
+            'cluster_aggregation',
+            'max_tokens',
+            env_name='TTS2_CLUSTER_AGG_MAX_TOKENS',
+        )
+        self.experience_router_max_tokens = require_config_int(
+            self.evolve_config,
+            'experience',
+            'router_max_tokens',
+            env_name='TTS2_EXPERIENCE_ROUTER_MAX_TOKENS',
+        )
 
         # Score computation
         self.gamma = args.gamma
         self.consistency_weight = args.consistency_weight
         self.tau = args.tau
+        self.early_stop_tau = getattr(args, 'early_stop_tau', self.tau)
         self.min_active_ratio = args.min_active_ratio
+        self.topk_tiebreak = getattr(args, 'topk_tiebreak', 'newer')
+        self.new_candidate_utility_margin = float(getattr(args, 'new_candidate_utility_margin', 0.0) or 0.0)
+        self.consistency_bonus_cap = getattr(args, 'consistency_bonus_cap', None)
+        self.consistency_bonus_require_tau_recipient = bool(
+            getattr(args, 'consistency_bonus_require_tau_recipient', False)
+        )
         self.pairwise_reward_enabled = getattr(args, 'pairwise_reward', False)
         from config import load_config as load_llm_config
         llm_critic_config = (load_llm_config().get('critic', {}) or {})
@@ -224,8 +258,8 @@ class CoEvolve:
         self.early_stop_policy = EarlyStopPolicy(
             consistency_ratio=self.consistency_threshold,
             valid_ratio_threshold=self.valid_ratio_threshold,
-            tau=self.tau,
-            min_rounds=2,
+            tau=self.early_stop_tau,
+            min_rounds=self.min_rounds,
             global_active_ratio=self.min_active_ratio,
         )
 
@@ -268,21 +302,28 @@ class CoEvolve:
         # Log directory for all debug loggers
         if self.method_tag == "single_turn":
             base_log_dir = os.path.join('logs', 'single_turn', self.limit_prefix, self.dataset, self.model_tag)
+            exec_log_dir = os.path.join(base_log_dir, 'execution') if self.debug else None
+            llm_log_dir = os.path.join(base_log_dir, 'llm') if self.debug else None
         else:
-            base_log_dir = os.path.join('logs', 'multi_turn', self.limit_prefix, self.method_tag, self.dataset, self.model_tag)
-        if self.log_suffix:
+            # Multi-turn logs are M-scoped and are assigned by grid_eval before each run.
+            base_log_dir = None
+            exec_log_dir = None
+            llm_log_dir = None
+        if base_log_dir and self.log_suffix:
             base_log_dir = os.path.join(base_log_dir, self.log_suffix)
+            exec_log_dir = os.path.join(base_log_dir, 'execution') if self.debug else None
+            llm_log_dir = os.path.join(base_log_dir, 'llm') if self.debug else None
 
         from utils.logger.execution import ExecutionLogger
         self.critic_logger = ExecutionLogger(
-            log_dir=os.path.join(base_log_dir, 'execution') if self.debug else None,
+            log_dir=exec_log_dir,
             enabled=self.debug,
             model_tag=self.model_tag,
         )
 
         from utils.logger.llm import LLMLogger
         self.llm_logger = LLMLogger(
-            log_dir=os.path.join(base_log_dir, 'llm') if self.debug else None,
+            log_dir=llm_log_dir,
             model_tag=self.model_tag,
             enabled=self.debug,
             tokenizer=getattr(self, 'tokenizer', None),
@@ -424,7 +465,7 @@ class CoEvolve:
                     db_path=db_path,
                     sql=sql,
                     timeout=10,
-                    problem_idx=prob_idx,
+                    problem_idx=get_problem_log_idx(problem, prob_idx),
                     db_id=problem.db_id,
                     iteration=iteration,
                     source='auxiliary',
@@ -471,6 +512,8 @@ class CoEvolve:
         for problem in problems:
             if problem.pool is None:
                 problem.pool = Pool()
+            problem.pool.topk_tiebreak = self.topk_tiebreak
+            problem.pool.new_candidate_utility_margin = self.new_candidate_utility_margin
             if self.use_experience and problem._next_round_strategy is None:
                 pass  # Already None by default
 
@@ -525,7 +568,7 @@ class CoEvolve:
                             time_logger=self.time_logger, phase='llm_elicit',
                             extra_metadata={'n_solutions': n_solutions, 'iteration': iteration, 'stage': 'elicit'},
                             llm_logger=self.llm_logger, llm_phase="elicit", iteration=iteration,
-                            problem_indices=[prob_idx],
+                            problem_indices=[get_problem_log_idx(problem, prob_idx)],
                         )
                         execute_to_pool(
                             problems=[problem],
@@ -569,12 +612,25 @@ class CoEvolve:
                     time_logger=self.time_logger, phase='llm_elicit',
                     extra_metadata={'K': K, 'iteration': iteration, 'stage': 'elicit'},
                     llm_logger=self.llm_logger, llm_phase="elicit", iteration=iteration,
-                    problem_indices=list(range(len(problems)))
+                    problem_indices=[
+                        get_problem_log_idx(problem, i)
+                        for i, problem in enumerate(problems)
+                    ]
                 )
                 execute_to_pool(
                     problems=problems,
                     responses_or_outputs=outputs,
-                    metadata=[{'prob_idx': i, 'role': 'elicit', 'stage': 'elicit'} for i in range(len(problems))],
+                    metadata=[
+                        {
+                            'prob_idx': i,
+                            'local_problem_idx': i,
+                            'problem_idx': get_problem_log_idx(problem, i),
+                            'global_problem_idx': get_problem_log_idx(problem, i),
+                            'role': 'elicit',
+                            'stage': 'elicit',
+                        }
+                        for i, problem in enumerate(problems)
+                    ],
                     source="elicit",
                     iteration=iteration, sql_timeout=self.sql_timeout,
                     num_workers=self.num_workers, exec_logger=self.critic_logger,
@@ -596,7 +652,11 @@ class CoEvolve:
                         continue
 
                     # Early stop check
-                    should_skip, skip_reason = self.early_stop_policy.should_stop_problem(pool, K)
+                    should_skip, skip_reason = self.early_stop_policy.should_stop_problem(
+                        pool,
+                        K,
+                        require_confidence=not self.cluster_no_score,
+                    )
                     if should_skip:
                         problem.early_stop = True
                         problem.early_stop_reason = skip_reason
@@ -611,16 +671,17 @@ class CoEvolve:
 
                     if self.use_cluster_mode:
                         from memory.score import get_top_clusters
+                        from memory.score import execution_cluster_key
                         from collections import Counter
                         cluster_reps = get_top_clusters(pool.candidates, top_m=M)
                         if not cluster_reps:
                             continue
                         hash_counts = Counter(
-                            c.exec_info.get('result_hash')
+                            execution_cluster_key(c)
                             for c in pool.candidates
-                            if c.valid and c.exec_info.get('result_hash')
+                            if execution_cluster_key(c) is not None
                         )
-                        cluster_sizes = [hash_counts.get(r.exec_info.get('result_hash'), 1) for r in cluster_reps]
+                        cluster_sizes = [hash_counts.get(execution_cluster_key(r), 1) for r in cluster_reps]
                         problem._cluster_reps = cluster_reps
                         problem._cluster_sizes = cluster_sizes
                         problem._prob_idx = prob_idx
@@ -633,7 +694,10 @@ class CoEvolve:
                         for group_idx, selected_cands in enumerate(groups):
                             if not selected_cands:
                                 continue
-                            schema = problem.schema
+                            schema = _truncate_config_text(
+                                problem.schema,
+                                self.cluster_aggregation_max_schema_chars,
+                            )
                             question = problem.question
                             hint = problem.hint
 
@@ -647,6 +711,9 @@ class CoEvolve:
 ```
 **Execution:** {exec_status}
 """
+                                score_status = generator.format_candidate_score_status(cand)
+                                if score_status:
+                                    candidates_section += f"**Score:** {score_status}\n"
                                 if cand.issues:
                                     candidates_section += f"**Issue:** {cand.issues}\n"
                                 candidates_section += "\n"
@@ -678,7 +745,7 @@ class CoEvolve:
 
                     cl_problems, cl_reps_list, cl_sizes_list = [], [], []
                     for problem in problems:
-                        if problem.early_stop or not problem.pool or problem.pool.valid_size == 0:
+                        if problem.early_stop or not problem.pool or problem.pool.size == 0:
                             continue
                         reps, sizes = get_all_clusters(problem.pool.candidates)
                         if reps:
@@ -707,7 +774,7 @@ class CoEvolve:
                                 render_prompt_fn=self.render_prompt,
                                 critic_llm=self.critic_llm,
                                 temperature=self.verifier_temperature,
-                                max_tokens=512,
+                                max_tokens=self.cluster_critic_max_tokens,
                                 logger=self.logger,
                                 time_logger=self.time_logger,
                                 iteration=iteration,
@@ -715,6 +782,9 @@ class CoEvolve:
                         for problem, ranked_reps, orig_reps, orig_sizes in zip(
                             cl_problems, ranked_reps_list, cl_reps_list, cl_sizes_list
                         ):
+                            problem.top_k_candidates = ranked_reps[:K]
+                            problem.selected_candidates = [ranked_reps[0]] if ranked_reps else []
+                            problem._cluster_ranked_iter = iteration
                             top_m = ranked_reps[:M]
                             size_map = {id(r): s for r, s in zip(orig_reps, orig_sizes)}
                             top_sizes = [size_map.get(id(r), 1) for r in top_m]
@@ -725,12 +795,21 @@ class CoEvolve:
                             clusters_section = ""
                             for cluster_idx, (rep, size) in enumerate(zip(top_m, top_sizes), 1):
                                 exec_status = generator.format_exec_status(rep.exec_info)
+                                sql_block = generator.format_sql_variants(
+                                    generator.get_cluster_sql_variants(
+                                        rep,
+                                        max_variants=self.cluster_aggregation_max_sql_variants,
+                                    ),
+                                    max_variants=self.cluster_aggregation_max_sql_variants,
+                                )
+                                score_status = generator.format_candidate_score_status(rep)
+                                score_line = f"**Score:** {score_status}\n" if score_status else ""
+                                issue_line = f"**Issue:** {rep.issues}\n" if getattr(rep, 'issues', None) else ""
                                 clusters_section += f"""### Cluster {cluster_idx} (size={size})
-**SQL:**
-```sql
-{rep.sql}
-```
+{sql_block}
 **Execution:** {exec_status}
+{score_line}
+{issue_line}
 
 """
 
@@ -757,10 +836,18 @@ class CoEvolve:
                     return problems
 
                 from base.llm_exec import execute_with_generation_config
-                mut_prob_indices = [m['prob_idx'] for m in metadata]
+                mut_prob_indices = [
+                    get_problem_log_idx(problems[m['prob_idx']], m['prob_idx'])
+                    for m in metadata
+                ]
                 n_per_prompt = K if self.use_cluster_mode else 1
                 outputs = execute_with_generation_config(
-                    self.llm, prompts, n=n_per_prompt, temperature=temperature, max_tokens=max_tokens,
+                    self.llm, prompts, n=n_per_prompt, temperature=temperature,
+                    max_tokens=(
+                        min(max_tokens, self.cluster_aggregation_max_tokens)
+                        if self.use_cluster_mode and self.cluster_aggregation_max_tokens > 0
+                        else max_tokens
+                    ),
                     time_logger=self.time_logger, phase='llm_mutation',
                     extra_metadata={'iteration': iteration, 'M': n_per_prompt, 'stage': 'mutation'},
                     llm_logger=self.llm_logger, llm_phase="aggregate", iteration=iteration,
@@ -778,11 +865,18 @@ class CoEvolve:
                     exec_logger=self.critic_logger,
                 )
 
+                if self.use_cluster_mode and self.cluster_no_score and iteration < T - 1:
+                    self._rank_cluster_no_score_checkpoint(problems, K, iteration)
+
         # ===== Critic Phase =====
         if self.use_verifier:
             if self.cluster_no_score:
-                # Cluster mode: no per-round scoring — critic_clusters runs only at finalize
-                self.logger.info(f"[Skip] Critic: cluster-no-score mode, scoring deferred to cluster elimination")
+                # Cluster mode: no per-round numeric scoring. Cluster
+                # ranking/elimination happens in mutation/finalize.
+                self.logger.info(
+                    "[Skip] Critic: cluster-no-score mode, numeric scoring disabled; "
+                    "using cluster ranking/elimination"
+                )
             else:
                 self.logger.step(f"[LLM] Critic: Scoring candidates...")
                 self.time_logger.start('critic')
@@ -795,6 +889,8 @@ class CoEvolve:
                     gamma=self.gamma,
                     consistency_weight=self.consistency_weight,
                     tau=self.tau,
+                    consistency_bonus_cap=self.consistency_bonus_cap,
+                    consistency_bonus_require_tau_recipient=self.consistency_bonus_require_tau_recipient,
                     logger=self.logger,
                     time_logger=self.time_logger,
                     critic_logger=self.critic_logger,
@@ -803,6 +899,7 @@ class CoEvolve:
                     use_gold_answer_for_teacher=self.use_gold_answer_for_teacher,
                     use_group_critic=self.use_group_critic,
                     group_critic_prompt_name=self.group_critic_prompt,
+                    critic_output_checklist=self.critic_output_checklist,
                     use_cluster_mode=self.use_cluster_mode,
                     pairwise_reward_llm=self.pairwise_reward_llm,
                     pairwise_reward_temperature=self.pairwise_reward_temperature,
@@ -843,7 +940,7 @@ class CoEvolve:
                     render_prompt_fn=self.render_prompt,
                     critic_llm=self.critic_llm,
                     temperature=self.verifier_temperature,
-                    max_tokens=1024,
+                    max_tokens=self.experience_router_max_tokens,
                     iteration=iteration,
                     logger=self.logger,
                 )
@@ -857,13 +954,20 @@ class CoEvolve:
 
         # ===== Update Pool State =====
         for problem in problems:
+            problem.use_cluster_mode = self.use_cluster_mode
+            problem.cluster_no_score = self.cluster_no_score
             if problem.early_stop:
                 continue
             pool = problem.pool
             if pool.early_stopped:
                 continue
             pool.current_iter = max(pool.current_iter, iteration)
-            problem.top_k_candidates = pool.get_top_k(K)
+            if not (
+                self.use_cluster_mode
+                and getattr(problem, '_cluster_ranked_iter', None) == iteration
+                and problem.top_k_candidates
+            ):
+                problem.top_k_candidates = pool.get_top_k(K)
             problem.n_valid = pool.valid_size
 
         # ===== Summary =====
@@ -919,7 +1023,7 @@ class CoEvolve:
                         render_prompt_fn=self.render_prompt,
                         critic_llm=self.critic_llm,
                         temperature=self.verifier_temperature,
-                        max_tokens=512,
+                        max_tokens=self.cluster_critic_max_tokens,
                         logger=self.logger,
                         time_logger=self.time_logger,
                         iteration=iteration,
@@ -945,6 +1049,42 @@ class CoEvolve:
             self.critic_logger.export_candidates_for_iteration(problems, iteration, M)
 
         return problems
+
+    def _rank_cluster_no_score_checkpoint(self, problems, K: int, iteration: int) -> None:
+        """Rank current clusters for non-final cluster-no-score checkpoints."""
+        from memory.score import get_all_clusters
+        from base.critic import critic_clusters
+
+        cl_problems, reps_list, sizes_list = [], [], []
+        for problem in problems:
+            if problem.early_stop or not problem.pool or problem.pool.size == 0:
+                continue
+            reps, sizes = get_all_clusters(problem.pool.candidates)
+            if not reps:
+                continue
+            cl_problems.append(problem)
+            reps_list.append(reps)
+            sizes_list.append(sizes)
+
+        if not cl_problems:
+            return
+
+        ranked_reps_list = critic_clusters(
+            problems=cl_problems,
+            cluster_reps_list=reps_list,
+            cluster_sizes_list=sizes_list,
+            render_prompt_fn=self.render_prompt,
+            critic_llm=self.critic_llm,
+            temperature=self.verifier_temperature,
+            max_tokens=self.cluster_critic_max_tokens,
+            logger=self.logger,
+            time_logger=self.time_logger,
+            iteration=iteration,
+        )
+        for problem, ranked_reps in zip(cl_problems, ranked_reps_list):
+            problem.top_k_candidates = ranked_reps[:K]
+            problem.selected_candidates = [ranked_reps[0]] if ranked_reps else []
+            problem._cluster_ranked_iter = iteration
 
     def _log_summary(self, problems, iteration: int):
         """Log iteration summary with utility scores and optional experience stats."""
@@ -998,6 +1138,7 @@ class CoEvolve:
         self.logger.info(f"  Model: {self.model_name}")
         self.logger.info(f"  K={K}, M={M}, T={T}, num_payloads={K}")
         self.logger.info(f"  Temperature: {temperature}")
+        self.logger.info(f"  Top-p: {os.getenv('TTS2_TOP_P') or os.getenv('TTS2_GENERATION_TOP_P') or 1.0}")
         self.logger.info(f"  Dual model: {self.use_dual_model}")
         if self.use_dual_model:
             self.logger.info(f"  Critic model: {self.critic_model_name}")
@@ -1008,6 +1149,15 @@ class CoEvolve:
         self.logger.info(f"  Consistency threshold: {self.consistency_threshold}")
         self.logger.info(f"  Force evolve: {self.force_evolve}")
         self.logger.info(f"  Group critic prompt: {self.group_critic_prompt}")
+        self.logger.info(f"  Critic output checklist: {self.critic_output_checklist}")
+        if self.use_cluster_mode:
+            self.logger.info(
+                "  Cluster aggregation caps: "
+                f"critic_max_tokens={self.cluster_critic_max_tokens}, "
+                f"max_sql_variants={self.cluster_aggregation_max_sql_variants}, "
+                f"max_schema_chars={self.cluster_aggregation_max_schema_chars}, "
+                f"max_tokens={self.cluster_aggregation_max_tokens}"
+            )
         if self.use_experience:
             self.logger.info(f"  --- Experience ---")
             self.logger.info(f"  Experience top-k: {self.experience_top_k}")
@@ -1015,6 +1165,7 @@ class CoEvolve:
         self.logger.info(f"  Gamma: {self.gamma}")
         self.logger.info(f"  Consistency weight (λ_cons): {self.consistency_weight}")
         self.logger.info(f"  Tau: {self.tau}")
+        self.logger.info(f"  Early stop tau: {self.early_stop_tau}")
         self.logger.info(f"  Pairwise reward: {self.pairwise_reward_enabled}")
         if self.pairwise_reward_enabled:
             self.logger.info(f"  Reward model: {self.pairwise_reward_model}")
@@ -1026,5 +1177,6 @@ class CoEvolve:
             )
             self.logger.info(f"  Reward model temp/max_tokens: {self.pairwise_reward_temperature}/{self.pairwise_reward_max_tokens}")
         self.logger.info(f"  --- Early Stop ---")
+        self.logger.info(f"  Min rounds: {self.min_rounds}")
         self.logger.info(f"  Min active ratio: {self.min_active_ratio}")
         self.logger.info(f"  Debug: {self.debug}")

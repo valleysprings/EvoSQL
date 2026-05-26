@@ -42,7 +42,7 @@ class EarlyStopPolicy:
     consistency_ratio: float = 0.9    # Most common result_hash ratio threshold
     valid_ratio_threshold: float = 0.9
     tau: float = 5.0
-    min_rounds: int = 2               # Minimum rounds before early stop kicks in
+    min_rounds: int = 0               # Minimum rounds before early stop kicks in
 
     # Global: active ratio
     global_active_ratio: float = 0.1  # < 10% active → terminate
@@ -67,28 +67,32 @@ class EarlyStopPolicy:
         self,
         pool,  # Pool
         K: int,
+        require_confidence: bool = True,
     ) -> Tuple[bool, str]:
         """
         Check if a problem should stop evolution based on top-k consistency.
 
         Uses the current top-k utility-ranked candidates. Early stop requires:
         1. enough valid candidates in top-k
-        2. enough high-confidence candidates in top-k
-        3. high-confidence candidates to agree on execution result
+        2. enough high-confidence candidates in top-k (when scoring is enabled)
+        3. selected candidates to agree on execution result
 
-        Only triggers after min_rounds iterations (so candidates have been
-        mutated at least once).
+        Only triggers after min_rounds completed iterations. Iterations are
+        zero-indexed, so pool.current_iter=0 means one completed elicit round.
 
         Args:
             pool: Pool with candidates
             K: Target number of candidates per round
+            require_confidence: require critic confidence >= tau. In no-score
+                cluster modes, set False to use only execution consistency.
 
         Returns:
             (should_stop, reason)
         """
-        # Need at least min_rounds of evolution
-        if pool.current_iter < self.min_rounds:
-            return False, f"iter={pool.current_iter} < min_rounds={self.min_rounds}"
+        # Need at least min_rounds completed rounds. current_iter is zero-indexed.
+        completed_rounds = pool.current_iter + 1
+        if completed_rounds < self.min_rounds:
+            return False, f"completed_rounds={completed_rounds} < min_rounds={self.min_rounds}"
 
         top_k = pool.get_top_k(K, t=pool.current_iter, valid_only=False)
         if not top_k:
@@ -99,22 +103,32 @@ class EarlyStopPolicy:
         if valid_ratio < self.valid_ratio_threshold:
             return False, f"valid_ratio={valid_ratio:.1%} < {self.valid_ratio_threshold:.1%}"
 
-        high_conf_candidates = [
-            c for c in valid_candidates
-            if c.confidence >= self.tau and c.exec_info.get('result_hash') is not None
-        ]
-        if not high_conf_candidates:
-            return False, f"no_high_conf_valid_candidates(tau={self.tau})"
+        if require_confidence:
+            consistency_candidates = [
+                c for c in valid_candidates
+                if c.confidence >= self.tau and c.exec_info.get('result_hash') is not None
+            ]
+            if not consistency_candidates:
+                return False, f"no_high_conf_valid_candidates(tau={self.tau})"
+        else:
+            consistency_candidates = [
+                c for c in valid_candidates
+                if c.exec_info.get('result_hash') is not None
+            ]
+            if not consistency_candidates:
+                return False, "no_valid_result_hash_candidates"
 
-        result_hashes = [c.exec_info.get('result_hash') for c in high_conf_candidates]
+        result_hashes = [c.exec_info.get('result_hash') for c in consistency_candidates]
         counter = Counter(result_hashes)
         _most_common_hash, consistent_count = counter.most_common(1)[0]
-        ratio = consistent_count / len(high_conf_candidates)
+        ratio = consistent_count / len(consistency_candidates)
 
         if ratio >= self.consistency_ratio:
+            count_label = "high_conf" if require_confidence else "valid"
             return True, (
                 f"valid_ratio={valid_ratio:.1%}, "
-                f"consistency={ratio:.1%} (count={consistent_count}/{len(high_conf_candidates)})"
+                f"consistency={ratio:.1%} "
+                f"({count_label}_count={consistent_count}/{len(consistency_candidates)})"
             )
 
         return False, f"consistency={ratio:.1%} < {self.consistency_ratio:.1%}"

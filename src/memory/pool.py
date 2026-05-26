@@ -73,6 +73,8 @@ class Pool:
     early_stopped: bool = field(default=False)
     early_stop_iter: Optional[int] = field(default=None)  # Iteration when early stopped
     early_stop_reason: Optional[str] = field(default=None)  # Reason for early stop
+    topk_tiebreak: str = field(default="newer")
+    new_candidate_utility_margin: float = field(default=0.0)
 
     # =========================================================================
     # Private Helper Methods
@@ -367,6 +369,7 @@ class Pool:
         k: int,
         t: Optional[int] = None,
         valid_only: bool = True,
+        deduplicate_results: bool = True,
     ) -> List[Dict]:
         """
         Get top-K candidates sorted by utility.
@@ -378,6 +381,10 @@ class Pool:
             k: Number of candidates to return
             t: Optional timestamp cutoff (None = use current_iter)
             valid_only: Only consider valid candidates
+            deduplicate_results: Prefer one candidate per execution result/SQL
+                before filling remaining slots with duplicates. This keeps greedy
+                unchanged while preventing pass@K from collapsing to repeated
+                variants of the same answer.
 
         Returns:
             Top-K candidates sorted by utility (descending)
@@ -390,8 +397,64 @@ class Pool:
         if not base:
             return []
 
-        base.sort(key=lambda c: (c.utility, c.created_iter), reverse=True)
-        return base[:k]
+        if deduplicate_results:
+            from memory.score import latest_sql_representatives
+            base = latest_sql_representatives(base, self._normalize_sql)
+
+        def ranking_utility(c):
+            utility = float(getattr(c, 'utility', 0.0) or 0.0)
+            margin = float(getattr(self, 'new_candidate_utility_margin', 0.0) or 0.0)
+            if margin > 0 and int(getattr(c, 'created_iter', 0) or 0) > 0:
+                utility -= margin
+            return utility
+
+        topk_tiebreak = getattr(self, 'topk_tiebreak', 'newer')
+        if topk_tiebreak == 'shorter':
+            def sql_length(c):
+                sql = (getattr(c, 'sql', '') or '').strip()
+                return len(sql)
+
+            base.sort(
+                key=lambda c: (
+                    ranking_utility(c),
+                    -sql_length(c),
+                    -int(getattr(c, 'created_iter', 0) or 0),
+                ),
+                reverse=True,
+            )
+        elif topk_tiebreak == 'older':
+            base.sort(key=lambda c: (ranking_utility(c), -int(getattr(c, 'created_iter', 0) or 0)), reverse=True)
+        else:
+            base.sort(key=lambda c: (ranking_utility(c), int(getattr(c, 'created_iter', 0) or 0)), reverse=True)
+
+        if not deduplicate_results or k <= 1:
+            return base[:k]
+
+        selected = []
+        seen_keys = set()
+        duplicate_backfill = []
+
+        for cand in base:
+            exec_info = getattr(cand, 'exec_info', None) or {}
+            result_hash = exec_info.get('result_hash')
+            sql = (getattr(cand, 'sql', '') or '').strip()
+            key = ('result_hash', result_hash) if result_hash is not None else ('sql', sql)
+
+            if key in seen_keys:
+                duplicate_backfill.append(cand)
+                continue
+
+            seen_keys.add(key)
+            selected.append(cand)
+            if len(selected) >= k:
+                return selected
+
+        for cand in duplicate_backfill:
+            selected.append(cand)
+            if len(selected) >= k:
+                break
+
+        return selected
 
 
     # =========================================================================
@@ -404,12 +467,19 @@ class Pool:
         gamma: float = 0.9,
         consistency_weight: float = 1.0,
         tau: float = 5.0,
+        consistency_bonus_cap: Optional[float] = None,
+        consistency_bonus_require_tau_recipient: bool = False,
+        current_iter: Optional[int] = None,
     ):
         """Update confidence scores. Delegates to candidate_score module."""
+        if current_iter is not None:
+            self.current_iter = max(self.current_iter, current_iter)
         update_candidate_scores(
             self.candidates, scored_candidates, self.current_iter,
             self._normalize_sql, gamma, consistency_weight,
             tau=tau,
+            consistency_bonus_cap=consistency_bonus_cap,
+            consistency_bonus_require_tau_recipient=consistency_bonus_require_tau_recipient,
         )
 
     def mark_early_stop(self, iteration: int, reason: str = None):
@@ -507,15 +577,19 @@ class Pool:
         """Save all problems' candidates to a single JSONL file."""
         os.makedirs(os.path.dirname(output_file), exist_ok=True)
 
+        n_problems = 0
+        n_candidates = 0
         with open(output_file, 'w', encoding='utf-8') as f:
             for prob_idx, problem in enumerate(problems):
                 pool = problem.pool
                 if pool is None:
                     continue
 
+                n_problems += 1
+                problem_idx = pool.problem_meta.get('global_problem_idx', prob_idx)
                 for cand_idx, cand in enumerate(pool.candidates):
                     entry = {
-                        'problem_idx': prob_idx,
+                        'problem_idx': problem_idx,
                         'cand_idx': cand_idx,
                         'question': pool.problem_meta.get('question', ''),
                         'hint': pool.problem_meta.get('hint', ''),
@@ -544,6 +618,9 @@ class Pool:
                         'early_stop_iter': pool.early_stop_iter,
                     }
                     f.write(json.dumps(entry, ensure_ascii=False, indent=None) + '\n')
+                    n_candidates += 1
+
+        return {'problems': n_problems, 'candidates': n_candidates}
 
     # =========================================================================
     # Batch Operations (for run.py)

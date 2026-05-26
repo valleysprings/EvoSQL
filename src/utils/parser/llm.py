@@ -11,12 +11,17 @@ import re
 import json as json_module
 from typing import Dict, Any, Optional, List
 
-from utils.parser.args import get_nested, load_yaml_config
+from utils.parser.args import get_nested, load_yaml_config, require_config_float
+
+MUTATION_TARGETS = [
+    "SELECT", "FROM", "JOIN", "WHERE", "GROUP_BY", "HAVING",
+    "ORDER_BY", "LIMIT", "AGGREGATION", "DISTINCT", "SUBQUERY", "GENERAL",
+]
 
 
 def _get_parse_failure_score() -> float:
     """Read parse-failure score from evolve_config.yaml."""
-    return float(get_nested(load_yaml_config(), 'critic', 'parse_failure_score', default=-100.0))
+    return require_config_float(load_yaml_config(), 'critic', 'parse_failure_score')
 
 
 # =============================================================================
@@ -45,8 +50,8 @@ def extract_sql_from_response(response: str) -> str:
     if matches:
         return matches[-1].strip()
 
-    # Also try generic code block with SELECT
-    pattern = r"```\s*(SELECT\s+.*?)\s*```"
+    # Also try generic code block with SQL content.
+    pattern = r"```\s*((?:SELECT|WITH)\b.*?)\s*```"
     matches = re.findall(pattern, response, re.DOTALL | re.IGNORECASE)
     if matches:
         return matches[-1].strip()
@@ -75,8 +80,24 @@ def extract_sql_from_response_fallback(response: str) -> str:
         sql = matches[-1].strip()
         sql = re.sub(r"```sql\s*", "", sql, flags=re.IGNORECASE)
         sql = re.sub(r"\s*```", "", sql)
-        if re.search(r'\bSELECT\b.*\bFROM\b', sql, re.IGNORECASE | re.DOTALL):
+        if re.search(r'\b(?:SELECT|WITH)\b.*\bFROM\b', sql, re.IGNORECASE | re.DOTALL):
             return sql.strip()
+
+    # Raw CTE statement. Handle this before raw SELECT so we do not start
+    # inside the CTE body and drop the leading WITH clause.
+    pattern = r"\bWITH(?:\s+RECURSIVE)?\b[\s\S]+?(?:;|$)"
+    matches = []
+    for match in re.finditer(pattern, response, re.IGNORECASE):
+        sql = match.group(0).strip()
+        if sql.endswith(';'):
+            sql = sql[:-1].rstrip()
+        if (
+            re.search(r'\bAS\s*\(', sql, re.IGNORECASE)
+            and re.search(r'\bSELECT\b[\s\S]+\bFROM\b', sql, re.IGNORECASE)
+        ):
+            matches.append(sql)
+    if matches:
+        return matches[-1]
 
     # Raw SELECT statement
     pattern = r"(SELECT\s+(?:DISTINCT\s+)?(?:\*|[\w\s,`'\[\]().*]+)\s+FROM\s+.+?)(?:;|$)"
@@ -101,65 +122,18 @@ def extract_sql_from_response_fallback(response: str) -> str:
 # VERIFIER RESPONSE PARSING
 # =============================================================================
 
-def _try_parse_json_format(response: str) -> Optional[Dict[str, Any]]:
-    """
-    Try to parse JSON format output from trained critic model.
+def _iter_json_objects(response: str) -> List[Dict[str, Any]]:
+    """Return valid JSON objects found in code fences or raw text, in order."""
+    objects: List[Dict[str, Any]] = []
 
-    Expected JSON format:
-    {
-        "scores": {"alignment": 10, "schema": 10, "logic": 4, "completeness": 6, "confidence": 4},
-        "target": "WHERE",
-        "reasoning": "..."
-    }
-
-    Returns:
-        Parsed result dict if successful, None otherwise
-    """
-    # Try to find JSON in response - handle nested objects
-    # Pattern 1: JSON in code block
-    code_block_match = re.search(r'```(?:json)?\s*(\{[\s\S]*?\})\s*```', response)
-    if code_block_match:
+    for match in re.finditer(r'```(?:json)?\s*([\s\S]*?)\s*```', response):
+        payload = match.group(1).strip()
+        if not payload.startswith('{'):
+            continue
         try:
-            data = json_module.loads(code_block_match.group(1))
-            result = _parse_json_data(data)
-            if result:
-                return result
-        except (json_module.JSONDecodeError, ValueError, TypeError):
-            pass
-
-    # Pattern 2: Find JSON object with nested braces
-    # Look for { ... "scores": { ... } ... } or { ... "target": ... }
-    brace_count = 0
-    start_idx = -1
-    for i, char in enumerate(response):
-        if char == '{':
-            if brace_count == 0:
-                start_idx = i
-            brace_count += 1
-        elif char == '}':
-            brace_count -= 1
-            if brace_count == 0 and start_idx >= 0:
-                json_str = response[start_idx:i+1]
-                try:
-                    data = json_module.loads(json_str)
-                    result = _parse_json_data(data)
-                    if result:
-                        return result
-                except (json_module.JSONDecodeError, ValueError, TypeError):
-                    pass
-                start_idx = -1
-
-    return None
-
-
-def _extract_json_object(response: str) -> Optional[Dict[str, Any]]:
-    """Extract first valid JSON object from response."""
-    code_block_match = re.search(r'```(?:json)?\s*(\{[\s\S]*?\})\s*```', response)
-    if code_block_match:
-        try:
-            data = json_module.loads(code_block_match.group(1))
+            data = json_module.loads(payload)
             if isinstance(data, dict):
-                return data
+                objects.append(data)
         except (json_module.JSONDecodeError, ValueError, TypeError):
             pass
 
@@ -177,11 +151,43 @@ def _extract_json_object(response: str) -> Optional[Dict[str, Any]]:
                 try:
                     data = json_module.loads(json_str)
                     if isinstance(data, dict):
-                        return data
+                        objects.append(data)
                 except (json_module.JSONDecodeError, ValueError, TypeError):
                     pass
                 start_idx = -1
+
+    return objects
+
+
+def _try_parse_json_format(response: str) -> Optional[Dict[str, Any]]:
+    """
+    Try to parse JSON format output from trained critic model.
+
+    Expected JSON format:
+    {
+        "scores": {"alignment": 10, "schema": 10, "logic": 4, "completeness": 6, "confidence": 4},
+        "target": "WHERE",
+        "reasoning": "..."
+    }
+
+    Returns:
+        Parsed result dict if successful, None otherwise
+    """
+    for data in _iter_json_objects(response):
+        result = _parse_json_data(data)
+        if result:
+            return result
+
     return None
+
+
+def _extract_json_object(response: str) -> Optional[Dict[str, Any]]:
+    """Extract the group critic JSON object from response."""
+    objects = _iter_json_objects(response)
+    for data in objects:
+        if isinstance(data.get("evaluations"), list):
+            return data
+    return objects[0] if objects else None
 
 
 def _parse_json_data(data: Dict) -> Optional[Dict[str, Any]]:
@@ -316,6 +322,7 @@ def _parse_json_data(data: Dict) -> Optional[Dict[str, Any]]:
 
     result['root_causes'] = _normalize_root_causes(data.get('root_causes'))
     result['requirement_checklist'] = _normalize_requirement_checklist(data.get('requirement_checklist'))
+
     result['matches_reference_semantics'] = _normalize_bool(data.get('matches_reference_semantics'))
     result['used_reference_signal'] = _normalize_bool(data.get('used_reference_signal'))
 
@@ -597,14 +604,20 @@ def _validate_verifications(verifications: List[Dict]) -> List[Dict[str, Any]]:
 # UTILITY FUNCTIONS
 # =============================================================================
 
-def _format_exec_result_preview(result: Any, max_rows: int = 3, max_chars: int = 500) -> str:
+def _format_exec_result_preview(result: Any, max_rows: int = 6, max_chars: int = 1200) -> str:
     """Format a compact execution-result preview for critic prompts."""
     if result is None:
         return ""
 
     preview = result
     if isinstance(result, list) and len(result) > max_rows:
-        preview = result[:max_rows]
+        head_count = max_rows // 2
+        tail_count = max_rows - head_count
+        preview = {
+            "head": result[:head_count],
+            "tail": result[-tail_count:],
+            "omitted_rows": len(result) - max_rows,
+        }
 
     try:
         text = json_module.dumps(preview, ensure_ascii=False)
@@ -612,12 +625,47 @@ def _format_exec_result_preview(result: Any, max_rows: int = 3, max_chars: int =
         text = str(preview)
 
     if isinstance(result, list) and len(result) > max_rows:
-        text = f"{text} ... ({len(result)} rows total)"
+        text = f"{text} ({len(result)} rows total)"
 
     if len(text) > max_chars:
         text = text[:max_chars].rstrip() + "..."
 
     return text
+
+
+def _flatten_exec_result_values(result: Any) -> list:
+    """Return scalar values from common SQL result shapes."""
+    if result is None:
+        return []
+    if isinstance(result, list):
+        values = []
+        for row in result:
+            if isinstance(row, (list, tuple)):
+                values.extend(row)
+            else:
+                values.append(row)
+        return values
+    if isinstance(result, tuple):
+        values = []
+        for row in result:
+            if isinstance(row, (list, tuple)):
+                values.extend(row)
+            else:
+                values.append(row)
+        return values
+    return [result]
+
+
+def _exec_result_quality_flags(result: Any) -> list:
+    values = _flatten_exec_result_values(result)
+    if not values:
+        return []
+    null_count = sum(1 for value in values if value is None)
+    if null_count == len(values):
+        return ["all_null_values"]
+    if null_count:
+        return ["contains_null_values"]
+    return []
 
 
 def get_exec_status_string(exec_info: Dict[str, Any], include_preview: bool = False) -> str:
@@ -640,6 +688,9 @@ def get_exec_status_string(exec_info: Dict[str, Any], include_preview: bool = Fa
     if exec_info.get('syntax_valid', False):
         if exec_info.get('has_result', False):
             status = f"valid_nonempty; num_rows={exec_info.get('num_rows', 0)}"
+            quality_flags = _exec_result_quality_flags(exec_info.get('result'))
+            if quality_flags:
+                status = f"{status}; result_quality={','.join(quality_flags)}"
             if include_preview:
                 preview = _format_exec_result_preview(exec_info.get('result'))
                 if preview:

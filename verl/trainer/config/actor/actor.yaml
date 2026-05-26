@@ -113,6 +113,9 @@ self_distillation:
   # Whether to not reprompt on self-success
   dont_reprompt_on_self_success: True
 
+  # If true, train SDPO only on parsed target spans instead of the full response
+  use_span_target_mask: False
+
   # Whether to remove <think>...</think> tags from successful demonstrations before reprompting
   remove_thinking_from_demonstration: True
 

@@ -16,6 +16,17 @@ from utils.parser.llm import extract_sql_from_response
 from utils.eval.sql_execution import execute_sql_check, execute_candidates_batch
 
 
+def get_problem_log_idx(problem: Any, fallback_idx: int) -> int:
+    """Return the stable dataset-level problem index for logs."""
+    pool = getattr(problem, 'pool', None)
+    meta = getattr(pool, 'problem_meta', {}) if pool is not None else {}
+    value = meta.get('global_problem_idx', getattr(problem, 'global_problem_idx', fallback_idx))
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return fallback_idx
+
+
 def _merge_candidate_llm_metadata(
     request_output: Any,
     completion_output: Any,
@@ -91,6 +102,11 @@ def execute_to_pool(
     grouped = defaultdict(list)
 
     if metadata is not None:
+        if len(responses_or_outputs) != len(metadata):
+            raise ValueError(
+                "execute_to_pool metadata/output length mismatch: "
+                f"{len(metadata)} metadata entries for {len(responses_or_outputs)} outputs"
+            )
         # Prompt-indexed outputs with per-prompt metadata
         for prompt_idx, (output, meta) in enumerate(zip(responses_or_outputs, metadata)):
             prob_idx = meta['prob_idx']
@@ -196,12 +212,18 @@ def execute_to_pool(
     for prob_idx in problem_indices:
         items = grouped[prob_idx]
         problem = problems[prob_idx]
+        log_problem_idx = get_problem_log_idx(problem, prob_idx)
         db_path = problem.db_path
         pool = problem.pool
         batch_results = exec_results_by_problem.get(prob_idx)
 
         round_candidates = []
         for item_idx, (raw_text, target, llm_metadata) in enumerate(items):
+            llm_metadata = dict(llm_metadata or {})
+            llm_metadata.setdefault('local_problem_idx', prob_idx)
+            llm_metadata['problem_idx'] = log_problem_idx
+            llm_metadata['global_problem_idx'] = log_problem_idx
+
             if batch_results is not None:
                 exec_info = batch_results[item_idx]
                 sql = exec_info.get('sql') or extract_sql_from_response(raw_text)
@@ -225,7 +247,7 @@ def execute_to_pool(
 
             if exec_logger:
                 exec_logger.log_execution(
-                    problem_idx=prob_idx,
+                    problem_idx=log_problem_idx,
                     sql=sql,
                     exec_info=exec_info,
                     db_id=problem.db_id,
@@ -240,6 +262,9 @@ def execute_to_pool(
             candidates=round_candidates,
             source=source,
         )
+        problem.candidates = round_candidates
+        if hasattr(problem, 'candidate_history'):
+            problem.candidate_history.append(round_candidates)
         total_added += sum(1 for c in round_candidates if c.valid)
 
     return total_added

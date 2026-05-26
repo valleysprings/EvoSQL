@@ -20,7 +20,7 @@ class Candidate:
     Lifecycle:
     1. Generation: sql, raw_response, source, created_iter, created_at
     2. Execution: exec_info, valid, syntax_only_valid
-    3. Scoring/Verification: raw_score, confidence, verifier_scores, issues, reasoning
+    3. Scoring/Verification: raw_score, confidence, verifier_scores, issues, reasoning, updated_iter
     """
     # =========================================================================
     # Basic Information (set during generation)
@@ -78,7 +78,8 @@ class Candidate:
     # =========================================================================
     # Timestamp & Provenance
     # =========================================================================
-    created_iter: int = 0                   # Iteration when first generated (used in temporal decay Eq.7)
+    created_iter: int = 0                   # Iteration when first generated (visibility/provenance)
+    updated_iter: int = 0                   # Iteration when score was most recently refreshed
     created_at: str = ""                    # ISO timestamp when created
     llm_metadata: Dict[str, Any] = field(default_factory=dict)  # Prompt/response token stats and call metadata
 
@@ -118,6 +119,7 @@ class Candidate:
             'consistency_bonus': self.consistency_bonus,
             'score_count': self.score_count,
             'created_iter': self.created_iter,
+            'updated_iter': self.updated_iter,
             'created_at': self.created_at,
             'llm_metadata': self.llm_metadata,
             'selection_count': self.selection_count,
@@ -154,6 +156,7 @@ class Candidate:
             consistency_bonus=data.get('consistency_bonus', 0.0),
             score_count=data.get('score_count', 0),
             created_iter=data.get('created_iter', 0),
+            updated_iter=data.get('updated_iter', data.get('created_iter', 0)),
             created_at=data.get('created_at', ''),
             llm_metadata=data.get('llm_metadata', {}),
             selection_count=data.get('selection_count', 0),

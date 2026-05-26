@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import asyncio
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from functools import partial
 from typing import Any, Callable, Optional
 
@@ -43,12 +43,13 @@ async def single_compute_score(evaluation_func, completion, reference, task, tas
 
 
 async def parallel_compute_score_async(
-    evaluation_func, completions, references, tasks, extra_info=None, num_processes=64
+    evaluation_func, completions, references, tasks, extra_info=None, num_processes=64, executor_type="process"
 ):
     if extra_info is None:
         extra_info = [None] * len(tasks)
     scores = []
-    with ProcessPoolExecutor(max_workers=num_processes) as executor:
+    executor_cls = ThreadPoolExecutor if str(executor_type).lower() == "thread" else ProcessPoolExecutor
+    with executor_cls(max_workers=num_processes) as executor:
         # to prevent very occasional starvation caused by some anomalous programs ( like infinite loop ), the
         # exceptions in async programs will instantly halt the evaluation, and all summoned processes will be killed.
         try:
@@ -63,18 +64,20 @@ async def parallel_compute_score_async(
             raise
         finally:
             terminated_count = 0
-            for pid, proc in executor._processes.items():
-                try:
-                    p = psutil.Process(pid)
-                    p.terminate()
+            if isinstance(executor, ProcessPoolExecutor):
+                processes = getattr(executor, "_processes", None) or {}
+                for pid, proc in processes.items():
                     try:
-                        p.wait(timeout=5)
-                    except psutil.TimeoutExpired:
-                        p.kill()
-                    terminated_count += 1
-                except Exception:
-                    pass
-            print(f"[Shutdown] {terminated_count} subprocess(es) terminated.")
+                        p = psutil.Process(pid)
+                        p.terminate()
+                        try:
+                            p.wait(timeout=5)
+                        except psutil.TimeoutExpired:
+                            p.kill()
+                        terminated_count += 1
+                    except Exception:
+                        pass
+                print(f"[Shutdown] {terminated_count} subprocess(es) terminated.")
 
     # Process results
     for result, completion, reference, task in zip(results, completions, references, tasks, strict=True):
@@ -88,12 +91,16 @@ async def parallel_compute_score_async(
     return scores
 
 
-def run_reward_scoring(evaluation_func, completions, references, tasks, extra_info=None, num_processes=64):
+def run_reward_scoring(
+    evaluation_func, completions, references, tasks, extra_info=None, num_processes=64, executor_type="process"
+):
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     try:
         return loop.run_until_complete(
-            parallel_compute_score_async(evaluation_func, completions, references, tasks, extra_info, num_processes)
+            parallel_compute_score_async(
+                evaluation_func, completions, references, tasks, extra_info, num_processes, executor_type
+            )
         )
     finally:
         loop.close()
@@ -111,11 +118,15 @@ class PrimeRewardManager(AbstractRewardManager):
         num_examine: int,
         compute_score: Optional[Callable] = None,
         reward_fn_key: str = "data_source",
+        num_processes: int = 64,
+        executor_type: str = "process",
     ) -> None:
         self.tokenizer = tokenizer
         self.num_examine = num_examine  # the number of batches of decoded responses to print to the console
         self.compute_score = compute_score or default_compute_score
         self.reward_fn_key = reward_fn_key
+        self.num_processes = int(num_processes)
+        self.executor_type = executor_type
 
     def verify(self, data):
         """
@@ -138,7 +149,8 @@ class PrimeRewardManager(AbstractRewardManager):
                 references=ground_truth,
                 tasks=data_sources,
                 extra_info=extra_info,
-                num_processes=64,
+                num_processes=self.num_processes,
+                executor_type=self.executor_type,
             )
         except asyncio.TimeoutError:
             print("[Timeout] Global reward scoring timed out. Setting all as 0.")

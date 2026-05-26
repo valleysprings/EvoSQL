@@ -335,7 +335,9 @@ def main() -> int:
         "pass_correct": pass_correct,
         "greedy_accuracy": greedy_correct / denom,
         "pass_accuracy": pass_correct / denom,
+        "pass_minus_greedy": pass_correct - greedy_correct,
         "miss_hit_count": len(cases),
+        "miss_hit_rate": len(cases) / denom,
         "first_correct_rank_histogram": dict(sorted(rank_hist.items())),
     }
     payload = {"summary": summary, "cases": cases}

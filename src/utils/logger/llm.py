@@ -236,6 +236,16 @@ class LLMLogger:
                     entry['sampling_params'] = sampling_params
                 if extra:
                     entry.update(extra)
+                for optional_key in (
+                    'stage',
+                    'M',
+                    'K',
+                    'metric_K',
+                    'group_critic',
+                    'retry',
+                    'status',
+                ):
+                    entry.setdefault(optional_key, None)
                 f.write(json.dumps(entry, ensure_ascii=False) + '\n')
 
     def log_summary(self):

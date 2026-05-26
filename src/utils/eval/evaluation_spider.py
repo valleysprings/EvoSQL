@@ -14,6 +14,7 @@ from utils.eval.sql_execution import (
     run_all_metrics,
     print_all_metrics,
     get_metrics_for_mode,
+    save_partial_pass_details,
     DEFAULT_NUM_WORKERS,
     DEFAULT_TIMEOUT,
 )
@@ -64,6 +65,7 @@ def load_spider_data(gold_file, pred_file, db_path, limit=None):
         pred_sqls_list: List of lists of predicted SQLs
         gold_sqls: List of gold SQLs
         db_ids: List of database IDs (for metadata)
+        questions: List of questions when present in prediction file
         exec_infos_list: List of lists of cached exec_infos (if available, else None)
     """
     # Load gold file (Spider format: "sql\tdb_id" per line)
@@ -108,6 +110,7 @@ def load_spider_data(gold_file, pred_file, db_path, limit=None):
         [format_sql(sql) for sql in res[pred_sql_key]]
         for res in pred_results
     ]
+    questions = [res.get("question", "") for res in pred_results]
 
     # Extract cached exec_infos if available (from checkpoint extraction)
     exec_infos_list = None
@@ -124,7 +127,7 @@ def load_spider_data(gold_file, pred_file, db_path, limit=None):
         else:
             exec_infos_list = None  # No valid cache
 
-    return db_files, pred_sqls_list, gold_sqls, db_ids, exec_infos_list
+    return db_files, pred_sqls_list, gold_sqls, db_ids, questions, exec_infos_list
 
 
 def save_error_details(results, gold_sqls, db_files, pred_sqls_list, pred_file, save_dir):
@@ -176,17 +179,30 @@ def save_summary(results, pred_file, save_dir, report_style="all"):
             [int(key.split('_')[-1]) for key in metrics if key.startswith('avg_at_')],
             reverse=True,
         )
+        all_ks = sorted(
+            [int(key.split('_')[-1]) for key in metrics if key.startswith('all_at_')],
+            reverse=True,
+        )
         pass_ks = sorted(
             [int(key.split('_')[-1]) for key in metrics if key.startswith('pass_at_')],
             reverse=True,
         )
+        single_turn_ks = sorted(k for k in metric_ks if k in avg_ks and k in all_ks and k in pass_ks)
 
         f.write(f"{title}\n")
         f.write("-" * 80 + "\n")
         if report_style == "single_turn":
-            for k in avg_ks:
-                key = f'avg_at_{k}'
-                f.write(f"Avg@{k}:              {metrics[key]:.4f} ({metrics[key]*100:.2f}%)\n")
+            for k in single_turn_ks:
+                avg_key = f'avg_at_{k}'
+                all_key = f'all_at_{k}'
+                maj_key = f'major_voting_{k}'
+                pass_key = f'pass_at_{k}'
+                f.write(
+                    f"K={k:<2d}: Avg@{k}={metrics[avg_key]:.4f} ({metrics[avg_key]*100:.2f}%)  "
+                    f"All@{k}={metrics[all_key]:.4f} ({metrics[all_key]*100:.2f}%)  "
+                    f"Maj@{k}={metrics[maj_key]:.4f} ({metrics[maj_key]*100:.2f}%)  "
+                    f"Pass@{k}={metrics[pass_key]:.4f} ({metrics[pass_key]*100:.2f}%)\n"
+                )
         else:
             f.write(f"Greedy Search:        {metrics['greedy']:.4f} ({metrics['greedy']*100:.2f}%)\n")
 
@@ -194,6 +210,11 @@ def save_summary(results, pred_file, save_dir, report_style="all"):
             f.write("\nAvg@k:\n")
             for k in avg_ks:
                 key = f'avg_at_{k}'
+                f.write(f"  k={k:2d}:  {metrics[key]:.4f} ({metrics[key]*100:.2f}%)\n")
+
+            f.write("\nAll@k:\n")
+            for k in all_ks:
+                key = f'all_at_{k}'
                 f.write(f"  k={k:2d}:  {metrics[key]:.4f} ({metrics[key]*100:.2f}%)\n")
 
             f.write("\nMajor Voting:\n")
@@ -233,7 +254,7 @@ def run_spider_eval(gold_file, pred_file, db_path, table, mode='all_metrics', sa
     Automatically uses cached execution results from checkpoints if available.
     """
     # Load data (now includes exec_infos_list if available)
-    db_files, pred_sqls_list, gold_sqls, db_ids, exec_infos_list = load_spider_data(
+    db_files, pred_sqls_list, gold_sqls, db_ids, questions, exec_infos_list = load_spider_data(
         gold_file, pred_file, db_path, limit
     )
 
@@ -277,6 +298,21 @@ def run_spider_eval(gold_file, pred_file, db_path, table, mode='all_metrics', sa
 
     # Save summary
     save_summary(results, pred_file, save_dir, report_style=report_style)
+    if report_style == "single_turn":
+        strict_metrics = get_metrics_for_mode(results, "strict")
+        detail_k = 16 if "pass_at_16" in strict_metrics else max(
+            [int(key.split("_")[-1]) for key in strict_metrics if key.startswith("pass_at_")],
+            default=sampling_num or 16,
+        )
+        save_partial_pass_details(
+            results,
+            pred_file,
+            questions=questions,
+            db_ids=db_ids,
+            gold_sqls=gold_sqls,
+            k=detail_k,
+            mode="strict",
+        )
 
     # Return for backward compatibility
     if mode == 'greedy_search':

@@ -8,16 +8,16 @@ import random
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from prompt.sdpo import (
-    SDPO_STAGE1_OUTPUT_FORMAT,
-    SDPO_STAGE1_ROUND0_PROMPT_TEMPLATE,
-    SDPO_STAGE2_GT_EXEC_TEACHER_BLOCK_TEMPLATE,
-    SDPO_STAGE2_GT_TEACHER_BLOCK_TEMPLATE,
-    SDPO_STAGE2_OUTPUT_FORMAT,
-    SDPO_STAGE2_ROUND0_PROMPT_TEMPLATE,
+    DEDUCTION_PROMPT_TEMPLATE,
+    DEDUCTION_TEACHER_BLOCK_TEMPLATE,
+    INDUCTION_PROMPT_TEMPLATE,
+    INDUCTION_TEACHER_BLOCK_TEMPLATE,
 )
+from prompt.generator import build_elicit_prompt as build_elicit_user_prompt
+from prompt.system import SQL_EXPERT_SYSTEM_ELICIT, SDPO_STUDENT_SYSTEM_PROMPT
 from utils.preprocess.schema_cache import ensure_cache
 from utils.preprocess.schema_linking import get_input_seq
-from utils.training.sql_execution_feedback import format_sql_execution_result, normalize_sql
+from utils.training.sql_execution_feedback import format_sql_execution_results_batch, normalize_sql
 
 
 def extract_base_prompt(prompt_data: Any) -> str:
@@ -33,18 +33,79 @@ def extract_base_prompt(prompt_data: Any) -> str:
     return str(prompt_data or "").strip()
 
 
-def build_stage1_prompt(base_prompt: str) -> str:
-    return SDPO_STAGE1_ROUND0_PROMPT_TEMPLATE.format(
-        base_prompt=base_prompt.strip(),
-        output_format=SDPO_STAGE1_OUTPUT_FORMAT,
+def split_base_prompt(prompt_text: str, fallback_question: str = "", fallback_hint: str = "") -> Tuple[str, str, str]:
+    prompt_text = str(prompt_text or "").strip()
+    question_marker = "\n\nQuestion:"
+    hint_marker = "\nHint:"
+    if prompt_text.startswith("Schema:\n") and question_marker in prompt_text:
+        schema_part, rest = prompt_text.split(question_marker, 1)
+        schema = schema_part.removeprefix("Schema:\n").strip()
+        if hint_marker in rest:
+            question, hint = rest.split(hint_marker, 1)
+        else:
+            question, hint = rest, fallback_hint
+        return schema.strip(), str(question).strip(), str(hint).strip()
+    return prompt_text, str(fallback_question).strip(), str(fallback_hint).strip()
+
+
+def extract_synsql_schema(prompt_data: Any) -> str:
+    """Extract only the DDL schema from legacy SynSQL SQL-R1 chat prompts."""
+    prompt_text = extract_base_prompt(prompt_data)
+    marker = "Database Schema:"
+    if marker not in prompt_text:
+        return prompt_text.strip()
+
+    schema = prompt_text.split(marker, 1)[1]
+    stop_markers = [
+        "\n\nExternal Knowledge:",
+        "\n\nSQL Complexity Level:",
+        "\n\nFor example:",
+        "\n<|im_end|>",
+        "<|im_end|>",
+    ]
+    stop_positions = [schema.find(marker) for marker in stop_markers if schema.find(marker) >= 0]
+    if stop_positions:
+        schema = schema[: min(stop_positions)]
+    return schema.strip()
+
+
+def build_deduction_prompt(schema: str, question: str, hint: str, gold_sql: str) -> str:
+    return DEDUCTION_PROMPT_TEMPLATE.format(
+        schema=str(schema).strip(),
+        question=str(question).strip(),
+        hint=str(hint).strip(),
+        sql=normalize_sql(gold_sql),
     ).strip()
 
 
-def build_stage2_prompt(base_prompt: str) -> str:
-    return SDPO_STAGE2_ROUND0_PROMPT_TEMPLATE.format(
-        base_prompt=base_prompt.strip(),
-        output_format=SDPO_STAGE2_OUTPUT_FORMAT,
+def build_induction_prompt(schema: str, question: str, hint: str, gold_execution_result: str) -> str:
+    return INDUCTION_PROMPT_TEMPLATE.format(
+        schema=str(schema).strip(),
+        question=str(question).strip(),
+        hint=str(hint).strip(),
+        execution_result=str(gold_execution_result).strip(),
     ).strip()
+
+
+def build_sdpo_messages(user_prompt: str) -> List[Dict[str, str]]:
+    return [
+        {"role": "system", "content": SDPO_STUDENT_SYSTEM_PROMPT},
+        {"role": "user", "content": user_prompt},
+    ]
+
+
+def build_elicit_messages(schema: str, question: str, hint: str) -> List[Dict[str, str]]:
+    return [
+        {"role": "system", "content": SQL_EXPERT_SYSTEM_ELICIT},
+        {
+            "role": "user",
+            "content": build_elicit_user_prompt(
+                schema=str(schema).strip(),
+                question=str(question).strip(),
+                hint=str(hint).strip(),
+            ),
+        },
+    ]
 
 
 def _resolve_first_existing(paths: Sequence[str]) -> Optional[str]:
@@ -67,24 +128,73 @@ def _build_example(
     index: int,
     data_source: str,
     db_id: str,
+    schema: str,
     question: str,
     hint: str,
-    base_prompt: str,
     gold_sql: str,
     db_path: str,
+    gold_execution_result: str = "",
 ) -> Dict[str, Any]:
     return {
         "uid": uid,
         "index": index,
         "data_source": data_source,
         "db_id": db_id,
+        "schema": schema,
         "question": question,
         "hint": hint,
-        "base_prompt": base_prompt,
         "gold_sql": gold_sql,
         "db_path": db_path,
-        "gold_execution_result": format_sql_execution_result(db_path=db_path, sql=gold_sql),
+        "gold_execution_result": gold_execution_result,
     }
+
+
+def _wrap_teacher_block(header: str, body: str) -> str:
+    body = str(body or "").strip()
+    if not body:
+        return ""
+    return f"{header}\n{body}".strip()
+
+
+def _strip_teacher_execution_block(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if text.startswith("## "):
+        parts = text.split("\n", 1)
+        if len(parts) == 2:
+            return parts[1].strip()
+    return text
+
+
+def _extract_existing_gold_execution_result(raw_example: Dict[str, Any]) -> str:
+    text = _strip_teacher_execution_block(raw_example.get("gold_execution_result", ""))
+    if not text:
+        return ""
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        return text
+    from utils.training.sql_execution_feedback import format_exec_result
+
+    return format_exec_result(parsed)
+
+
+def _attach_gold_execution_results(examples: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    missing_indices = [
+        idx
+        for idx, example in enumerate(examples)
+        if not str(example.get("gold_execution_result", "")).strip()
+    ]
+    if not missing_indices:
+        return examples
+
+    db_paths = [examples[idx]["db_path"] for idx in missing_indices]
+    sqls = [examples[idx]["gold_sql"] for idx in missing_indices]
+    execution_results = format_sql_execution_results_batch(db_paths, sqls)
+    for idx, execution_result in zip(missing_indices, execution_results, strict=True):
+        examples[idx]["gold_execution_result"] = execution_result
+    return examples
 
 
 def _build_prompted_examples(
@@ -124,15 +234,16 @@ def _build_prompted_examples(
                 index=idx,
                 data_source=data_source,
                 db_id=db_id,
+                schema=input_seq_dict["schema"],
                 question=input_seq_dict["question"],
                 hint=input_seq_dict["hint"],
-                base_prompt=input_seq_dict["input_seq"],
                 gold_sql=gold_sql,
                 db_path=db_path,
+                gold_execution_result=_extract_existing_gold_execution_result(raw_example),
             )
         )
 
-    return examples
+    return _attach_gold_execution_results(examples)
 
 
 def load_synsql_seed_examples(
@@ -172,8 +283,9 @@ def load_synsql_seed_examples(
         if not gold_sql:
             continue
 
-        base_prompt = extract_base_prompt(row_dict.get("prompt"))
         db_path = os.path.join(synsql_dir, "databases", db_id, f"{db_id}.sqlite")
+        schema = extract_synsql_schema(row_dict.get("prompt"))
+        hint = str(row_dict.get("external_knowledge", "") or "").strip()
 
         examples.append(
             _build_example(
@@ -181,15 +293,16 @@ def load_synsql_seed_examples(
                 index=idx,
                 data_source="sdpo_seed_synsql",
                 db_id=db_id,
+                schema=schema,
                 question=question,
-                hint="",
-                base_prompt=base_prompt,
+                hint=hint,
                 gold_sql=gold_sql,
                 db_path=db_path,
+                gold_execution_result=_extract_existing_gold_execution_result(row_dict),
             )
         )
 
-    return examples
+    return _attach_gold_execution_results(examples)
 
 
 def load_bird_seed_examples(
@@ -320,16 +433,26 @@ def load_spider_seed_examples(
 
 
 def build_seed_record(example: Dict[str, Any]) -> Dict[str, Any]:
-    stage2_gt_block = SDPO_STAGE2_GT_TEACHER_BLOCK_TEMPLATE.format(gold_sql=example["gold_sql"]).strip()
-    stage2_gt_exec_block = SDPO_STAGE2_GT_EXEC_TEACHER_BLOCK_TEMPLATE.format(
-        gold_execution_result=example["gold_execution_result"]
-    ).strip()
     return {
         "data_source": example["data_source"],
         "uid": example["uid"],
         "__num_turns__": 1,
-        "prompt_stage1": [{"role": "user", "content": build_stage1_prompt(example["base_prompt"])}],
-        "prompt_stage2": [{"role": "user", "content": build_stage2_prompt(example["base_prompt"])}],
+        "prompt_deduction": build_sdpo_messages(
+            build_deduction_prompt(example["schema"], example["question"], example["hint"], example["gold_sql"])
+        ),
+        "prompt_induction": build_sdpo_messages(
+            build_induction_prompt(
+                example["schema"],
+                example["question"],
+                example["hint"],
+                example["gold_execution_result"],
+            )
+        ),
+        "prompt_elicit": build_elicit_messages(
+            example["schema"],
+            example["question"],
+            example["hint"],
+        ),
         "reward_model": {
             "style": "rule",
             "ground_truth": {
@@ -341,9 +464,15 @@ def build_seed_record(example: Dict[str, Any]) -> Dict[str, Any]:
         "extra_info": {
             "index": example["index"],
             "phase": "seed",
+            "stage1_teacher_gt_exec_block": _wrap_teacher_block(
+                "## Teacher-Only Privileged Gold Execution Result",
+                example["gold_execution_result"],
+            ),
+            "stage2_teacher_gt_query_block": _wrap_teacher_block(
+                "## Teacher-Only Privileged Gold SQL",
+                f"```sql\n{example['gold_sql']}\n```",
+            ),
             "db_path": example["db_path"],
-            "stage2_teacher_gt_block": stage2_gt_block,
-            "stage2_teacher_gt_exec_block": stage2_gt_exec_block,
         },
     }
 

@@ -146,10 +146,12 @@ class SDPOInfoRewardManager(AbstractRewardManager):
 
         extra_infos: list[dict[str, Any]] = []
         is_validate = bool(data.meta_info.get("validate", False))
+        validation_label = str(data.meta_info.get("validation_label", "") or "")
         for item in data:
             response = item.batch["responses"]
             extra_info = dict(item.non_tensor_batch.get("extra_info", {}) or {})
             extra_info["validate"] = is_validate
+            extra_info["validation_label"] = validation_label
             extra_info["num_turns"] = item.non_tensor_batch.get("__num_turns__", None)
             extra_info["rollout_reward_scores"] = item.non_tensor_batch.get("reward_scores", {})
             extra_info["truncated"] = not (response == self.tokenizer.eos_token_id).any().item()

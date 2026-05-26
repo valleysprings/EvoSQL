@@ -1,53 +1,52 @@
 """
 Schema processing for Text-to-SQL.
 
-Simplified: generates complete DDL with example values from cache.
+Generates complete DDL with example values from cache.
+Returns separate components: schema, question, hint (not combined template).
 """
 import json
 import re
 from collections import OrderedDict
+from utils.parser.args import load_yaml_config
 
+# Cache for JSON files
 _JSON_FILE_CACHE = {}
-_APPROX_PROMPT_TOKEN_BUDGET = 24000
+
+# Load config
+_CONFIG = load_yaml_config()
+_SCHEMA_CONFIG = _CONFIG.get('schema_linking', {})
+
+# Common question terms to filter out
 _COMMON_QUESTION_TERMS = {
-    "a",
-    "an",
-    "and",
-    "are",
-    "as",
-    "at",
-    "be",
-    "by",
-    "for",
-    "from",
-    "how",
-    "in",
-    "is",
-    "it",
-    "list",
-    "of",
-    "on",
-    "or",
-    "show",
-    "the",
-    "to",
-    "what",
-    "which",
-    "who",
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from",
+    "how", "in", "is", "it", "list", "of", "on", "or", "show", "the",
+    "to", "what", "which", "who",
 }
 
-
-# SQL identifier formatting
-SQL_RESERVED_WORDS = {'IDENTIFIED', 'FOREIGN', 'CONSTRAINT', 'USER', 'POSITION', 'DESCRIBE', 'CHECK', 'RECURSIVE', 'REAL', 'CONTINUE', 'GLOBAL', 'RLIKE', 'INSENSITIVE', 'BOOLEAN', 'CHAR', 'ROLE', 'CASE', 'SCHEMA', 'CLOB', 'RESIGNAL', 'ROW', 'DEC', 'TOP', 'EXCEPT', 'SENSITIVE', 'OUT', 'RENAME', 'READS', 'BLOB', 'INT', 'EXTERNAL', 'LOCALTIMESTAMP', 'DECLARE', 'DO', 'AS', 'OVER', 'CONDITION', 'SELECT', 'SAVEPOINT', 'WITHIN', 'ELSEIF', 'UNLOCK', 'DATABASE', 'TRIGGER', 'ACCESS', 'FALSE', 'BREAK', 'ITERATE', 'SMALLINT', 'ASC', 'YEAR', 'DELETE', 'ROLLBACK', 'ON', 'ESCAPE', 'CREATE', 'MONTH', 'SPECIFIC', 'SESSION', 'SQLSTATE', 'HOLD', 'SET', 'EXPLAIN', 'RETURN', 'ROWNUM', 'BINARY', 'SYSDATE', 'SQLWARNING', 'EXTEND', 'CAST', 'FOR', 'TERMINATED', 'VIEW', 'TRAILING', 'HOUR', 'VARYING', 'RESTRICT', 'RIGHT', 'DISTINCT', 'JOIN', 'UNKNOWN', 'VALUES', 'TABLE', 'OR', 'DOUBLE', 'DROP', 'COMMIT', 'PRECISION', 'LANGUAGE', 'START', 'INTERSECT', 'IGNORE', 'NULL', 'CURRENT_DATE', 'LOCK', 'INTO', 'NEW', 'DESC', 'STATIC', 'MODIFIES', 'GRANT', 'VALUE', 'LIMIT', 'MODULE', 'DATE', 'LOCALTIME', 'PERCENT', 'REPEAT', 'FULL', 'USAGE', 'ORDER', 'WHEN', 'PRIMARY', 'BETWEEN', 'CURSOR', 'DECIMAL', 'HAVING', 'IF', 'FILTER', 'INDEX', 'ILIKE', 'VARCHAR', 'EXEC', 'USING', 'ROWS', 'PLACING', 'WHILE', 'EXECUTE', 'EACH', 'LEFT', 'FLOAT', 'COLLATE', 'CURRENT_TIME', 'OPEN', 'RANGE', 'CROSS', 'FUNCTION', 'TIME', 'BOTH', 'NOT', 'CONVERT', 'NCHAR', 'KEY', 'DEFAULT', 'LIKE', 'ANALYZE', 'EXISTS', 'IN', 'BIT', 'INOUT', 'SUM', 'NUMERIC', 'AFTER', 'LEAVE', 'INSERT', 'TO', 'COUNT', 'THEN', 'BEFORE', 'OUTER', 'COLUMN', 'ONLY', 'END', 'PROCEDURE', 'OFFSET', 'ADD', 'INNER', 'RELEASE', 'FROM', 'DAY', 'NO', 'CALL', 'BY', 'LOCAL', 'ZONE', 'TRUE', 'EXIT', 'LEADING', 'INTEGER', 'MERGE', 'OLD', 'AVG', 'MIN', 'SQL', 'LOOP', 'SIGNAL', 'REFERENCES', 'MINUTE', 'UNIQUE', 'GENERATED', 'ALL', 'MATCH', 'CASCADE', 'UNION', 'COMMENT', 'FETCH', 'UNDO', 'UPDATE', 'WHERE', 'ELSE', 'PARTITION', 'BIGINT', 'CHARACTER', 'CURRENT_TIMESTAMP', 'ALTER', 'INTERVAL', 'REVOKE', 'CONNECT', 'WITH', 'TIMESTAMP', 'GROUP', 'BEGIN', 'CURRENT', 'REGEXP', 'NATURAL', 'SOME', 'SQLEXCEPTION', 'MAX', 'SUBSTRING', 'OF', 'AND', 'REPLACE', 'IS'}
+# SQL reserved words for identifier quoting
+SQL_RESERVED_WORDS = {
+    'IDENTIFIED', 'FOREIGN', 'CONSTRAINT', 'USER', 'POSITION', 'DESCRIBE', 'CHECK', 'RECURSIVE', 'REAL', 'CONTINUE',
+    'GLOBAL', 'RLIKE', 'INSENSITIVE', 'BOOLEAN', 'CHAR', 'ROLE', 'CASE', 'SCHEMA', 'CLOB', 'RESIGNAL', 'ROW', 'DEC',
+    'TOP', 'EXCEPT', 'SENSITIVE', 'OUT', 'RENAME', 'READS', 'BLOB', 'INT', 'EXTERNAL', 'LOCALTIMESTAMP', 'DECLARE',
+    'DO', 'AS', 'OVER', 'CONDITION', 'SELECT', 'SAVEPOINT', 'WITHIN', 'ELSEIF', 'UNLOCK', 'DATABASE', 'TRIGGER',
+    'ACCESS', 'FALSE', 'BREAK', 'ITERATE', 'SMALLINT', 'ASC', 'YEAR', 'DELETE', 'ROLLBACK', 'ON', 'ESCAPE', 'CREATE',
+    'MONTH', 'SPECIFIC', 'SESSION', 'SQLSTATE', 'HOLD', 'SET', 'EXPLAIN', 'RETURN', 'ROWNUM', 'BINARY', 'SYSDATE',
+    'SQLWARNING', 'EXTEND', 'CAST', 'FOR', 'TERMINATED', 'VIEW', 'TRAILING', 'HOUR', 'VARYING', 'RESTRICT', 'RIGHT',
+    'DISTINCT', 'JOIN', 'UNKNOWN', 'VALUES', 'TABLE', 'OR', 'DOUBLE', 'DROP', 'COMMIT', 'PRECISION', 'LANGUAGE',
+    'START', 'INTERSECT', 'IGNORE', 'NULL', 'CURRENT_DATE', 'LOCK', 'INTO', 'NEW', 'DESC', 'STATIC', 'MODIFIES',
+    'GRANT', 'VALUE', 'LIMIT', 'MODULE', 'DATE', 'LOCALTIME', 'PERCENT', 'REPEAT', 'FULL', 'USAGE', 'ORDER', 'WHEN',
+    'PRIMARY', 'BETWEEN', 'CURSOR', 'DECIMAL', 'HAVING', 'IF', 'FILTER', 'INDEX', 'ILIKE', 'VARCHAR', 'EXEC', 'USING',
+    'ROWS', 'PLACING', 'WHILE', 'EXECUTE', 'EACH', 'LEFT', 'FLOAT', 'COLLATE', 'CURRENT_TIME', 'OPEN', 'RANGE',
+    'CROSS', 'FUNCTION', 'TIME', 'BOTH', 'NOT', 'CONVERT', 'NCHAR', 'KEY', 'DEFAULT', 'LIKE', 'ANALYZE', 'EXISTS',
+    'IN', 'BIT', 'INOUT', 'SUM', 'NUMERIC', 'AFTER', 'LEAVE', 'INSERT', 'TO', 'COUNT', 'THEN', 'BEFORE', 'OUTER',
+    'COLUMN', 'ONLY', 'END', 'PROCEDURE', 'OFFSET', 'ADD', 'INNER', 'RELEASE', 'FROM', 'DAY', 'NO', 'CALL', 'BY',
+    'LOCAL', 'ZONE', 'TRUE', 'EXIT', 'LEADING', 'INTEGER', 'MERGE', 'OLD', 'AVG', 'MIN', 'SQL', 'LOOP', 'SIGNAL',
+    'REFERENCES', 'MINUTE', 'UNIQUE', 'GENERATED', 'ALL', 'MATCH', 'CASCADE', 'UNION', 'COMMENT', 'FETCH', 'UNDO',
+    'UPDATE', 'WHERE', 'ELSE', 'PARTITION', 'BIGINT', 'CHARACTER', 'CURRENT_TIMESTAMP', 'ALTER', 'INTERVAL', 'REVOKE',
+    'CONNECT', 'WITH', 'TIMESTAMP', 'GROUP', 'BEGIN', 'CURRENT', 'REGEXP', 'NATURAL', 'SOME', 'SQLEXCEPTION', 'MAX',
+    'SUBSTRING', 'OF', 'AND', 'REPLACE', 'IS'
+}
 SPECIAL_CHARS_PATTERN = re.compile(r'[^a-zA-Z0-9_]')
-
-INPUT_PROMPT_TEMPLATE = '''Database: {db_engine}
-
-Schema:
-{db_details}
-
-Question: {question}
-Hint: {hint}'''
 
 
 def _load_json_cached(path):
@@ -154,11 +153,16 @@ def obtain_db_details(
     db_info,
     sampled_db_values_dict,
     table_indices=None,
-    max_examples=3,
-    value_char_limit=48,
+    max_examples=None,
+    value_char_limit=None,
     include_comments=True,
 ):
     """Generate DDL with optional compression for example values and comments."""
+    if max_examples is None:
+        max_examples = _SCHEMA_CONFIG.get('max_examples', 3)
+    if value_char_limit is None:
+        value_char_limit = _SCHEMA_CONFIG.get('value_char_limit', 48)
+
     db_details = []
     selected_table_indices = (
         set(range(len(db_info["table_names_original"]))) if table_indices is None else set(table_indices)
@@ -226,7 +230,12 @@ def obtain_db_details(
 
 
 def get_input_seq(data, database_path, dataset_name, table_value_cache_path, table_info_cache_path, input_prompt=None):
-    """Generate input sequence with complete DDL."""
+    """
+    Generate input components with complete DDL.
+
+    Returns separate components (schema, question, hint) for prompt building.
+    Legacy 'input_seq' field is kept for backward compatibility but mostly unused.
+    """
     if dataset_name == 'bird':
         output_key, ek_key = "SQL", "evidence"
     elif dataset_name in ['spider-dev', 'spider-test']:
@@ -248,74 +257,38 @@ def get_input_seq(data, database_path, dataset_name, table_value_cache_path, tab
     db_id = data["db_id"].replace('\n', '')
     db_info = db_id2db_info[db_id]
     sampled_db_values = db_id2sampled_db_values[db_id]
+
+    # Generate schema with compression if needed
+    token_budget = _SCHEMA_CONFIG.get('approx_prompt_token_budget', 24000)
     db_details = obtain_db_details(db_info, sampled_db_values)
 
-    input_seq = INPUT_PROMPT_TEMPLATE.format(
-        db_engine="SQLite",
-        db_details=db_details,
-        question=question,
-        hint=hint,
-    )
-    if _approx_token_count(input_seq) > _APPROX_PROMPT_TOKEN_BUDGET:
+    # Check if compression needed (approximate token count)
+    if _approx_token_count(db_details) + _approx_token_count(question) + _approx_token_count(hint) > token_budget:
         compression_variants = [
-            {
-                "db_details": obtain_db_details(
-                    db_info,
-                    sampled_db_values,
-                    max_examples=1,
-                    value_char_limit=24,
-                )
-            },
-            {
-                "db_details": obtain_db_details(
-                    db_info,
-                    sampled_db_values,
-                    max_examples=0,
-                    include_comments=False,
-                )
-            },
-            {
-                "db_details": obtain_db_details(
-                    db_info,
-                    sampled_db_values,
-                    table_indices=_select_relevant_tables(db_info, relevance_text, max_tables=8),
-                    max_examples=0,
-                    include_comments=False,
-                )
-            },
-            {
-                "db_details": _build_schema_summary(
-                    db_info,
-                    _select_relevant_tables(db_info, relevance_text, max_tables=6),
-                )
-            },
+            obtain_db_details(db_info, sampled_db_values, max_examples=1, value_char_limit=24),
+            obtain_db_details(db_info, sampled_db_values, max_examples=0, include_comments=False),
+            obtain_db_details(
+                db_info,
+                sampled_db_values,
+                table_indices=_select_relevant_tables(db_info, relevance_text, max_tables=8),
+                max_examples=0,
+                include_comments=False,
+            ),
+            _build_schema_summary(db_info, _select_relevant_tables(db_info, relevance_text, max_tables=6)),
         ]
 
         for variant in compression_variants:
-            candidate_db_details = variant["db_details"]
-            candidate_input_seq = INPUT_PROMPT_TEMPLATE.format(
-                db_engine="SQLite",
-                db_details=candidate_db_details,
-                question=question,
-                hint=hint,
-            )
-            if _approx_token_count(candidate_input_seq) <= _APPROX_PROMPT_TOKEN_BUDGET:
-                db_details = candidate_db_details
-                input_seq = candidate_input_seq
+            if _approx_token_count(variant) + _approx_token_count(question) + _approx_token_count(hint) <= token_budget:
+                db_details = variant
                 break
         else:
-            db_details = compression_variants[-1]["db_details"]
-            input_seq = INPUT_PROMPT_TEMPLATE.format(
-                db_engine="SQLite",
-                db_details=db_details,
-                question=question,
-                hint=hint,
-            )
+            db_details = compression_variants[-1]
 
     return {
-        "input_seq": input_seq,
-        "output_seq": data[output_key],
         "schema": db_details,
         "question": question,
         "hint": hint,
+        "output_seq": data[output_key],
+        # Legacy field for backward compatibility (mostly unused)
+        "input_seq": f"Schema:\n{db_details}\n\nQuestion: {question}\nHint: {hint}",
     }

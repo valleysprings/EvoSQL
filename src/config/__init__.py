@@ -67,6 +67,7 @@ class SamplingParams:
 
     n: int = 1
     temperature: float = 0.0
+    top_p: float = 1.0
     max_tokens: int = 1024
 
 
@@ -161,6 +162,16 @@ def _first_env(*keys: str) -> Optional[str]:
         if value:
             return value
     return None
+
+
+def _env_float(key: str, default: float) -> float:
+    value = os.getenv(key)
+    if value is None or value == "":
+        return default
+    try:
+        return float(value)
+    except ValueError as exc:
+        raise ValueError(f"Expected float for {key}, got {value!r}") from exc
 
 
 def _is_socks_proxy(proxy_url: Optional[str]) -> bool:
@@ -364,6 +375,7 @@ class OpenAILLMWrapper:
         return SamplingParams(
             n=n,
             temperature=getattr(sampling_params, "temperature", 0.0),
+            top_p=getattr(sampling_params, "top_p", 1.0),
             max_tokens=getattr(sampling_params, "max_tokens", 1024),
         )
 
@@ -411,6 +423,7 @@ class OpenAILLMWrapper:
             model=self.model,
             messages=messages,
             temperature=sampling_params.temperature,
+            top_p=sampling_params.top_p,
             max_tokens=sampling_params.max_tokens,
             n=sampling_params.n,
             timeout=self.request_timeout,
@@ -534,14 +547,17 @@ class OpenAILLMWrapper:
         return self.chat(prompts, sampling_params)
 
 
-def create_sampling_params(n: int, temperature: float, max_tokens: int):
+def create_sampling_params(n: int, temperature: float, max_tokens: int, top_p: Optional[float] = None):
     """Create vLLM SamplingParams when available, otherwise use a lightweight fallback."""
+    if top_p is None:
+        top_p = 1.0
+
     try:
         from vllm import SamplingParams as VLLMSamplingParams
     except ImportError:
-        return SamplingParams(n=n, temperature=temperature, max_tokens=max_tokens)
+        return SamplingParams(n=n, temperature=temperature, top_p=top_p, max_tokens=max_tokens)
 
-    return VLLMSamplingParams(n=n, temperature=temperature, max_tokens=max_tokens)
+    return VLLMSamplingParams(n=n, temperature=temperature, top_p=top_p, max_tokens=max_tokens)
 
 
 def create_llm(

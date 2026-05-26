@@ -50,6 +50,7 @@ if [ -n "$DATASET" ]; then
 else
     # DATASETS=("bird" "spider-dev" "spider-test")
     DATASETS=("bird")
+    # DATASETS=("spider-dev" "spider-test")
 fi
 
 echo "========================================================================"
@@ -68,7 +69,8 @@ echo "========================================================================"
 trap '' HUP
 CHILD_PIDS=()
 
-GPU_IDS=("0" "1" "2" "3")
+# GPU_IDS=("0" "1" "2" "3")
+GPU_IDS=("4" "5" "6" "7")
 CASES=(
     "qwen25-coder-3b|models/qwen2.5-coder-3b|"
     "qwen25-coder-7b|models/qwen2.5-coder-7b|"

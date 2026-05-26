@@ -14,6 +14,13 @@ from dataclasses import dataclass, field
 from typing import Dict, Any, List
 from collections import defaultdict
 
+from base.critic import _propagate_cluster_scores
+from memory.selection import (
+    softmax_sampling,
+    softmax_sampling_clusters,
+    uniform_cluster_sampling,
+)
+
 
 @dataclass
 class MockCandidate:
@@ -30,9 +37,15 @@ class MockCandidate:
     targets: list = field(default_factory=list)
     issues: str = ""
     reasoning: str = ""
+    discrepancy_summary: str = ""
+    root_causes: list = field(default_factory=list)
+    requirement_checklist: list = field(default_factory=list)
+    matches_reference_semantics: Any = None
+    used_reference_signal: Any = None
+    verifier_raw_response: str = ""
 
 
-def softmax_sampling(
+def _reference_softmax_sampling(
     candidates: List,
     num_groups: int,
     M: int,
@@ -86,7 +99,7 @@ def softmax_sampling(
     return groups
 
 
-def softmax_sampling_clusters(
+def _reference_softmax_sampling_clusters(
     candidates: List,
     M: int,
     iteration: int,
@@ -141,7 +154,7 @@ def softmax_sampling_clusters(
     return selected
 
 
-def uniform_cluster_sampling(
+def _reference_uniform_cluster_sampling(
     candidates: List,
     M: int,
     seed: int,
@@ -176,7 +189,7 @@ def uniform_cluster_sampling(
     return rng.sample(cluster_reps, M)
 
 
-def propagate_cluster_scores(candidates: List, scored_reps: List) -> None:
+def _reference_propagate_cluster_scores(candidates: List, scored_reps: List) -> None:
     """Propagate scores from representatives to cluster members."""
     rep_scores = {}
     for rep in scored_reps:
@@ -344,7 +357,7 @@ def test_cluster_scoring_propagation():
         scored_reps.append(rep)
 
     print(f"Input: {len(candidates)} candidates in 3 clusters")
-    propagate_cluster_scores(candidates, scored_reps)
+    _propagate_cluster_scores(candidates, scored_reps)
 
     print("After propagation:")
     for i, cand in enumerate(candidates):

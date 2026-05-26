@@ -23,12 +23,14 @@ Logger support:
 
 import os
 import re
+import json
 import sqlite3
 import sys
 import time
 import random
 import asyncio
 import multiprocessing as mp
+import hashlib
 from typing import Tuple, Any, List, Set, Optional, Dict, TYPE_CHECKING
 from itertools import product
 from collections import defaultdict
@@ -64,6 +66,39 @@ _execution_results = None
 
 # Global ExecutionLogger instance (optional)
 _exec_logger: Optional["ExecutionLogger"] = None
+
+
+def _canonical_result_rows(rows: Any, order_matters: bool = False) -> Any:
+    """Normalize full SQL result rows before hashing.
+
+    The default hash mirrors the final strict execution-match evaluator:
+    row order is ignored, column order is preserved, and duplicate rows are
+    collapsed through set-style result comparison. ``order_matters=True`` keeps
+    the original row sequence for diagnostics.
+    """
+    normalized = _json_safe(rows)
+    if order_matters or not isinstance(normalized, list):
+        return normalized
+    unique_rows = {}
+    for row in normalized:
+        key = json.dumps(row, ensure_ascii=False, separators=(',', ':'), default=str)
+        unique_rows.setdefault(key, row)
+    return sorted(
+        unique_rows.values(),
+        key=lambda row: json.dumps(row, ensure_ascii=False, separators=(',', ':'), default=str),
+    )
+
+
+def stable_result_hash(rows: Any, order_matters: bool = False) -> int:
+    """Return a deterministic hash for a full SQL execution result."""
+    payload = json.dumps(
+        _canonical_result_rows(rows, order_matters=order_matters),
+        ensure_ascii=False,
+        separators=(',', ':'),
+        default=str,
+    )
+    digest = hashlib.sha256(payload.encode('utf-8')).hexdigest()[:16]
+    return int(digest, 16)
 
 
 def build_metric_k_values(sampling_num: Optional[int]) -> List[int]:
@@ -182,6 +217,18 @@ def _compute_all_metrics_variant(
         correct_count = 0
         for q_idx in range(num_questions):
             actual_k = min(k_val, per_question_counts[q_idx])
+            if actual_k <= 0:
+                continue
+            k_correctness = per_question_correctness[q_idx][:actual_k]
+            if len(k_correctness) == actual_k and all(k_correctness):
+                correct_count += 1
+
+        metrics[f"all_at_{k_val}"] = correct_count / num_questions if num_questions > 0 else 0.0
+
+    for k_val in metric_ks:
+        correct_count = 0
+        for q_idx in range(num_questions):
+            actual_k = min(k_val, per_question_counts[q_idx])
             exec_results = per_question_exec_results[q_idx][:actual_k]
             valid_results = [res for res in exec_results if res.get("valid", False)]
 
@@ -251,6 +298,8 @@ def _log_execution(
         'execution_time': execution_time,
         'error_message': result.get('error_msg'),
         'result_hash': str(result.get('result_hash', '')),
+        'result_hash_ordered': str(result.get('result_hash_ordered', '')),
+        'result_hash_basis': result.get('result_hash_basis'),
     }
 
     logger.log_execution(
@@ -736,6 +785,8 @@ def execute_sql_check(
         'has_result': False,
         'num_rows': 0,
         'result_hash': None,
+        'result_hash_ordered': None,
+        'result_hash_basis': None,
         'result': None,
         'error_msg': None,
         'timeout': False,
@@ -764,8 +815,17 @@ def execute_sql_check(
         # Store result as list (JSON serializable), preserving original ORDER BY
         original_rows = [list(row) for row in rows] if rows else []
         result['result'] = original_rows
-        # Hash preserving order (for ORDER BY sensitive comparison)
-        result['result_hash'] = hash(str(original_rows)) if rows else 0
+        # Hash the full result, not the prompt preview. result_hash mirrors the
+        # final strict eval equivalence (row-order insensitive, duplicate rows
+        # collapsed); result_hash_ordered is kept for ORDER BY diagnostics.
+        if rows:
+            result['result_hash'] = stable_result_hash(original_rows, order_matters=False)
+            result['result_hash_ordered'] = stable_result_hash(original_rows, order_matters=True)
+            result['result_hash_basis'] = 'full_result_multiset'
+        else:
+            result['result_hash'] = 0
+            result['result_hash_ordered'] = 0
+            result['result_hash_basis'] = 'empty_result'
     except FunctionTimedOut:
         result['timeout'] = True
         result['error_msg'] = 'Execution timeout'
@@ -798,6 +858,8 @@ def _make_timeout_result(sql: str = '') -> Dict[str, Any]:
         'has_result': False,
         'num_rows': 0,
         'result_hash': None,
+        'result_hash_ordered': None,
+        'result_hash_basis': None,
         'result': None,
         'error_msg': 'Process timeout (hard limit)',
         'timeout': True,
@@ -865,6 +927,8 @@ def execute_candidates_parallel(
                     'has_result': False,
                     'num_rows': 0,
                     'result_hash': None,
+                    'result_hash_ordered': None,
+                    'result_hash_basis': None,
                     'result': None,
                     'error_msg': f'Worker error: {str(e)}',
                     'timeout': False,
@@ -943,6 +1007,8 @@ def execute_candidates_batch(
                     'has_result': False,
                     'num_rows': 0,
                     'result_hash': None,
+                    'result_hash_ordered': None,
+                    'result_hash_basis': None,
                     'result': None,
                     'error_msg': f'Worker error: {str(e)}',
                     'timeout': False,
@@ -979,6 +1045,7 @@ def run_all_metrics(
     This is the SINGLE source of truth for all evaluation metrics:
     - greedy (first candidate)
     - avg@k for k in [4, 8, 16] or halving steps from sampling_num
+    - all@k for k in [4, 8, 16]
     - major_voting@k for k in [4, 8, 16]
     - pass@k for k in [1, 4, 8, 16]
 
@@ -1003,6 +1070,7 @@ def run_all_metrics(
         Dict with:
             - 'greedy': float accuracy
             - 'avg_at_<k>': mean candidate accuracy for each eval K
+            - 'all_at_<k>': all candidates correct accuracy for each eval K
             - 'major_voting_<k>': float accuracy for each eval K
             - 'pass_at_<k>': float accuracy for each eval K
             - 'per_question_exec_results': List of per-question execution results
@@ -1026,7 +1094,10 @@ def run_all_metrics(
     # Check if we can use cached execution results
     use_cache = False
     if cached_exec_results is not None and len(cached_exec_results) == num_questions:
-        use_cache = True
+        use_cache = all(
+            len(cached_exec_results[q_idx] or []) >= per_question_counts[q_idx]
+            for q_idx in range(num_questions)
+        )
 
     if use_cache:
         print(f"[Eval] Using cached execution results (skipping {sum(per_question_counts)} SQL re-executions)")
@@ -1128,6 +1199,139 @@ def run_all_metrics(
     return results
 
 
+def _json_safe(value: Any) -> Any:
+    """Convert execution payloads such as frozensets/tuples into JSON-safe values."""
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, (set, frozenset)):
+        return [_json_safe(v) for v in sorted(value, key=repr)]
+    try:
+        json.dumps(value, ensure_ascii=False)
+        return value
+    except TypeError:
+        return str(value)
+
+
+def _compact_eval_exec_result(info: Dict[str, Any]) -> Dict[str, Any]:
+    if not info:
+        return {}
+    return {
+        "valid": bool(info.get("valid", False)),
+        "syntax_valid": info.get("syntax_valid"),
+        "has_result": info.get("has_result"),
+        "num_rows": info.get("num_rows", info.get("row_count")),
+        "result_hash": _json_safe(info.get("result_hash")),
+        "result_hash_ordered": _json_safe(info.get("result_hash_ordered")),
+        "result_hash_basis": info.get("result_hash_basis"),
+        "query_result": _json_safe(info.get("query_result", info.get("result"))),
+        "error_msg": info.get("error_msg") or info.get("error_message"),
+        "timeout": info.get("timeout"),
+    }
+
+
+def save_partial_pass_details(
+    results: Dict[str, Any],
+    pred_file: str,
+    questions: Optional[List[str]] = None,
+    db_ids: Optional[List[str]] = None,
+    gold_sqls: Optional[List[str]] = None,
+    k: int = 16,
+    mode: str = "strict",
+    output_path: Optional[str] = None,
+) -> Optional[str]:
+    """Save cases where pass@K succeeds but not all top-K candidates are correct."""
+    metrics = get_metrics_for_mode(results, mode)
+    correctness_by_mode = results.get("per_question_correctness_by_mode", {})
+    mode_correctness = correctness_by_mode.get(mode) or metrics.get("per_question_correctness", [])
+    if not mode_correctness:
+        return None
+
+    strict_correctness = correctness_by_mode.get("strict", [])
+    permute_correctness = correctness_by_mode.get("permute", [])
+    pred_sqls = results.get("per_question_pred_sqls", [])
+    exec_results = results.get("per_question_exec_results", [])
+    gold_results = results.get("gold_exec_results", [])
+    counts = results.get("per_question_counts", [])
+    num_questions = results.get("num_questions", len(mode_correctness))
+
+    cases = []
+    pass_count = 0
+    all_count = 0
+    for q_idx in range(num_questions):
+        actual_k = min(k, counts[q_idx] if q_idx < len(counts) else 0)
+        if actual_k <= 0 or q_idx >= len(mode_correctness):
+            continue
+
+        correctness = mode_correctness[q_idx][:actual_k]
+        pass_ok = any(correctness)
+        all_ok = len(correctness) == actual_k and all(correctness)
+        pass_count += int(pass_ok)
+        all_count += int(all_ok)
+        if not pass_ok or all_ok:
+            continue
+
+        candidate_records = []
+        sqls_q = pred_sqls[q_idx] if q_idx < len(pred_sqls) else []
+        exec_q = exec_results[q_idx] if q_idx < len(exec_results) else []
+        strict_q = strict_correctness[q_idx] if q_idx < len(strict_correctness) else []
+        permute_q = permute_correctness[q_idx] if q_idx < len(permute_correctness) else []
+        for cand_idx in range(actual_k):
+            candidate_records.append({
+                "cand_idx": cand_idx,
+                "rank_1based": cand_idx + 1,
+                "correct": bool(correctness[cand_idx]) if cand_idx < len(correctness) else False,
+                "strict_correct": bool(strict_q[cand_idx]) if cand_idx < len(strict_q) else None,
+                "permute_correct": bool(permute_q[cand_idx]) if cand_idx < len(permute_q) else None,
+                "sql": sqls_q[cand_idx] if cand_idx < len(sqls_q) else "",
+                "exec_info": _compact_eval_exec_result(exec_q[cand_idx] if cand_idx < len(exec_q) else {}),
+            })
+
+        case = {
+            "problem_idx": q_idx,
+            "db_id": db_ids[q_idx] if db_ids and q_idx < len(db_ids) else "",
+            "question": questions[q_idx] if questions and q_idx < len(questions) else "",
+            "gold_sql": gold_sqls[q_idx] if gold_sqls and q_idx < len(gold_sqls) else "",
+            "gold_exec_info": _compact_eval_exec_result(gold_results[q_idx] if q_idx < len(gold_results) else {}),
+            "k": k,
+            "actual_k": actual_k,
+            "mode": mode,
+            "num_correct": sum(1 for ok in correctness if ok),
+            "num_incorrect": actual_k - sum(1 for ok in correctness if ok),
+            "pass_at_k": True,
+            "all_at_k": False,
+            "correctness": [bool(ok) for ok in correctness],
+            "candidates": candidate_records,
+        }
+        cases.append(case)
+
+    if output_path is None:
+        output_path = pred_file.rsplit(".", 1)[0] + f"_pass@{k}_not_all_correct.json"
+
+    payload = {
+        "summary": {
+            "pred_file": pred_file,
+            "mode": mode,
+            "k": k,
+            "num_questions": num_questions,
+            "pass_correct": pass_count,
+            "all_correct": all_count,
+            "partial_pass_count": len(cases),
+            "pass_accuracy": pass_count / num_questions if num_questions else 0.0,
+            "all_accuracy": all_count / num_questions if num_questions else 0.0,
+            "partial_pass_rate": len(cases) / num_questions if num_questions else 0.0,
+        },
+        "cases": cases,
+    }
+
+    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+    with open(output_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    print(f"Partial pass@{k} details saved to: {output_path}")
+    return output_path
+
+
 def print_all_metrics(results: Dict[str, Any], dataset_name: str = "", report_style: str = "all"):
     """Print all metrics in a formatted table."""
     print(f"\n{'='*80}")
@@ -1150,17 +1354,30 @@ def print_all_metrics(results: Dict[str, Any], dataset_name: str = "", report_st
             [int(key.split('_')[-1]) for key in metrics if key.startswith('avg_at_')],
             reverse=True,
         )
+        all_ks = sorted(
+            [int(key.split('_')[-1]) for key in metrics if key.startswith('all_at_')],
+            reverse=True,
+        )
         pass_ks = sorted(
             [int(key.split('_')[-1]) for key in metrics if key.startswith('pass_at_')],
             reverse=True,
         )
+        single_turn_ks = sorted(k for k in metric_ks if k in avg_ks and k in all_ks and k in pass_ks)
 
         print(f"\n{title}")
         print(f"{'─'*80}")
         if report_style == "single_turn":
-            for k in avg_ks:
-                key = f'avg_at_{k}'
-                print(f"Avg@{k}:              {metrics[key]:.4f} ({metrics[key]*100:.2f}%)")
+            for k in single_turn_ks:
+                avg_key = f'avg_at_{k}'
+                all_key = f'all_at_{k}'
+                maj_key = f'major_voting_{k}'
+                pass_key = f'pass_at_{k}'
+                print(
+                    f"K={k:<2d}: Avg@{k}={metrics[avg_key]:.4f} ({metrics[avg_key]*100:.2f}%)  "
+                    f"All@{k}={metrics[all_key]:.4f} ({metrics[all_key]*100:.2f}%)  "
+                    f"Maj@{k}={metrics[maj_key]:.4f} ({metrics[maj_key]*100:.2f}%)  "
+                    f"Pass@{k}={metrics[pass_key]:.4f} ({metrics[pass_key]*100:.2f}%)"
+                )
         else:
             print(f"Greedy Search:        {metrics['greedy']:.4f} ({metrics['greedy']*100:.2f}%)")
 
@@ -1168,6 +1385,11 @@ def print_all_metrics(results: Dict[str, Any], dataset_name: str = "", report_st
             print(f"\nAvg@k:")
             for k in avg_ks:
                 key = f'avg_at_{k}'
+                print(f"  k={k:2d}:  {metrics[key]:.4f} ({metrics[key]*100:.2f}%)")
+
+            print(f"\nAll@k:")
+            for k in all_ks:
+                key = f'all_at_{k}'
                 print(f"  k={k:2d}:  {metrics[key]:.4f} ({metrics[key]*100:.2f}%)")
 
             print(f"\nMajor Voting:")

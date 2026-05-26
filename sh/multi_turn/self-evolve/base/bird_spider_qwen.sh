@@ -1,4 +1,5 @@
 #!/bin/bash
+# TAG: self-evolve variants sweep (no_exec / exec / exec_cluster)
 # Bird + Spider 4-model sweep: Qwen2.5 Coder 3B/7B, SQL-R1 7B, Qwen3 4B
 # Usage:
 #   bash bird_spider_qwen.sh
@@ -8,22 +9,113 @@
 #   GPU_GROUPS='4;5;6;7' bash bird_spider_qwen.sh
 #   TP_SIZE=2 NUM_GPUS=8 bash bird_spider_qwen.sh
 #   TP_SIZE=2 NUM_GPUS=4 bash bird_spider_qwen.sh  # runs two models at a time
+#   SELF_EVOLVE_SINGLE_VARIANT=specific PROMPT_STYLE=exec USE_CLUSTER_MODE_SELF=true LOG_SUFFIX=cluster bash bird_spider_qwen.sh
+#   SELF_EVOLVE_VARIANTS='no_exec exec exec_cluster' bash bird_spider_qwen.sh
 
 set -e
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
+
+# all: run no_exec / exec / exec_cluster.
+# specific: run exactly the variant configured by PROMPT_STYLE / USE_CLUSTER_MODE_SELF / LOG_SUFFIX.
+SELF_EVOLVE_SINGLE_VARIANT="${SELF_EVOLVE_SINGLE_VARIANT:-all}"
+case "$SELF_EVOLVE_SINGLE_VARIANT" in
+    0|false|False|FALSE|no|No|NO|off|Off|OFF)
+        SELF_EVOLVE_SINGLE_VARIANT="all"
+        ;;
+    1|true|True|TRUE|yes|Yes|YES|on|On|ON)
+        SELF_EVOLVE_SINGLE_VARIANT="specific"
+        ;;
+esac
+if [ "$SELF_EVOLVE_SINGLE_VARIANT" != "all" ] && [ "$SELF_EVOLVE_SINGLE_VARIANT" != "specific" ]; then
+    echo "SELF_EVOLVE_SINGLE_VARIANT must be all or specific, got: ${SELF_EVOLVE_SINGLE_VARIANT}" >&2
+    exit 1
+fi
+
+if [ "$SELF_EVOLVE_SINGLE_VARIANT" = "all" ]; then
+    DEFAULT_SELF_EVOLVE_VARIANTS=(
+        "no_exec"
+        "exec"
+        "exec_cluster"
+    )
+
+    if [ -n "${SELF_EVOLVE_VARIANTS:-}" ]; then
+        # shellcheck disable=SC2206
+        VARIANTS=(${SELF_EVOLVE_VARIANTS})
+    else
+        VARIANTS=("${DEFAULT_SELF_EVOLVE_VARIANTS[@]}")
+    fi
+
+    export VERSION="${1:-${VERSION:-self-evolve}}"
+    export TTS2_AUTO_RLAUNCH="${TTS2_AUTO_RLAUNCH:-0}"
+    export LOCAL_DEBUG="${LOCAL_DEBUG:-0}"
+
+    echo "========================================================================"
+    echo "Running self-evolve variants with ${BASH_SOURCE[0]}"
+    echo "Variants: ${VARIANTS[*]}"
+    echo "VERSION=${VERSION} LIMIT=${LIMIT:-200} DATASET=${DATASET:-bird} GPU_GROUPS=${GPU_GROUPS:-0;1;2;3}"
+    echo "========================================================================"
+
+    for variant in "${VARIANTS[@]}"; do
+        case "$variant" in
+            no_exec|no-exec)
+                prompt_style="no_exec"
+                use_cluster="false"
+                log_suffix=""
+                display_name="no_exec"
+                ;;
+            exec)
+                prompt_style="exec"
+                use_cluster="false"
+                log_suffix=""
+                display_name="exec"
+                ;;
+            exec_cluster|exec-cluster|exec+cluster)
+                prompt_style="exec"
+                use_cluster="true"
+                log_suffix=""
+                display_name="exec + cluster"
+                ;;
+            *)
+                echo "Unknown SELF_EVOLVE_VARIANTS entry: $variant" >&2
+                echo "Valid entries: no_exec, exec, exec_cluster" >&2
+                exit 1
+                ;;
+        esac
+
+        echo ""
+        echo "========================================================================"
+        echo "Starting self-evolve variant: ${display_name}"
+        echo "PROMPT_STYLE=${prompt_style}, USE_CLUSTER_MODE_SELF=${use_cluster}, LOG_SUFFIX=${log_suffix:-<none>}"
+        echo "========================================================================"
+
+        SELF_EVOLVE_SINGLE_VARIANT=specific \
+        PROMPT_STYLE="$prompt_style" \
+        USE_CLUSTER_MODE_SELF="$use_cluster" \
+        LOG_SUFFIX="$log_suffix" \
+        bash "$SCRIPT_DIR/bird_spider_qwen.sh" "$VERSION"
+
+        echo "Completed self-evolve variant: ${display_name}"
+    done
+
+    echo ""
+    echo "All self-evolve variants completed."
+    exit 0
+fi
+
 VERSION=${1:-${VERSION:-self-evolve}}
-LIMIT=${LIMIT:-200}
+LIMIT=${LIMIT:-0}
 DEBUG=${DEBUG:-1}
 DELAY=${DELAY:-0}
 DATASET=${DATASET:-}
 TP_SIZE=${TP_SIZE:-1}
 NUM_GPUS=${NUM_GPUS:-${RLAUNCH_GPU:-4}}
-GPU_GROUPS="${GPU_GROUPS:-0;1;2;3}"
+# GPU_GROUPS="${GPU_GROUPS:-0;1;2;3}"
+GPU_GROUPS="${GPU_GROUPS:-4;5;6;7}"
 export TTS2_AUTO_RLAUNCH=${TTS2_AUTO_RLAUNCH:-0}
 export LOCAL_DEBUG=${LOCAL_DEBUG:-0}
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 export RLAUNCH_GPU="${RLAUNCH_GPU:-${NUM_GPUS}}"
 export GPU_LAUNCHER="${GPU_LAUNCHER:-${PROJECT_ROOT}/sh/4gpu_luancher.sh}"
 source "${SCRIPT_DIR}/../../common_config.sh"
@@ -86,6 +178,16 @@ echo "========================================================================"
 
 trap '' HUP
 
+choose_free_port() {
+    python - <<'PY'
+import socket
+
+with socket.socket() as s:
+    s.bind(("127.0.0.1", 0))
+    print(s.getsockname()[1])
+PY
+}
+
 run_on_gpu_group() {
     local gpu_group=$1
     local script=$2
@@ -94,10 +196,14 @@ run_on_gpu_group() {
     local model_name=$5
     local enable_thinking=$6
     local dataset=$7
+    local master_port
+    master_port=$(choose_free_port)
     if [ "$DELAY" -gt 0 ] 2>/dev/null; then
         (
             sleep "$DELAY" && \
             CUDA_VISIBLE_DEVICES=$gpu_group \
+            MASTER_ADDR=127.0.0.1 \
+            MASTER_PORT=$master_port \
             TP_SIZE=$TP_SIZE \
             CHUNK_SIZE=$CHUNK_SIZE \
             VERSION=$VERSION \
@@ -108,13 +214,16 @@ run_on_gpu_group() {
             LOCAL_DEBUG=$LOCAL_DEBUG \
             DEBUG=$DEBUG \
             PROMPT_STYLE=$PROMPT_STYLE \
+            USE_CLUSTER_MODE_SELF=$USE_CLUSTER_MODE_SELF \
             LOG_SUFFIX=$LOG_SUFFIX \
             ENABLE_THINKING="$enable_thinking" \
             bash "$script" "$model_path" "$model_name"
         ) > "$log" 2>&1 &
-        echo "  GPUs $gpu_group: $model_name on $dataset (PID: $!) [delayed ${DELAY}s]"
+        echo "  GPUs $gpu_group: $model_name on $dataset (PID: $!, MASTER_PORT: $master_port) [delayed ${DELAY}s]"
     else
         CUDA_VISIBLE_DEVICES=$gpu_group \
+        MASTER_ADDR=127.0.0.1 \
+        MASTER_PORT=$master_port \
         TP_SIZE=$TP_SIZE \
         CHUNK_SIZE=$CHUNK_SIZE \
         VERSION=$VERSION \
@@ -125,10 +234,11 @@ run_on_gpu_group() {
         LOCAL_DEBUG=$LOCAL_DEBUG \
         DEBUG=$DEBUG \
         PROMPT_STYLE=$PROMPT_STYLE \
+        USE_CLUSTER_MODE_SELF=$USE_CLUSTER_MODE_SELF \
         LOG_SUFFIX=$LOG_SUFFIX \
         ENABLE_THINKING="$enable_thinking" \
         bash "$script" "$model_path" "$model_name" > "$log" 2>&1 &
-        echo "  GPUs $gpu_group: $model_name on $dataset (PID: $!)"
+        echo "  GPUs $gpu_group: $model_name on $dataset (PID: $!, MASTER_PORT: $master_port)"
     fi
 }
 
@@ -136,7 +246,7 @@ CASES=(
     "qwen2.5-coder-3b|models/qwen2.5-coder-3b|"
     "qwen2.5-coder-7b|models/qwen2.5-coder-7b|"
     "sql-r1-7b|models/sql-r1-7b|"
-    "qwen3-4b|models/qwen3-4b|"
+    "qwen3-4b|models/qwen3-4b|false"
 )
 
 for dataset in "${DATASETS[@]}"; do
@@ -152,7 +262,7 @@ for dataset in "${DATASETS[@]}"; do
     running=0
     for i in "${!CASES[@]}"; do
         IFS='|' read -r name model_path enable_thinking <<< "${CASES[$i]}"
-        log_dir="logs/multi_turn/${LIMIT_PREFIX}${LOG_VERSION}/${dataset}/${name}"
+        log_dir="logs/multi_turn/${LIMIT_PREFIX}${LOG_VERSION}/${M_LOG_TAG}/${dataset}/${name}"
         if [ -n "$LOG_TAG" ]; then
             log_dir="${log_dir}/${LOG_TAG}"
         fi
@@ -167,7 +277,7 @@ for dataset in "${DATASETS[@]}"; do
     done
 
     echo ""
-    monitor_dir="logs/multi_turn/${LIMIT_PREFIX}${LOG_VERSION}/${dataset}/{qwen2.5-coder-3b,qwen2.5-coder-7b,sql-r1-7b,qwen3-4b}"
+    monitor_dir="logs/multi_turn/${LIMIT_PREFIX}${LOG_VERSION}/${M_LOG_TAG}/${dataset}/{qwen2.5-coder-3b,qwen2.5-coder-7b,sql-r1-7b,qwen3-4b}"
     if [ -n "$LOG_TAG" ]; then
         monitor_dir="${monitor_dir}/${LOG_TAG}"
     fi

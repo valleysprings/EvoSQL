@@ -24,6 +24,8 @@ REWARD_LOG_DIR = os.environ.get('REWARD_LOG_DIR')
 if REWARD_LOG_DIR:
     os.makedirs(REWARD_LOG_DIR, exist_ok=True)
 
+SQLR1_REWARD_TIMEOUT_SECONDS = float(os.environ.get('SQLR1_REWARD_TIMEOUT_SECONDS', '30'))
+
 # Global counter for sample tracking
 _sample_counter = 0
 _counter_lock = threading.Lock()
@@ -159,7 +161,8 @@ def compute_score(data_source: str = None,
                  format_reward: int = 1,
                  **kwargs):
     """Computes comprehensive score for model response."""
-    del data_source, extra_info, format_reward, kwargs
+    del data_source, format_reward, kwargs
+    extra_info = extra_info or {}
     FORMAT_REWARD = 1
     EXEC_REWARD = 2
     RESULT_REWARD = 3
@@ -179,12 +182,14 @@ def compute_score(data_source: str = None,
     exec_status = None
 
     if format_correct and pred_sql:
-        db_path = os.path.join('data/SynSQL-2.5M/databases', db_name, db_name + '.sqlite')
+        db_path = str(extra_info.get('db_path', '') or '').strip()
+        if not db_path:
+            db_path = os.path.join('data/SynSQL-2.5M/databases', db_name, db_name + '.sqlite')
         pred_sql = re.sub(r'\s+', ' ', pred_sql)
 
         try:
             exec_status = func_timeout(
-                timeout=30,
+                timeout=SQLR1_REWARD_TIMEOUT_SECONDS,
                 func=eval_exec_match,
                 args=(db_path, pred_sql, gold_sql),
                 kwargs={

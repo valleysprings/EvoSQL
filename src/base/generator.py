@@ -8,7 +8,7 @@ Two responsibilities:
 All prompt building logic is integrated here - no external wrappers.
 """
 
-from typing import List, Dict, Callable
+from typing import List, Dict, Callable, Optional
 
 from utils.parser.llm import (
     parse_auxiliary_sql_response,
@@ -28,6 +28,43 @@ from prompt.generator import (
 # =============================================================================
 
 MAX_RESULT_PREVIEW_CHARS = 2000
+
+
+def get_cluster_sql_variants(cand, max_variants: Optional[int] = None) -> List[str]:
+    """Return de-duplicated SQL variants attached to a cluster representative."""
+    raw_sqls = getattr(cand, 'cluster_sqls', None) or [getattr(cand, 'sql', '')]
+    seen = set()
+    sqls = []
+    for sql in raw_sqls:
+        sql = (sql or '').strip()
+        if not sql or sql in seen:
+            continue
+        seen.add(sql)
+        sqls.append(sql)
+        if max_variants is not None and max_variants > 0 and len(sqls) >= max_variants:
+            break
+    return sqls
+
+
+def format_sql_variants(sqls: List[str], max_variants: Optional[int] = None) -> str:
+    """Format one or more SQL variants for a prompt card."""
+    if max_variants is not None and max_variants > 0:
+        sqls = sqls[:max_variants]
+    if len(sqls) <= 1:
+        sql = sqls[0] if sqls else ""
+        return f"""**SQL:**
+```sql
+{sql}
+```"""
+
+    parts = ["**SQL variants in this cluster (deduplicated):**"]
+    for idx, sql in enumerate(sqls, 1):
+        parts.append(f"""Variant {idx}:
+```sql
+{sql}
+```""")
+    return "\n".join(parts)
+
 
 def format_exec_status(exec_info: dict, result_preview_rows: int = 10) -> str:
     """
@@ -70,6 +107,25 @@ def format_exec_status(exec_info: dict, result_preview_rows: int = 10) -> str:
     return "Invalid SQL"
 
 
+def format_candidate_score_status(cand) -> str:
+    parts = []
+    reward_score = getattr(cand, 'reward_score', None)
+    pairwise_utility = getattr(cand, 'pairwise_utility', None)
+    utility = getattr(cand, 'utility', None)
+    confidence = getattr(cand, 'confidence', None)
+
+    if reward_score is not None:
+        parts.append(f"reward_score={reward_score:.4f}")
+    if pairwise_utility is not None:
+        parts.append(f"pairwise_utility={pairwise_utility:.4f}")
+    if utility is not None:
+        parts.append(f"utility={utility:.4f}")
+    elif confidence is not None and confidence >= 0:
+        parts.append(f"confidence={confidence:.2f}")
+
+    return ", ".join(parts)
+
+
 def build_cluster_aggregation_prompt(
     schema: str,
     question: str,
@@ -80,16 +136,23 @@ def build_cluster_aggregation_prompt(
     best_cluster: int = 1,
     cumulative_summary: str = "",
     result_preview_rows: int = 10,
+    max_sql_variants: Optional[int] = None,
 ) -> str:
     clusters_section = ""
     for i, (rep, size) in enumerate(zip(cluster_reps, cluster_sizes), 1):
         exec_status = format_exec_status(rep.exec_info, result_preview_rows)
+        sql_block = format_sql_variants(
+            get_cluster_sql_variants(rep, max_variants=max_sql_variants),
+            max_variants=max_sql_variants,
+        )
+        score_status = format_candidate_score_status(rep)
+        score_line = f"**Score:** {score_status}\n" if score_status else ""
+        issue_line = f"**Issue:** {rep.issues}\n" if getattr(rep, 'issues', None) else ""
         clusters_section += f"""### Cluster {i} (size={size})
-**SQL:**
-```sql
-{rep.sql}
-```
+{sql_block}
 **Execution:** {exec_status}
+{score_line}
+{issue_line}
 
 """
     prompt = build_raw_cluster_aggregation_prompt(
@@ -145,6 +208,9 @@ def build_aggregated_mutation_prompt(
 ```
 **Execution:** {exec_status}
 """
+        score_status = format_candidate_score_status(cand)
+        if score_status:
+            candidates_section += f"**Score:** {score_status}\n"
         if issues:
             candidates_section += f"**Issue:** {issues}\n"
 
@@ -250,13 +316,17 @@ def build_aggregated_mutation_adaptive_prompt(
 def build_none_exec_aggregate_prompt(
     question: str,
     candidate_answers: List[str],
+    schema: str = "",
+    hint: str = "",
 ) -> str:
     """
     Build aggregation prompt without execution info.
 
     Args:
-        question: Original problem statement (with database schema for SQL).
+        question: Original question text.
         candidate_answers: List of candidate SQL strings
+        schema: Database schema.
+        hint: Question-specific hint.
 
     Returns:
         Formatted user message string
@@ -264,24 +334,40 @@ def build_none_exec_aggregate_prompt(
     parts = []
     for i, ans in enumerate(candidate_answers, 1):
         ans_str = (ans or "").strip()
-        parts.append(f"---- Candidate {i} ----\n{ans_str}\n")
-    return build_raw_none_exec_aggregate_prompt(question, "".join(parts).rstrip())
+        parts.append(f"""### Candidate {i}
+**SQL:**
+```sql
+{ans_str}
+```
+
+""")
+    return build_raw_none_exec_aggregate_prompt(
+        schema=schema,
+        question=question,
+        hint=hint,
+        candidate_blocks="".join(parts).rstrip(),
+        num_candidates=len(candidate_answers),
+    )
 
 
 def build_exec_aggregate_prompt(
     question: str,
     candidates_with_exec_info: list,
     result_preview_rows: int = 10,
-    use_cluster_mode: bool = False
+    use_cluster_mode: bool = False,
+    schema: str = "",
+    hint: str = "",
 ) -> str:
     """
     Build aggregation prompt with execution info.
 
     Args:
-        question: Original problem statement (orig_prompt)
+        question: Original question text.
         candidates_with_exec_info: List of dicts with exec info
         result_preview_rows: Number of result rows to show
         use_cluster_mode: Whether candidates represent cluster representatives
+        schema: Database schema.
+        hint: Question-specific hint.
 
     Returns:
         Formatted user message string
@@ -306,16 +392,16 @@ def build_exec_aggregate_prompt(
         sql_str = (sql_str or "").strip()
 
         if exec_info.get('timeout'):
-            status = "[TIMEOUT]"
+            status = "Timeout"
             result_preview = ""
         elif not exec_info.get('syntax_valid'):
             error = exec_info.get('error_msg', 'unknown error')
-            status = f"[SYNTAX ERROR: {error}]"
+            status = f"Syntax error: {error}"
             result_preview = ""
         elif exec_info.get('has_result'):
             num_rows = exec_info.get('num_rows', '?')
             result = exec_info.get('result', [])
-            status = f"[HAS RESULT: {num_rows} rows]"
+            status = f"OK: {num_rows} rows"
             if result:
                 preview_rows = result[:result_preview_rows]
                 preview_str = str(preview_rows)
@@ -327,12 +413,33 @@ def build_exec_aggregate_prompt(
             else:
                 result_preview = ""
         else:
-            status = "[EMPTY RESULT]"
+            status = "Empty result (0 rows)"
             result_preview = ""
 
-        parts.append(f"---- Candidate {i} {status} ----\n{sql_str}{result_preview}\n")
+        card_label = "Cluster" if use_cluster_mode else "Candidate"
+        sql_block = (
+            format_sql_variants(get_cluster_sql_variants(cand))
+            if use_cluster_mode
+            else f"""**SQL:**
+```sql
+{sql_str}
+```"""
+        )
 
-    return build_raw_exec_aggregate_prompt(question, "".join(parts).rstrip(), use_cluster_mode)
+        parts.append(f"""### {card_label} {i}
+{sql_block}
+**Execution:** {status}{result_preview}
+
+""")
+
+    return build_raw_exec_aggregate_prompt(
+        schema=schema,
+        question=question,
+        hint=hint,
+        candidate_blocks="".join(parts).rstrip(),
+        use_cluster_mode=use_cluster_mode,
+        num_candidates=len(sorted_candidates),
+    )
 
 
 # =============================================================================
@@ -420,17 +527,19 @@ def build_aggregated_prompt(
             experience=experience or []
         )
     elif method == "self-evolve_exec":
-        formatted_question = f"Schema:\n{schema}\n\nQuestion: {question}\nHint: {hint}"
         prompt = build_exec_aggregate_prompt(
-            question=formatted_question,
+            schema=schema,
+            question=question,
+            hint=hint,
             candidates_with_exec_info=candidates,
             use_cluster_mode=getattr(problem, 'use_cluster_mode', False)
         )
     elif method == "self-evolve_no_exec":
-        formatted_question = f"Schema:\n{schema}\n\nQuestion: {question}\nHint: {hint}"
         candidate_sqls = [c.sql for c in candidates]
         prompt = build_none_exec_aggregate_prompt(
-            question=formatted_question,
+            schema=schema,
+            question=question,
+            hint=hint,
             candidate_answers=candidate_sqls
         )
     else:  # co-evolve

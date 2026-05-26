@@ -50,6 +50,39 @@ from typing import List, Dict, Any, Optional
 import numpy as np
 
 
+def _candidate_diversity_key(cand: Any) -> tuple:
+    try:
+        from memory.score import execution_cluster_key
+        key = execution_cluster_key(cand)
+        if key is not None:
+            return key
+    except Exception:
+        pass
+    sql = (getattr(cand, 'sql', '') or '').strip()
+    return ('sql', sql)
+
+
+def attach_cluster_sqls(rep: Any, cluster_members: List[Any]) -> Any:
+    """Attach de-duplicated SQL variants from a cluster to its representative."""
+    seen = set()
+    sqls = []
+    ordered_members = [rep] + sorted(
+        [c for c in cluster_members if c is not rep],
+        key=lambda c: getattr(c, 'created_iter', 0),
+        reverse=True,
+    )
+    for cand in ordered_members:
+        sql = (getattr(cand, 'sql', '') or '').strip()
+        if not sql or sql in seen:
+            continue
+        seen.add(sql)
+        sqls.append(sql)
+
+    setattr(rep, 'cluster_sqls', sqls)
+    setattr(rep, 'cluster_size', len(cluster_members))
+    return rep
+
+
 # =============================================================================
 # Greedy Selection (Top-K by utility)
 # =============================================================================
@@ -171,9 +204,9 @@ def uniform_cluster_sampling(
     strategy: str = 'random',
 ) -> List[Any]:
     """
-    Uniform sampling from execution result clusters (for self-evolve cluster mode).
+    Uniform sampling from execution-outcome clusters (for self-evolve cluster mode).
 
-    Groups candidates by result_hash, then uniformly samples M clusters.
+    Groups candidates by execution outcome, then uniformly samples M clusters.
     Returns one representative per selected cluster.
 
     Args:
@@ -195,21 +228,22 @@ def uniform_cluster_sampling(
     else:
         pool = candidates
 
-    # Group by result_hash
+    # Group by execution outcome, including error/empty/timeout clusters.
+    from memory.score import execution_cluster_key
     clusters = defaultdict(list)
     for c in pool:
-        result_hash = c.exec_info.get('result_hash')
-        if result_hash:
-            clusters[result_hash].append(c)
+        key = execution_cluster_key(c)
+        if key is not None:
+            clusters[key].append(c)
 
     if not clusters:
-        return []
+        return random_select(pool, M, seed)
 
     # Get one representative per cluster (most recent)
     cluster_reps = []
     for cluster_members in clusters.values():
         rep = max(cluster_members, key=lambda c: c.created_iter)
-        cluster_reps.append(rep)
+        cluster_reps.append(attach_cluster_sqls(rep, cluster_members))
 
     # Uniform sampling from clusters
     if len(cluster_reps) <= M:
@@ -238,7 +272,7 @@ def softmax_sampling_clusters(
     - Cluster scoring mode: Reduces LLM calls by scoring only cluster representatives
     - Cluster sampling mode (this function): Samples M clusters instead of M candidates
 
-    Groups candidates by execution result (result_hash), computes cluster-level
+    Groups candidates by execution outcome, computes cluster-level
     utility (max utility within cluster), applies softmax, and samples M clusters
     without replacement. Each cluster contributes one representative to aggregation.
 
@@ -262,12 +296,14 @@ def softmax_sampling_clusters(
     """
     from collections import defaultdict
 
-    # Group candidates by result_hash
+    # Group candidates by execution outcome. This includes invalid/empty/timeout
+    # outcomes so cluster-mode mutation can repair them in later rounds.
+    from memory.score import execution_cluster_key
     clusters = defaultdict(list)
     for cand in candidates:
-        result_hash = cand.exec_info.get('result_hash')
-        if result_hash and cand.valid:
-            clusters[result_hash].append(cand)
+        key = execution_cluster_key(cand)
+        if key is not None:
+            clusters[key].append(cand)
 
     if not clusters:
         return []
@@ -276,7 +312,7 @@ def softmax_sampling_clusters(
     cluster_reps = []
     for cluster_members in clusters.values():
         rep = max(cluster_members, key=lambda c: c.utility)
-        cluster_reps.append(rep)
+        cluster_reps.append(attach_cluster_sqls(rep, cluster_members))
 
     # If fewer than M clusters, return all
     if len(cluster_reps) <= M:
@@ -352,9 +388,10 @@ def softmax_sampling(
     Returns:
         List of groups, each group is list of M candidates
     """
-    # All pool candidates are eligible for selection.
-    # Utility scores determine probability (unscored candidates get utility=0 → low prob).
-    eligible = list(candidates)
+    # Utility sampling uses the de-duplicated Q_{<=t}: repeated SQL strings
+    # refresh their latest timestamp instead of adding another sample.
+    from memory.score import latest_sql_representatives
+    eligible = latest_sql_representatives(list(candidates))
 
     if not eligible:
         return []
@@ -381,12 +418,34 @@ def softmax_sampling(
     groups = []
     selected_set = set()
 
+    all_indices = np.arange(len(eligible))
     for g in range(num_groups):
         if len(eligible) <= M:
             group = list(eligible)
         else:
-            indices = rng.choice(len(eligible), size=M, replace=False, p=probs)
-            group = [eligible[i] for i in indices]
+            sampled_indices = rng.choice(
+                all_indices,
+                size=len(eligible),
+                replace=False,
+                p=probs,
+            )
+            group = []
+            seen_group_keys = set()
+            duplicate_backfill = []
+            for idx in sampled_indices:
+                cand = eligible[int(idx)]
+                key = _candidate_diversity_key(cand)
+                if key in seen_group_keys:
+                    duplicate_backfill.append(cand)
+                    continue
+                seen_group_keys.add(key)
+                group.append(cand)
+                if len(group) >= M:
+                    break
+            for cand in duplicate_backfill:
+                if len(group) >= M:
+                    break
+                group.append(cand)
         groups.append(group)
 
         # Update selection_count on each unique candidate

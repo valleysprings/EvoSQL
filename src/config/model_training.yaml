@@ -61,7 +61,7 @@ model_training:
         gpu_memory_utilization: 0.55
         max_num_batched_tokens: 16384
         max_num_seqs: 512
-        n: 2
+        n: 8
         log_prob_micro_batch_size: 8
         agent_num_workers_per_gpu: 4
       trainer:
@@ -88,7 +88,7 @@ model_training:
         gpu_memory_utilization: 0.50
         max_num_batched_tokens: 16384
         max_num_seqs: 512
-        n: 2
+        n: 8
         log_prob_micro_batch_size: 4
         agent_num_workers_per_gpu: 4
       trainer:
@@ -115,7 +115,7 @@ model_training:
         gpu_memory_utilization: 0.76
         max_num_batched_tokens: 65536
         max_num_seqs: 1536
-        n: 2
+        n: 8
         log_prob_micro_batch_size: 32
         agent_num_workers_per_gpu: 8
       trainer:
@@ -142,7 +142,7 @@ model_training:
         gpu_memory_utilization: 0.74
         max_num_batched_tokens: 65536
         max_num_seqs: 1024
-        n: 2
+        n: 8
         log_prob_micro_batch_size: 16
         agent_num_workers_per_gpu: 8
       trainer:
@@ -169,7 +169,7 @@ model_training:
         gpu_memory_utilization: 0.78
         max_num_batched_tokens: 131072
         max_num_seqs: 2048
-        n: 2
+        n: 8
         log_prob_micro_batch_size: 64
         agent_num_workers_per_gpu: 8
       trainer:
@@ -196,7 +196,7 @@ model_training:
         gpu_memory_utilization: 0.76
         max_num_batched_tokens: 131072
         max_num_seqs: 1536
-        n: 2
+        n: 8
         log_prob_micro_batch_size: 32
         agent_num_workers_per_gpu: 8
       trainer:

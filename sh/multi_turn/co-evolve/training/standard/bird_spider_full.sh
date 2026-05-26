@@ -3,7 +3,7 @@
 #
 # Default: evaluates qwen2.5-coder-3b and qwen3-4b-nothink on BIRD + Spider-dev,
 # using TP=2 GPU groups. Full checkpoints are saved as FSDP shards under:
-#   checkpoints/training/sdpo/full/<stage>/<train_dataset>/<model>/global_step_<step>/actor
+#   checkpoints/training/sdpo/full/<train_dataset>/<stage>/<model>/global_step_<step>/actor
 # Missing merged HuggingFace models are created automatically.
 #
 # MODEL_GROUP=small: qwen2.5-coder-3b, qwen3-4b-nothink
@@ -24,8 +24,7 @@ TRAIN_DATASET=${TRAIN_DATASET:-bird}
 STAGE_DIR=${STAGE_DIR:-stage2_gt}
 MODEL_GROUP=${MODEL_GROUP:-small}
 SDPO_CHECKPOINT_BASE=${SDPO_CHECKPOINT_BASE:-${REPO_ROOT}/checkpoints/training/sdpo}
-FULL_CHECKPOINT_ROOT=${FULL_CHECKPOINT_ROOT:-${CHECKPOINT_ROOT:-${SDPO_CHECKPOINT_BASE}/full/${STAGE_DIR}/${TRAIN_DATASET}}}
-MERGED_ROOT=${MERGED_ROOT:-${SDPO_CHECKPOINT_BASE}/merged/full/${STAGE_DIR}/${TRAIN_DATASET}}
+FULL_CHECKPOINT_ROOT=${FULL_CHECKPOINT_ROOT:-${CHECKPOINT_ROOT:-${SDPO_CHECKPOINT_BASE}/full/${TRAIN_DATASET}/${STAGE_DIR}}}
 GPU_GROUPS=${GPU_GROUPS:-0,1;2,3}
 AUTO_MERGE=${AUTO_MERGE:-1}
 DATASET=${DATASET:-}
@@ -120,7 +119,7 @@ resolve_full_model() {
   fi
 
   local step_dir="${model_dir}/global_step_${step}"
-  local merged="${MERGED_ROOT}/${selector}/global_step_${step}"
+  local merged="${step_dir}_merged"
 
   if [ -f "${merged}/config.json" ] && has_hf_weights "$merged"; then
     echo "${merged}|$(format_model_tag "${selector}-sdpo-full-s${step}")|$(enable_thinking_for "$selector")"
@@ -219,7 +218,7 @@ echo "========================================================================"
 echo "${RUN_FAMILY} training full eval | TP=${TP_SIZE} | GPU_GROUPS=${GPU_GROUPS}"
 echo "Model group: ${MODEL_GROUP}"
 echo "Checkpoint root: ${FULL_CHECKPOINT_ROOT}"
-echo "Merged root: ${MERGED_ROOT}"
+echo "Merged checkpoints: global_step_<step>_merged beside each checkpoint step"
 echo "Models: ${MODEL_LIST}"
 echo "Datasets: ${DATASETS[*]}"
 echo "Cases: ${#CASES[@]}"

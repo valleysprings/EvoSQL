@@ -49,6 +49,68 @@ def get_nested(d: dict, *keys, default=None):
     return d
 
 
+def _normalize_optional_model_path(value):
+    """Normalize optional model path values from config/env/CLI."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.lower() in {"none", "null", "sync", "same", "same-model"}:
+        return None
+    return text
+
+
+def require_nested(d: dict, *keys):
+    """Get a required nested config value, raising if it is absent."""
+    value = get_nested(d, *keys, default=None)
+    if value is None:
+        path = ".".join(str(k) for k in keys)
+        raise KeyError(f"Missing required config value: {path}")
+    return value
+
+
+def require_config_int(config: dict, *keys, env_name: str = None) -> int:
+    """Read an integer from env override or required config value."""
+    raw = os.environ.get(env_name) if env_name else None
+    if raw is None:
+        raw = require_nested(config, *keys)
+    try:
+        return int(raw)
+    except Exception as exc:
+        path = ".".join(str(k) for k in keys)
+        source = env_name if raw is not None and env_name and os.environ.get(env_name) is not None else path
+        raise ValueError(f"Expected integer for {source}, got {raw!r}") from exc
+
+
+def require_config_float(config: dict, *keys, env_name: str = None) -> float:
+    """Read a float from env override or required config value."""
+    raw = os.environ.get(env_name) if env_name else None
+    if raw is None:
+        raw = require_nested(config, *keys)
+    try:
+        return float(raw)
+    except Exception as exc:
+        path = ".".join(str(k) for k in keys)
+        source = env_name if raw is not None and env_name and os.environ.get(env_name) is not None else path
+        raise ValueError(f"Expected float for {source}, got {raw!r}") from exc
+
+
+def require_config_bool(config: dict, *keys, env_name: str = None) -> bool:
+    """Read a boolean from env override or required config value."""
+    raw = os.environ.get(env_name) if env_name else None
+    if raw is None:
+        raw = require_nested(config, *keys)
+    if isinstance(raw, bool):
+        return raw
+    value = str(raw).strip().lower()
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    path = ".".join(str(k) for k in keys)
+    source = env_name if raw is not None and env_name and os.environ.get(env_name) is not None else path
+    raise ValueError(f"Expected boolean for {source}, got {raw!r}")
+
+
 def create_parser(config: dict = None):
     """Create argument parser with yaml defaults."""
     if config is None:
@@ -65,8 +127,13 @@ def create_parser(config: dict = None):
                        help="Model name or path")
     parser.add_argument("--model-tag", type=str, default=None,
                        help="Optional model tag override used for logs/output naming")
-    parser.add_argument("--critic-model", type=str,
-                       default=get_nested(config, 'model', 'critic_path'),
+    parser.add_argument("--critic-model", type=_normalize_optional_model_path,
+                       default=_normalize_optional_model_path(
+                           os.environ.get(
+                               "TTS2_CRITIC_MODEL",
+                               get_nested(config, 'model', 'critic_path'),
+                           )
+                       ),
                        help="Separate critic model (if different from --model)")
     parser.add_argument("--dataset", type=str,
                        default=get_nested(config, 'dataset', 'name', default='bird'),
@@ -92,9 +159,14 @@ def create_parser(config: dict = None):
                        default=get_nested(config, 'sharding', 'chunk_size'),
                        help="Process dataset in chunks of this size (reduces memory, model loaded once)")
 
-    # Resume
-    parser.add_argument("--resume", action="store_true",
-                       default=get_nested(config, 'control', 'resume', default=False))
+    # Resume from the post-elicit checkpoint state. This does not rerun round 0.
+    parser.add_argument("--resume-from-elicit", "--resume", action="store_true",
+                       dest="resume_from_elicit",
+                       default=get_nested(
+                           config, 'control', 'resume_from_elicit',
+                           default=get_nested(config, 'control', 'resume', default=False),
+                       ),
+                       help="Load the elicit checkpoint and continue from iteration 1")
 
     # Output (required via CLI)
     parser.add_argument("--output", type=str, required=True, help="Output directory")
@@ -147,6 +219,9 @@ def create_parser(config: dict = None):
                        choices=["no_exec", "exec"])
     parser.add_argument("--markovian", action="store_true",
                        default=get_nested(config, 'self_evolve', 'markovian', default=False))
+    parser.add_argument("--selection-strategy", type=str,
+                       default=get_nested(config, 'selection', 'uniform_strategy'),
+                       choices=["random", "exec_first"])
 
     # Co-evolve specific
     parser.add_argument("--valid-ratio-threshold", type=float,
@@ -155,6 +230,9 @@ def create_parser(config: dict = None):
                        default=get_nested(config, 'consistency', 'consistency_threshold', default=0.9))
     parser.add_argument("--force-evolve", action="store_true",
                        default=get_nested(config, 'co_evolve', 'force_evolve', default=False))
+    parser.add_argument("--min-rounds", type=int,
+                       default=get_nested(config, 'co_evolve', 'min_rounds', default=0),
+                       help="Minimum evolution rounds before problem-level early stop can trigger")
     parser.add_argument("--none-supplement-ratio", type=float,
                        default=get_nested(config, 'co_evolve', 'none_supplement_ratio', default=0.5))
     parser.add_argument("--max-candidates-per-target", type=int,
@@ -166,9 +244,11 @@ def create_parser(config: dict = None):
                        default=get_nested(config, 'co_evolve', 'group_critic_prompt'),
                        choices=["1_score", "4_score"],
                        help="Group critic prompt variant: one scalar score or four rubric scores")
+    parser.add_argument("--critic-output-checklist", action="store_true",
+                       default=get_nested(config, 'co_evolve', 'critic_output_checklist', default=False),
+                       help="Add a strict output-column/order checklist to critic prompts")
     parser.add_argument("--use-cluster-mode", action="store_true",
-                       default=(get_nested(config, 'self_evolve', 'use_cluster_mode', default=None) or
-                                get_nested(config, 'co_evolve', 'use_cluster_mode', default=False)),
+                       default=None,
                        help="Use cluster-based selection/aggregation (execution equivalence clustering)")
     parser.add_argument("--cluster-no-score", action="store_true",
                        default=False,
@@ -182,6 +262,27 @@ def create_parser(config: dict = None):
     parser.add_argument("--tau", type=float,
                        default=get_nested(config, 'co_evolve', 'tau', default=5.0),
                        help="tau: min confidence for consistency count (Eq. 8)")
+    parser.add_argument("--early-stop-tau", type=float,
+                       default=get_nested(config, 'co_evolve', 'early_stop_tau', default=None),
+                       help="Optional tau override used only by consistency-based early stop")
+    parser.add_argument("--topk-tiebreak", type=str,
+                       default=get_nested(config, 'selection', 'topk_tiebreak', default='newer'),
+                       choices=["newer", "older", "shorter"],
+                       help="Tie-break for utility-ranked top-K candidates")
+    parser.add_argument("--new-candidate-utility-margin", type=float,
+                       default=get_nested(config, 'selection', 'new_candidate_utility_margin', default=0.0),
+                       help="Subtract this margin from candidates created after round 0 during final top-K ranking")
+    parser.add_argument("--consistency-bonus-cap", type=float,
+                       default=get_nested(config, 'co_evolve', 'consistency_bonus_cap', default=None),
+                       help="Optional raw cap for consistency_bonus before applying consistency_weight")
+    parser.add_argument("--consistency-bonus-require-tau-recipient", action="store_true",
+                       default=get_nested(
+                           config,
+                           'co_evolve',
+                           'consistency_bonus_require_tau_recipient',
+                           default=False,
+                       ),
+                       help="Only award consistency bonus to candidates whose confidence is >= tau")
 
     # Reward model reranker
     pairwise_reward_config_for_arg = config.get('pairwise_reward')
@@ -241,10 +342,13 @@ def create_parser(config: dict = None):
                        default=get_nested(config, 'control', 'inference_only', default=False))
     parser.add_argument("--eval-only", action="store_true",
                        default=get_nested(config, 'control', 'eval_only', default=False))
+    parser.add_argument("--best-of-k-rerank", action="store_true",
+                       default=get_nested(config, 'evaluation', 'best_of_k_rerank'),
+                       help="In eval-only mode, load the critic/model and compute greedy(bestofK)")
 
     # Evaluation
     parser.add_argument("--eval-K-values", type=str,
-                       default=get_nested(config, 'evaluation', 'K_values', default='4,8,16'))
+                       default=get_nested(config, 'evaluation', 'K_values'))
 
     return parser
 
@@ -262,6 +366,7 @@ def parse_args():
     # Full parse with config defaults
     parser = create_parser(config)
     args = parser.parse_args()
+    args.critic_model = _normalize_optional_model_path(args.critic_model)
 
     # Verbose mode
     args.verbose = args.debug
@@ -285,9 +390,19 @@ def parse_args():
     # Inject LLM sampling parameters from llm_config.yaml (single source of truth)
     from config import load_config as load_llm_config
     llm_config = load_llm_config()
-    args.temperature = llm_config['generation']['temperature']
+    args.temperature = require_config_float(
+        llm_config,
+        'generation',
+        'temperature',
+        env_name='TTS2_GENERATION_TEMPERATURE',
+    )
     args.max_tokens = llm_config['generation']['max_tokens']
-    args.verifier_temperature = llm_config['critic']['temperature']
+    args.verifier_temperature = require_config_float(
+        llm_config,
+        'critic',
+        'temperature',
+        env_name='TTS2_CRITIC_TEMPERATURE',
+    )
     args.verifier_max_tokens = llm_config['critic']['max_tokens']
 
     co_evolve_config = config.get('co_evolve')
@@ -297,6 +412,16 @@ def parse_args():
             f"Missing evolve_config.yaml field: co_evolve.{key}"
         )
     args.add_consistency_bonus = bool(co_evolve_config['add_consistency_bonus'])
+    if args.early_stop_tau is None:
+        args.early_stop_tau = args.tau
+
+    if args.use_cluster_mode is None:
+        if args.method == "self-evolve":
+            args.use_cluster_mode = bool(get_nested(config, 'self_evolve', 'use_cluster_mode'))
+        elif args.method == "co-evolve":
+            args.use_cluster_mode = bool(get_nested(config, 'co_evolve', 'use_cluster_mode'))
+        else:
+            args.use_cluster_mode = False
 
     pairwise_reward_config = config.get('pairwise_reward')
     if args.pairwise_reward:

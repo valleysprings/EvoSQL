@@ -22,8 +22,7 @@ TRAIN_DATASET=${TRAIN_DATASET:-bird}
 STAGE_DIR=${STAGE_DIR:-stage2_gt}
 MODEL_GROUP=${MODEL_GROUP:-small}
 SDPO_CHECKPOINT_BASE=${SDPO_CHECKPOINT_BASE:-${REPO_ROOT}/checkpoints/training/sdpo}
-LORA_CHECKPOINT_ROOT=${LORA_CHECKPOINT_ROOT:-${SDPO_CHECKPOINT_BASE}/lora/${STAGE_DIR}/${TRAIN_DATASET}}
-MERGED_ROOT=${MERGED_ROOT:-${SDPO_CHECKPOINT_BASE}/merged/lora/${STAGE_DIR}/${TRAIN_DATASET}}
+LORA_CHECKPOINT_ROOT=${LORA_CHECKPOINT_ROOT:-${SDPO_CHECKPOINT_BASE}/lora/${TRAIN_DATASET}/${STAGE_DIR}}
 GPU_GROUPS=${GPU_GROUPS:-0,1;2,3}
 AUTO_MERGE=${AUTO_MERGE:-1}
 DATASET=${DATASET:-}
@@ -98,6 +97,13 @@ format_model_tag() {
   echo "$tag"
 }
 
+base_model_for() {
+  case "$1" in
+    qwen3-4b|qwen3-4b-nothink|qwen3-4b-think) echo "models/qwen3-4b" ;;
+    *) echo "models/$1" ;;
+  esac
+}
+
 resolve_lora_model() {
   local selector="$1"
   local step
@@ -107,14 +113,21 @@ resolve_lora_model() {
     return 1
   fi
 
-  local merged="${MERGED_ROOT}/${selector}/global_step_${step}"
+  local step_dir="${LORA_CHECKPOINT_ROOT}/${selector}/global_step_${step}"
+  local merged="${step_dir}_merged"
   if [ ! -f "${merged}/config.json" ]; then
     if [ "$AUTO_MERGE" = "1" ]; then
-      MODEL_SELECTOR="$selector" STEP="$step" MERGED_ROOT="$MERGED_ROOT" CHECKPOINT_ROOT="$LORA_CHECKPOINT_ROOT" OVERWRITE=1 \
-        bash "${REPO_ROOT}/sh/training/merge_lora/merge_lora.sh" >&2
+      local adapter_dir="${step_dir}/actor/lora_adapter"
+      local base_model
+      base_model="$(base_model_for "$selector")"
+      python "${REPO_ROOT}/src/utils/training/merge_lora_adapter.py" \
+        --base-model "$base_model" \
+        --lora-adapter "$adapter_dir" \
+        --output-dir "$merged" \
+        --overwrite >&2
     else
       echo "Merged LoRA model missing: ${merged}" >&2
-      echo "Run: MODEL_SELECTOR=${selector} STEP=${step} bash ${REPO_ROOT}/sh/training/merge_lora/merge_lora.sh" >&2
+      echo "Run: python ${REPO_ROOT}/src/utils/training/merge_lora_adapter.py --base-model $(base_model_for "$selector") --lora-adapter ${step_dir}/actor/lora_adapter --output-dir ${merged} --overwrite" >&2
       return 1
     fi
   fi
@@ -188,7 +201,7 @@ echo "${RUN_FAMILY} training LoRA eval | TP=${TP_SIZE} | GPU_GROUPS=${GPU_GROUPS
 echo "Model group: ${MODEL_GROUP}"
 echo "Models: ${MODEL_LIST}"
 echo "LoRA checkpoint root: ${LORA_CHECKPOINT_ROOT}"
-echo "Merged root: ${MERGED_ROOT}"
+echo "Merged checkpoints: global_step_<step>_merged beside each checkpoint step"
 echo "Datasets: ${DATASETS[*]}"
 echo "Cases: ${#CASES[@]}"
 echo "========================================================================"

@@ -15,7 +15,7 @@ except ImportError:  # pragma: no cover - dependency may be absent in lightweigh
             kwargs = {}
         return func(*args, **kwargs)
 
-from prompt.sdpo import SDPO_STAGE1_EXEC_TEACHER_BLOCK_TEMPLATE
+from prompt.sdpo import DEDUCTION_TEACHER_BLOCK_TEMPLATE
 from trainer.rewards.sdpo_noop import _compute_validation_ex
 from trainer.rewards.single_turn import extract_solution, validate_response_structure
 from utils.training.sql_execution_feedback import (
@@ -67,7 +67,7 @@ def compute_score(
         except Exception as exc:  # pragma: no cover - defensive
             exec_result = {"status": "EXEC_ERROR", "error": str(exc)}
 
-    world_model_exec_block = SDPO_STAGE1_EXEC_TEACHER_BLOCK_TEMPLATE.format(
+    world_model_exec_block = DEDUCTION_TEACHER_BLOCK_TEMPLATE.format(
         execution_result=_format_exec_result(exec_result)
     ).strip()
 

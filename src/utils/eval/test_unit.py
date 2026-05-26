@@ -18,13 +18,52 @@ import os
 import sys
 import re
 import json
+import math
+import pickle
 import unittest
 import tempfile
 import sqlite3
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../..'))  # src/
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../multi_turn'))
+
+
+class _FakeEvalCandidate:
+    def __init__(self, sql, utility, result_hash, created_iter=0):
+        self.sql = sql
+        self.raw_response = sql
+        self.utility = utility
+        self.created_iter = created_iter
+        self.valid = True
+        self.exec_info = {
+            "syntax_valid": True,
+            "has_result": True,
+            "result_hash": result_hash,
+            "result": [(result_hash,)],
+        }
+
+
+class _FakeEvalPool:
+    def __init__(self, raw_candidates, distinct_candidates):
+        self.raw_candidates = raw_candidates
+        self.distinct_candidates = distinct_candidates
+        self.candidates = list(raw_candidates)
+        self.current_iter = 0
+        self.problem_meta = {
+            "global_problem_idx": 0,
+            "db_id": "db",
+            "question": "q",
+            "gold_sql": "SELECT 1",
+        }
+
+    def get_top_k(self, k, t=None, valid_only=False, deduplicate_results=True):
+        candidates = self.distinct_candidates if deduplicate_results else self.raw_candidates
+        return list(candidates)[:k]
+
+    def get_by_iter_leq(self, t, valid_only=False):
+        return list(self.candidates)
 
 
 # ============================================================================
@@ -35,11 +74,10 @@ class TestIterationPrompts(unittest.TestCase):
     """Test self-evolve prompt templates."""
 
     def setUp(self):
-        self.test_question = """Database Schema:
-CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, age INTEGER);
-CREATE TABLE orders (id INTEGER, user_id INTEGER, amount REAL);
-
-Question: Find all users who have placed orders over $100"""
+        self.test_schema = """CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, age INTEGER);
+CREATE TABLE orders (id INTEGER, user_id INTEGER, amount REAL);"""
+        self.test_question = "Find all users who have placed orders over $100"
+        self.test_hint = "Use orders.amount to filter large orders."
 
     @staticmethod
     def _mock_cand(**kwargs):
@@ -61,10 +99,18 @@ Question: Find all users who have placed orders over $100"""
             "SELECT * FROM users",
             "SELECT name FROM users WHERE id IN (SELECT user_id FROM orders WHERE amount > 100)",
         ]
-        prompt = build_none_exec_aggregate_prompt(self.test_question, candidates)
+        prompt = build_none_exec_aggregate_prompt(
+            self.test_question,
+            candidates,
+            schema=self.test_schema,
+            hint=self.test_hint,
+        )
 
         self.assertIsInstance(prompt, str)
         self.assertGreater(len(prompt), 100)
+        self.assertIn(f"Schema:\n{self.test_schema}", prompt)
+        self.assertIn(f"Question: {self.test_question}", prompt)
+        self.assertIn(f"Hint: {self.test_hint}", prompt)
         # Should contain candidates
         for sql in candidates:
             self.assertIn(sql, prompt)
@@ -76,7 +122,12 @@ Question: Find all users who have placed orders over $100"""
         from base.generator import build_none_exec_aggregate_prompt
 
         candidates = ["SELECT * FROM users"]
-        prompt = build_none_exec_aggregate_prompt(self.test_question, candidates)
+        prompt = build_none_exec_aggregate_prompt(
+            self.test_question,
+            candidates,
+            schema=self.test_schema,
+            hint=self.test_hint,
+        )
 
         self.assertIn("SELECT * FROM users", prompt)
         self.assertIn("Candidate 1", prompt)
@@ -104,12 +155,20 @@ Question: Find all users who have placed orders over $100"""
             ),
         ]
 
-        prompt = build_exec_aggregate_prompt(self.test_question, candidates)
+        prompt = build_exec_aggregate_prompt(
+            self.test_question,
+            candidates,
+            schema=self.test_schema,
+            hint=self.test_hint,
+        )
 
         self.assertIsInstance(prompt, str)
+        self.assertIn(f"Schema:\n{self.test_schema}", prompt)
+        self.assertIn(f"Question: {self.test_question}", prompt)
+        self.assertIn(f"Hint: {self.test_hint}", prompt)
         # Should contain status indicators
-        self.assertIn("HAS RESULT", prompt)
-        self.assertIn("SYNTAX ERROR", prompt)
+        self.assertIn("OK: 5 rows", prompt)
+        self.assertIn("Syntax error", prompt)
 
     def test_exec_aggregate_timeout(self):
         """Test exec_aggregate with timeout candidate."""
@@ -122,8 +181,13 @@ Question: Find all users who have placed orders over $100"""
             )
         ]
 
-        prompt = build_exec_aggregate_prompt(self.test_question, candidates)
-        self.assertIn("TIMEOUT", prompt)
+        prompt = build_exec_aggregate_prompt(
+            self.test_question,
+            candidates,
+            schema=self.test_schema,
+            hint=self.test_hint,
+        )
+        self.assertIn("Timeout", prompt)
 
     def test_exec_aggregate_empty_result(self):
         """Test exec_aggregate with empty result."""
@@ -140,8 +204,13 @@ Question: Find all users who have placed orders over $100"""
             )
         ]
 
-        prompt = build_exec_aggregate_prompt(self.test_question, candidates)
-        self.assertIn("EMPTY RESULT", prompt)
+        prompt = build_exec_aggregate_prompt(
+            self.test_question,
+            candidates,
+            schema=self.test_schema,
+            hint=self.test_hint,
+        )
+        self.assertIn("Empty result", prompt)
 
 
 class TestCriticExecutionEvidence(unittest.TestCase):
@@ -165,6 +234,42 @@ class TestCriticExecutionEvidence(unittest.TestCase):
             "valid_nonempty; num_rows=1; result_preview=[[217547]]",
         )
 
+    def test_exec_status_flags_all_null_result_preview(self):
+        from utils.parser.llm import get_exec_status_string
+
+        status = get_exec_status_string(
+            {
+                'syntax_valid': True,
+                'has_result': True,
+                'num_rows': 3,
+                'result': [[None], [None], [None]],
+            },
+            include_preview=True,
+        )
+
+        self.assertEqual(
+            status,
+            "valid_nonempty; num_rows=3; result_quality=all_null_values; result_preview=[[null], [null], [null]]",
+        )
+
+    def test_exec_status_flags_partial_null_result_preview(self):
+        from utils.parser.llm import get_exec_status_string
+
+        status = get_exec_status_string(
+            {
+                'syntax_valid': True,
+                'has_result': True,
+                'num_rows': 2,
+                'result': [["A", None], ["B", 1]],
+            },
+            include_preview=True,
+        )
+
+        self.assertEqual(
+            status,
+            'valid_nonempty; num_rows=2; result_quality=contains_null_values; result_preview=[["A", null], ["B", 1]]',
+        )
+
     def test_group_prompt_expands_candidate_block(self):
         from base.critic import critic_group_prompt
         from base.structures import Candidate
@@ -179,11 +284,148 @@ class TestCriticExecutionEvidence(unittest.TestCase):
             },
         )
 
-        prompt = critic_group_prompt("Database: SQLite\nQuestion: test?", [candidate])
+        prompt = critic_group_prompt(
+            "Database: SQLite",
+            "test?",
+            "",
+            [candidate],
+            use_cluster_mode=False,
+        )
 
         self.assertNotIn("{candidates_block}", prompt)
         self.assertIn("Precomputed execution evidence: valid_nonempty", prompt)
         self.assertIn("result_preview=[[1]]", prompt)
+
+    def test_bestofk_requires_fatal_error_to_override_candidate_1(self):
+        from types import SimpleNamespace
+        from base.critic import rerank_best_of_n_candidates
+
+        class FakeLLM:
+            def chat(self, prompts, sampling_params, chat_template_kwargs=None):
+                return [
+                    SimpleNamespace(
+                        outputs=[
+                            SimpleNamespace(
+                                text='{"reasoning":"prefer 2","candidate_1_fatal_error":false,"best_candidate":2}'
+                            )
+                        ]
+                    )
+                ]
+
+        old_env = os.environ.get("TTS2_BESTOFK_REQUIRE_FATAL")
+        os.environ["TTS2_BESTOFK_REQUIRE_FATAL"] = "1"
+        try:
+            result = rerank_best_of_n_candidates(
+                pred_records=[{"schema": "CREATE TABLE t(x);", "question": "q", "hint": ""}],
+                pred_sqls_list=[["SELECT 1", "SELECT 2"]],
+                raw_exec_infos_list=[[
+                    {"syntax_valid": True, "has_result": True, "num_rows": 1, "result": [[1]]},
+                    {"syntax_valid": True, "has_result": True, "num_rows": 1, "result": [[2]]},
+                ]],
+                render_prompt_fn=lambda prompt, phase="critic": [{"role": "user", "content": prompt}],
+                critic_llm=FakeLLM(),
+                K=2,
+            )
+        finally:
+            if old_env is None:
+                os.environ.pop("TTS2_BESTOFK_REQUIRE_FATAL", None)
+            else:
+                os.environ["TTS2_BESTOFK_REQUIRE_FATAL"] = old_env
+
+        self.assertEqual(result["pred_sqls_list"][0], ["SELECT 1", "SELECT 2"])
+        self.assertFalse(result["selections"][0]["overrode_utility"])
+
+    def test_bestofk_allows_fatal_error_override(self):
+        from types import SimpleNamespace
+        from base.critic import rerank_best_of_n_candidates
+
+        class FakeLLM:
+            def chat(self, prompts, sampling_params, chat_template_kwargs=None):
+                return [
+                    SimpleNamespace(
+                        outputs=[
+                            SimpleNamespace(
+                                text='{"reasoning":"candidate 1 wrong","candidate_1_fatal_error":true,"best_candidate":2}'
+                            )
+                        ]
+                    )
+                ]
+
+        result = rerank_best_of_n_candidates(
+            pred_records=[{"schema": "CREATE TABLE t(x);", "question": "q", "hint": ""}],
+            pred_sqls_list=[["SELECT 1", "SELECT 2"]],
+            raw_exec_infos_list=[[
+                {"syntax_valid": True, "has_result": True, "num_rows": 1, "result": [[1]]},
+                {"syntax_valid": True, "has_result": True, "num_rows": 1, "result": [[2]]},
+            ]],
+            render_prompt_fn=lambda prompt, phase="critic": [{"role": "user", "content": prompt}],
+            critic_llm=FakeLLM(),
+            K=2,
+        )
+
+        self.assertEqual(result["pred_sqls_list"][0], ["SELECT 2", "SELECT 1"])
+        self.assertTrue(result["selections"][0]["overrode_utility"])
+
+    def test_deterministic_clamp_valid_nonempty_keeps_score(self):
+        from base.critic import _apply_execution_hard_cap
+
+        parsed = {
+            "parsed": True,
+            "scores": {"score": 10.0},
+            "score_fields": ["score"],
+            "score": 10.0,
+            "confidence": 10.0,
+            "issues": "none",
+        }
+        exec_info = {"syntax_valid": True, "has_result": True, "num_rows": 1, "result": [[1]]}
+
+        capped = _apply_execution_hard_cap(parsed, exec_info)
+
+        self.assertEqual(capped["score"], 10.0)
+        self.assertEqual(capped["confidence"], 10.0)
+
+    def test_deterministic_clamp_valid_empty_soft_caps_to_6(self):
+        from base.critic import _apply_execution_hard_cap
+
+        parsed = {
+            "parsed": True,
+            "scores": {"score": 9.0},
+            "score_fields": ["score"],
+            "score": 9.0,
+            "confidence": 9.0,
+            "issues": "none",
+        }
+        exec_info = {"syntax_valid": True, "has_result": False, "num_rows": 0, "result": []}
+
+        capped = _apply_execution_hard_cap(parsed, exec_info)
+
+        self.assertEqual(capped["score"], 6.0)
+        self.assertEqual(capped["confidence"], 6.0)
+        self.assertIn("returned no rows", capped["issues"])
+
+    def test_deterministic_clamp_error_timeout_hard_caps_unchanged(self):
+        from base.critic import _apply_execution_hard_cap
+
+        parsed = {
+            "parsed": True,
+            "scores": {"score": 9.0},
+            "score_fields": ["score"],
+            "score": 9.0,
+            "confidence": 9.0,
+            "issues": "none",
+        }
+
+        error_capped = _apply_execution_hard_cap(
+            dict(parsed),
+            {"syntax_valid": False, "has_result": False, "error_msg": "no such table"},
+        )
+        timeout_capped = _apply_execution_hard_cap(
+            dict(parsed),
+            {"syntax_valid": True, "has_result": False, "timeout": True, "error_msg": "timeout"},
+        )
+
+        self.assertEqual(error_capped["confidence"], -1.0)
+        self.assertEqual(timeout_capped["confidence"], 0.0)
 
 
 class TestLineagePrompts(unittest.TestCase):
@@ -353,6 +595,8 @@ class TestPromptParsing(unittest.TestCase):
 
     def test_parse_score_and_target_none_target(self):
         """Deprecated NONE target should be rewritten to GENERAL."""
+        from utils.parser.llm import parse_score_and_target
+
         response = '''```json
 {
   "reasoning": "Query looks correct",
@@ -361,7 +605,7 @@ class TestPromptParsing(unittest.TestCase):
   "target": "NONE"
 }
 ```'''
-        result = self._parse_json_from_response(response)
+        result = parse_score_and_target(response)
         self.assertEqual(result['target'], "GENERAL")
 
     def test_confidence_is_avg_of_four_scores(self):
@@ -374,6 +618,45 @@ class TestPromptParsing(unittest.TestCase):
         self.assertAlmostEqual(parsed['confidence'], expected, places=2)
         self.assertEqual(parsed['alignment'], 7)
         self.assertNotIn('syntax', parsed)
+
+    def test_parse_score_and_target_ignores_removed_diagnostics(self):
+        """Removed critic diagnostics should not be normalized into parser output."""
+        from utils.parser.llm import parse_score_and_target
+
+        response = json.dumps({
+            "score": 9,
+            "issues": "problem: metric mismatch; fix: use requested metric",
+        })
+
+        parsed = parse_score_and_target(response)
+
+        self.assertTrue(parsed["parsed"])
+        self.assertEqual(parsed["score"], 9)
+        self.assertNotIn("checks", parsed)
+        self.assertNotIn("risk_flags", parsed)
+        self.assertNotIn("evidence_basis", parsed)
+
+    def test_parse_group_score_and_target_minimal_payload(self):
+        """Group parser should accept the compact score/issues payload."""
+        from utils.parser.llm import parse_group_score_and_target
+
+        response = json.dumps({
+            "cumulative_summary": "one candidate",
+            "evaluations": [
+                {
+                    "candidate_index": 1,
+                    "score": 8,
+                    "issues": "none",
+                }
+            ],
+        })
+
+        parsed = parse_group_score_and_target(response, expected_count=1)
+        evaluation = parsed["evaluations"][1]
+
+        self.assertTrue(evaluation["parsed"])
+        self.assertEqual(evaluation["score"], 8)
+        self.assertNotIn("checks", evaluation)
 
 
 # ============================================================================
@@ -430,6 +713,59 @@ class TestProblemState(unittest.TestCase):
         self.assertIn('prompt', problem)
         self.assertIn('db_path', problem)
         self.assertIn('gold_sql', problem)
+
+
+class TestUtilityScoring(unittest.TestCase):
+    """Test utility scoring against SQL de-duplication semantics."""
+
+    def _candidate(self, sql, created_iter, raw_score, result_hash=42):
+        from base.structures import Candidate
+
+        return Candidate(
+            sql=sql,
+            exec_info={
+                'syntax_valid': True,
+                'has_result': True,
+                'result_hash': result_hash,
+                'result': [(1,)],
+            },
+            valid=True,
+            syntax_only_valid=True,
+            raw_score=raw_score,
+            created_iter=created_iter,
+        )
+
+    def test_duplicate_sql_uses_latest_timestamp_and_unique_consistency_count(self):
+        from memory.score import latest_sql_representatives, update_candidate_scores
+
+        older = self._candidate("SELECT 1", created_iter=0, raw_score=8.0)
+        latest = self._candidate(" select   1 ", created_iter=2, raw_score=10.0)
+        same_result_other_sql = self._candidate("SELECT 1 AS value", created_iter=1, raw_score=9.0)
+        candidates = [older, latest, same_result_other_sql]
+
+        update_candidate_scores(
+            candidates=candidates,
+            scored_candidates=candidates,
+            current_iter=3,
+            normalize_sql_fn=lambda sql: ' '.join(sql.lower().split()),
+            gamma=0.5,
+            consistency_weight=1.0,
+            tau=5.0,
+        )
+
+        reps = latest_sql_representatives(candidates, lambda sql: ' '.join(sql.lower().split()))
+        self.assertEqual({c.created_iter for c in reps}, {1, 2})
+
+        expected_consistency = math.log(1 + 2)
+        self.assertAlmostEqual(older.consistency_bonus, expected_consistency)
+        self.assertAlmostEqual(latest.consistency_bonus, expected_consistency)
+
+        # Duplicate SQL raw scores are averaged: (8 + 10) / 2 = 9.
+        # Configured utility confidence normalization divides by 2, so the
+        # decayed term is 4.5 * 0.5 ** (3 - latest_occurrence_iter=2).
+        expected_duplicate_utility = 2.25 + expected_consistency
+        self.assertAlmostEqual(older.utility, expected_duplicate_utility)
+        self.assertAlmostEqual(latest.utility, expected_duplicate_utility)
 
 
 class TestCheckpoint(unittest.TestCase):
@@ -541,6 +877,36 @@ ORDER BY order_count DESC
         self.assertIn("SELECT", sql)
         self.assertIn("LEFT JOIN", sql)
         self.assertIn("GROUP BY", sql)
+
+    def test_actual_parser_allows_reasoning_before_sql(self):
+        """Actual parser should extract final SQL after brief reasoning."""
+        from utils.parser.llm import extract_sql_from_response
+
+        response = """Reasoning:
+Use the users table and filter by age.
+
+Final SQL:
+```sql
+SELECT name FROM users WHERE age > 18;
+```"""
+        sql = extract_sql_from_response(response)
+        self.assertEqual(sql, "SELECT name FROM users WHERE age > 18;")
+
+    def test_actual_fallback_parser_allows_raw_cte_after_reasoning(self):
+        """Fallback parser should keep the leading WITH clause for raw CTE SQL."""
+        from utils.parser.llm import extract_sql_from_response_fallback
+
+        response = """Reasoning:
+Build a CTE first.
+
+Final SQL:
+WITH active_users AS (SELECT id FROM users WHERE active = 1)
+SELECT id FROM active_users;"""
+        sql = extract_sql_from_response_fallback(response)
+        self.assertEqual(
+            sql,
+            "WITH active_users AS (SELECT id FROM users WHERE active = 1)\nSELECT id FROM active_users",
+        )
 
 
 # ============================================================================
@@ -706,6 +1072,41 @@ class TestDataFormat(unittest.TestCase):
         self.assertEqual(len(loaded), 2)
         self.assertEqual(loaded[0]["question"], "Q1")
 
+    def test_extract_checkpoint_distinct_uses_pool_ranking(self):
+        """Distinct extraction should preserve Pool.get_top_k ranking policy."""
+        from utils.eval.grid_eval import extract_checkpoint
+
+        raw = [
+            _FakeEvalCandidate("SELECT raw_rank_1", 10.0, "a", created_iter=1),
+            _FakeEvalCandidate("SELECT raw_rank_2", 9.0, "b", created_iter=0),
+        ]
+        distinct = [
+            _FakeEvalCandidate("SELECT distinct_rank_1", 1.0, "c", created_iter=0),
+            raw[0],
+        ]
+        problem = SimpleNamespace(
+            pool=_FakeEvalPool(raw, distinct),
+            db_id="db",
+            question="q",
+            gold_sql="SELECT 1",
+            schema="",
+            hint="",
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            checkpoint_file = os.path.join(tmpdir, "problems.pkl")
+            output_file = os.path.join(tmpdir, "results.json")
+            with open(checkpoint_file, "wb") as f:
+                pickle.dump([problem], f)
+
+            extract_checkpoint(checkpoint_file, output_file, max_candidates=2)
+
+            with open(output_file, encoding="utf-8") as f:
+                extracted = json.load(f)
+
+        self.assertEqual(extracted[0]["pred_sqls"][0], "SELECT raw_rank_1")
+        self.assertEqual(extracted[0]["pred_sqls_distinct"][0], "SELECT distinct_rank_1")
+
 
 class TestArgumentParsing(unittest.TestCase):
     """Test argument parsing for run scripts."""
@@ -754,7 +1155,7 @@ class TestArgumentParsing(unittest.TestCase):
 # ============================================================================
 
 class TestEarlyStop(unittest.TestCase):
-    """Test EarlyStopPolicy three-level early stopping."""
+    """Test EarlyStopPolicy current early stopping."""
 
     def _make_candidate(self, confidence=5.0, next_target='SELECT',
                         stopped=False, stop_reason='',
@@ -768,6 +1169,7 @@ class TestEarlyStop(unittest.TestCase):
         c.stopped = stopped
         c.stop_reason = stop_reason
         c.exec_info = exec_info or {'has_result': True, 'result_hash': 'abc123'}
+        c.valid = c.exec_info.get('has_result', False)
         return c
 
     def _make_pool(self, candidates, early_stopped=False):
@@ -777,6 +1179,7 @@ class TestEarlyStop(unittest.TestCase):
         pool = MockPool()
         pool.candidates = candidates
         pool.early_stopped = early_stopped
+        pool.current_iter = 0
 
         def get_valid():
             return [c for c in candidates if c.exec_info.get('has_result', False)]
@@ -785,6 +1188,13 @@ class TestEarlyStop(unittest.TestCase):
         def get_invalid():
             return [c for c in candidates if not c.exec_info.get('has_result', False)]
         pool.get_invalid = get_invalid
+
+        def get_top_k(K, t=None, valid_only=False):
+            top_k = candidates[:K]
+            if valid_only:
+                return [c for c in top_k if c.valid]
+            return top_k
+        pool.get_top_k = get_top_k
 
         return pool
 
@@ -799,86 +1209,61 @@ class TestEarlyStop(unittest.TestCase):
             logging.disable(logging.NOTSET)
         return policy
 
-    # ---- Level 1: Candidate ----
+    # ---- Problem ----
 
-    def test_should_stop_candidate_none_target(self):
-        """NONE target → should stop."""
-        policy = self._make_policy()
-        cand = self._make_candidate(confidence=5.0, next_target='NONE')
-        should_stop, reason = policy.should_stop_candidate(cand)
-        self.assertTrue(should_stop)
-        self.assertEqual(reason, 'verifier_none')
-
-    def test_should_stop_candidate_high_confidence(self):
-        """High confidence → should stop."""
-        policy = self._make_policy(candidate_conf_threshold=9.0)
-        cand = self._make_candidate(confidence=9.5, next_target='SELECT')
-        should_stop, reason = policy.should_stop_candidate(cand)
-        self.assertTrue(should_stop)
-        self.assertIn('high_conf', reason)
-
-    def test_should_stop_candidate_normal(self):
-        """Normal candidate → should not stop."""
-        policy = self._make_policy()
-        cand = self._make_candidate(confidence=5.0, next_target='WHERE')
-        should_stop, reason = policy.should_stop_candidate(cand)
-        self.assertFalse(should_stop)
-        self.assertEqual(reason, '')
-
-    def test_should_stop_candidate_none_disabled(self):
-        """NONE target with stop_on_none=False → should not stop."""
-        policy = self._make_policy(candidate_stop_on_none=False)
-        cand = self._make_candidate(confidence=5.0, next_target='NONE')
-        should_stop, reason = policy.should_stop_candidate(cand)
-        self.assertFalse(should_stop)
-
-    # ---- mark_stopped_candidates ----
-
-    def test_mark_stopped_candidates(self):
-        """Marks correct candidates, skips already-stopped."""
-        policy = self._make_policy(candidate_conf_threshold=8.0)
+    def test_default_min_rounds_allows_immediate_problem_stop(self):
+        """Default min_rounds=0 lets round-0 high-confidence consistency stop."""
+        policy = self._make_policy(
+            tau=9.0,
+            consistency_ratio=0.9,
+            valid_ratio_threshold=0.9,
+        )
         cands = [
-            self._make_candidate(confidence=9.0, next_target='SELECT'),  # should stop (high conf)
-            self._make_candidate(confidence=5.0, next_target='NONE'),    # should stop (NONE)
-            self._make_candidate(confidence=3.0, next_target='WHERE'),   # should not stop
-            self._make_candidate(confidence=9.0, next_target='JOIN', stopped=True),  # already stopped
+            self._make_candidate(confidence=9.5, exec_info={'has_result': True, 'result_hash': 'h1'})
+            for _ in range(4)
         ]
-        count = policy.mark_stopped_candidates(cands)
-        self.assertEqual(count, 2)
-        self.assertTrue(cands[0].stopped)
-        self.assertTrue(cands[1].stopped)
-        self.assertFalse(cands[2].stopped)
-        self.assertTrue(cands[3].stopped)  # was already stopped
-
-    # ---- Level 2: Problem ----
-
-    def test_should_stop_problem_disabled(self):
-        """Disabled → should not stop."""
-        policy = self._make_policy(problem_enabled=False)
-        pool = self._make_pool([self._make_candidate(confidence=10.0)])
+        pool = self._make_pool(cands)
         should_stop, reason = policy.should_stop_problem(pool, K=4)
-        self.assertFalse(should_stop)
-        self.assertEqual(reason, 'disabled')
+        self.assertTrue(should_stop)
+        self.assertIn('consistency=100.0%', reason)
+
+    def test_min_rounds_one_allows_stop_after_elicit(self):
+        """min_rounds=1 allows stopping after iteration 0 has completed."""
+        policy = self._make_policy(
+            min_rounds=1,
+            tau=9.0,
+            consistency_ratio=0.9,
+            valid_ratio_threshold=0.9,
+        )
+        cands = [
+            self._make_candidate(confidence=9.5, exec_info={'has_result': True, 'result_hash': 'h1'})
+            for _ in range(4)
+        ]
+        pool = self._make_pool(cands)
+        pool.current_iter = 0
+        should_stop, reason = policy.should_stop_problem(pool, K=4)
+        self.assertTrue(should_stop)
+        self.assertIn('consistency=100.0%', reason)
 
     def test_should_stop_problem_insufficient_valid(self):
         """Not enough valid candidates → should not stop."""
-        policy = self._make_policy(problem_min_valid_ratio=0.5)
-        # Only 1 valid out of K=4 (need 2)
+        policy = self._make_policy(valid_ratio_threshold=0.5, tau=9.0)
         cands = [
             self._make_candidate(confidence=9.0, exec_info={'has_result': True, 'result_hash': 'h1'}),
+            self._make_candidate(confidence=2.0, exec_info={'has_result': False}),
             self._make_candidate(confidence=2.0, exec_info={'has_result': False}),
         ]
         pool = self._make_pool(cands)
         should_stop, reason = policy.should_stop_problem(pool, K=4)
         self.assertFalse(should_stop)
-        self.assertIn('valid=', reason)
+        self.assertIn('valid_ratio=', reason)
 
     def test_should_stop_problem_high_conf_consistent(self):
         """High confidence + consistent results → should stop."""
         policy = self._make_policy(
-            problem_conf_threshold=8.0,
-            problem_consistency_ratio=0.5,
-            problem_min_valid_ratio=0.25,
+            tau=8.0,
+            consistency_ratio=0.5,
+            valid_ratio_threshold=0.25,
         )
         cands = [
             self._make_candidate(confidence=9.0, exec_info={'has_result': True, 'result_hash': 'h1'}),
@@ -889,32 +1274,25 @@ class TestEarlyStop(unittest.TestCase):
         pool = self._make_pool(cands)
         should_stop, reason = policy.should_stop_problem(pool, K=4)
         self.assertTrue(should_stop)
+        self.assertIn('consistency=', reason)
 
-    # ---- check_problem_no_improvement ----
-
-    def test_check_problem_no_improvement_disabled(self):
-        """Disabled (rounds=0) → should not stop."""
-        policy = self._make_policy(problem_no_improve_rounds=0)
-        should_stop, reason = policy.check_problem_no_improvement(0, 0.5)
-        self.assertFalse(should_stop)
-        self.assertEqual(reason, 'disabled')
-
-    def test_check_problem_no_improvement_improving(self):
-        """Improving scores → should not stop."""
-        policy = self._make_policy(problem_no_improve_rounds=3)
-        policy.check_problem_no_improvement(0, 0.5)
-        policy.check_problem_no_improvement(0, 0.6)
-        should_stop, reason = policy.check_problem_no_improvement(0, 0.7)
-        self.assertFalse(should_stop)
-
-    def test_check_problem_no_improvement_stagnant(self):
-        """Stagnant scores → should stop."""
-        policy = self._make_policy(problem_no_improve_rounds=2)
-        policy.check_problem_no_improvement(0, 0.5)
-        policy.check_problem_no_improvement(0, 0.5)
-        should_stop, reason = policy.check_problem_no_improvement(0, 0.4)
+    def test_no_score_cluster_mode_uses_valid_consistency_only(self):
+        """Cluster no-score fallback should not require critic confidence."""
+        policy = self._make_policy(
+            tau=9.0,
+            consistency_ratio=0.9,
+            valid_ratio_threshold=0.9,
+        )
+        cands = [
+            self._make_candidate(confidence=0.0, exec_info={'has_result': True, 'result_hash': 'h1'}),
+            self._make_candidate(confidence=0.0, exec_info={'has_result': True, 'result_hash': 'h1'}),
+            self._make_candidate(confidence=0.0, exec_info={'has_result': True, 'result_hash': 'h1'}),
+            self._make_candidate(confidence=0.0, exec_info={'has_result': True, 'result_hash': 'h1'}),
+        ]
+        pool = self._make_pool(cands)
+        should_stop, reason = policy.should_stop_problem(pool, K=4, require_confidence=False)
         self.assertTrue(should_stop)
-        self.assertIn('no_improve', reason)
+        self.assertIn('valid_count=4/4', reason)
 
     # ---- Level 3: Global ----
 
@@ -945,46 +1323,6 @@ class TestEarlyStop(unittest.TestCase):
         problems = [Problem(early_stop=False)] * 8 + [Problem(early_stop=True)] * 2
         should_stop, reason = policy.should_terminate_global(problems, iteration=1, T=5)
         self.assertFalse(should_stop)
-
-    # ---- check_global_no_improvement ----
-
-    def test_check_global_no_improvement_disabled(self):
-        """Disabled → should not stop."""
-        policy = self._make_policy(global_no_improve_rounds=0)
-        should_stop, reason = policy.check_global_no_improvement(0.5)
-        self.assertFalse(should_stop)
-        self.assertEqual(reason, 'disabled')
-
-    def test_check_global_no_improvement_improving(self):
-        """Improving → should not stop."""
-        policy = self._make_policy(global_no_improve_rounds=3)
-        policy.check_global_no_improvement(0.5)
-        policy.check_global_no_improvement(0.6)
-        should_stop, reason = policy.check_global_no_improvement(0.7)
-        self.assertFalse(should_stop)
-
-    def test_check_global_no_improvement_stagnant(self):
-        """Stagnant → should stop."""
-        policy = self._make_policy(global_no_improve_rounds=2)
-        policy.check_global_no_improvement(0.5)
-        policy.check_global_no_improvement(0.5)
-        should_stop, reason = policy.check_global_no_improvement(0.4)
-        self.assertTrue(should_stop)
-        self.assertIn('global_no_improve', reason)
-
-    # ---- reset_history ----
-
-    def test_reset_history(self):
-        """Reset clears all state."""
-        policy = self._make_policy(problem_no_improve_rounds=2, global_no_improve_rounds=2)
-        policy.check_problem_no_improvement(0, 0.5)
-        policy.check_global_no_improvement(0.5)
-        self.assertTrue(len(policy._problem_history) > 0)
-        self.assertTrue(len(policy._global_history) > 0)
-
-        policy.reset_history()
-        self.assertEqual(len(policy._problem_history), 0)
-        self.assertEqual(len(policy._global_history), 0)
 
 
 # ============================================================================

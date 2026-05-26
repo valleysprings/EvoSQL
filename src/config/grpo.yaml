@@ -1,0 +1,115 @@
+grpo:
+  runtime:
+    project_name: TTS2
+    gpu_group: "0,1,2,3,4,5,6,7"
+    num_gpus_per_job: 4
+    gpu_env: 4GPU
+    checkpoint_path: checkpoints/training/grpo/full
+    metrics_log_dir: logs/metrics/grpo/full
+    training_log_dir: logs/training/grpo/full
+    wandb_root: wandb
+    ray_temp_root: /tmp/tts2_ray
+
+  environment:
+    cuda_home: /usr/local/cuda-12.8
+    wandb_mode: offline
+    vllm_worker_multiproc_method: spawn
+    vllm_use_cuda_symmetric_memory: 0
+    vllm_configure_logging: 0
+    vllm_allow_runtime_lora_updating: 0
+    torch_nccl_avoid_record_streams: 1
+    nccl_p2p_level: NVL
+    nccl_ib_disable: 1
+    torch_compile_disable: 1
+
+  data:
+    train_file: data/training/bird/train.parquet
+    val_file: data/training/bird/val.parquet
+    prompt_key: prompt_elicit
+    train_batch_size: 1024
+    val_batch_size: 128
+    dataloader_num_workers: 32
+    max_prompt_length: 4096
+
+  algorithm:
+    adv_estimator: grpo
+    kl_ctrl_coef: 0.001
+
+  actor:
+    learning_rate: 2.0e-6
+    ppo_mini_batch_size: 256
+    ppo_micro_batch_size_per_gpu: 16
+    use_kl_loss: true
+    kl_loss_coef: 0.001
+    kl_loss_type: low_var_kl
+    fsdp_model_dtype: bfloat16
+    fsdp_reshard_after_forward: false
+    fsdp_param_offload: false
+    fsdp_optimizer_offload: false
+
+  model:
+    use_remove_padding: true
+    enable_gradient_checkpointing: true
+
+  rollout:
+    name: vllm
+    dtype: bfloat16
+    tensor_model_parallel_size: 1
+    gpu_memory_utilization: 0.6
+    max_model_len: 32768
+    max_num_batched_tokens: 16384
+    max_num_seqs: 512
+    n: 8
+    temperature: 1.1
+    disable_log_stats: false
+    enable_chunked_prefill: true
+    log_prob_micro_batch_size: 48
+    agent:
+      num_workers: 32
+
+  ref:
+    log_prob_micro_batch_size: 48
+    fsdp_param_offload: false
+    fsdp_reshard_after_forward: false
+    fsdp_forward_prefetch: true
+
+  trainer:
+    logger:
+      - wandb
+      - file
+    nnodes: 1
+    val_before_train: false
+    save_freq: 15
+    test_freq: 100
+    total_epochs: 15
+    critic_warmup: 0
+    use_legacy_worker_impl: enable
+    ray_address: local
+    ray_include_dashboard: false
+
+  reward:
+    custom_reward_function_name: compute_score
+    custom_reward_function_path: pkg://trainer.rewards.grpo_exec
+    model_use_reward_loop: false
+    model_reward_manager: prime
+    manager_name: prime
+    manager_source: register
+    num_processes: 64
+    sqlr1_timeout_seconds: 10
+
+  jobs:
+    qwen2_5_coder_3b:
+      label: qwen2.5-coder-3b
+      gpu_group: "0,1,2,3"
+      model_env: qwen2.5-coder-3b
+      run_id: BASE
+      max_response_length: 2048
+      enable_thinking: ""
+
+    qwen3_4b:
+      label: qwen3-4b
+      gpu_group: "4,5,6,7"
+      model_env: qwen3-4b
+      run_id: Gen-Start0
+      max_response_length: 2048
+      enable_thinking: false

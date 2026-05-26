@@ -40,8 +40,9 @@ fi
 
 # Get limit argument
 LIMIT_ARG=$(get_limit_arg)
-RESUME_ARG=$(get_resume_arg)
+RESUME_FROM_ELICIT_ARG=$(get_resume_from_elicit_arg)
 EVAL_ONLY_ARG=$(get_eval_only_arg)
+BEST_OF_K_RERANK_ARG=$(get_best_of_k_rerank_arg)
 DEBUG_ARG=$(get_debug_arg)
 LOG_SUFFIX_ARG=$(get_log_suffix_arg)
 ENABLE_THINKING_ARG=$(get_enable_thinking_arg)
@@ -71,7 +72,7 @@ if [ "$INFERENCE_ONLY" = "1" ]; then
     SHARD_ARGS="$SHARD_ARGS --inference-only"
 fi
 if [ "$EVAL_ONLY" = "1" ]; then
-    SHARD_ARGS="$SHARD_ARGS $EVAL_ONLY_ARG"
+    SHARD_ARGS="$SHARD_ARGS $EVAL_ONLY_ARG $BEST_OF_K_RERANK_ARG"
 fi
 if [ -n "$CHUNK_SIZE" ] && [ "$CHUNK_SIZE" -gt 0 ] 2>/dev/null; then
     SHARD_ARGS="$SHARD_ARGS --chunk-size $CHUNK_SIZE"
@@ -80,7 +81,7 @@ echo "Running M=${EXP_M_LIST} T=${EXP_T}, K=${K} (${VERSION}) - loading model on
 python src/run.py \
     --model "$MODEL_PATH" --dataset "$DATASET" --split dev \
     $MODEL_TAG_ARG \
-    --output "${BASE_DIR}" $LIMIT_ARG $RESUME_ARG $DEBUG_ARG \
+    --output "${BASE_DIR}" $LIMIT_ARG $RESUME_FROM_ELICIT_ARG $DEBUG_ARG \
     --K "${K}" --M-list "${EXP_M_LIST}" --T ${EXP_T} \
     --tp-size ${TP_SIZE:-1} --dtype bfloat16 --seed 42 \
     $SHARD_ARGS $METHOD_ARGS $TEACHER_ARGS_LOCAL $CRITIC_ARGS_LOCAL $LOG_SUFFIX_ARG $ENABLE_THINKING_ARG \

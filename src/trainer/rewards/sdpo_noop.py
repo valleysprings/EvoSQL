@@ -8,15 +8,15 @@ import time
 from typing import Any, Dict, Optional, Tuple
 
 from prompt.sdpo import (
-    SDPO_STAGE2_GT_EXEC_TEACHER_BLOCK_TEMPLATE,
-    SDPO_STAGE2_GT_TEACHER_BLOCK_TEMPLATE,
+    DEDUCTION_TEACHER_BLOCK_TEMPLATE,
+    INDUCTION_TEACHER_BLOCK_TEMPLATE,
 )
 from trainer.rewards.single_turn import extract_solution, validate_response_structure
 from utils.parser.llm import extract_sql_from_response, extract_sql_from_response_fallback
 from utils.training.sql_execution_feedback import format_sql_execution_result, get_execution_timeout_seconds, normalize_sql
 
 
-_STAGE2_EXEC_HEADER = SDPO_STAGE2_GT_EXEC_TEACHER_BLOCK_TEMPLATE.format(gold_execution_result="").strip()
+_STAGE2_EXEC_HEADER = DEDUCTION_TEACHER_BLOCK_TEMPLATE.format(execution_result="").strip()
 
 
 def _strip_teacher_header(block: str) -> str:
@@ -185,9 +185,9 @@ def compute_score(
     gold_sql = normalize_sql(ground_truth.get("sql", ""))
     gt_block = ""
     if gold_sql:
-        gt_block = SDPO_STAGE2_GT_TEACHER_BLOCK_TEMPLATE.format(gold_sql=gold_sql).strip()
+        gt_block = INDUCTION_TEACHER_BLOCK_TEMPLATE.format(gold_sql=gold_sql).strip()
 
-    gt_exec_result = _strip_teacher_header(str(extra_info.get("stage2_teacher_gt_exec_block", "")).strip())
+    gt_exec_result = _strip_teacher_header(str(extra_info.get("stage1_teacher_gt_exec_block", "")).strip())
     if (not gt_exec_result or gt_exec_result == _STAGE2_EXEC_HEADER) and gold_sql:
         gold_execution_result = format_sql_execution_result(
             db_path=str(extra_info.get("db_path", "")),
@@ -197,7 +197,7 @@ def compute_score(
 
     gt_exec_block = ""
     if gt_exec_result:
-        gt_exec_block = SDPO_STAGE2_GT_EXEC_TEACHER_BLOCK_TEMPLATE.format(gold_execution_result=gt_exec_result).strip()
+        gt_exec_block = DEDUCTION_TEACHER_BLOCK_TEMPLATE.format(execution_result=gt_exec_result).strip()
 
     feedback_parts = [
         gt_block,

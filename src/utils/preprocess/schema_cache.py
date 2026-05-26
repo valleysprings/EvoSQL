@@ -9,17 +9,31 @@ import os
 import json
 import sqlite3
 from tqdm import tqdm
+from utils.parser.args import load_yaml_config
+
+# Load config
+_CONFIG = load_yaml_config()
+_SCHEMA_CONFIG = _CONFIG.get('schema_linking', {})
 
 
 def _sample_table_values(db_file: str, table_names: list,
-                         enum_threshold: int = 100, max_sample: int = 20) -> dict:
+                         enum_threshold: int = None, max_sample: int = None,
+                         max_columns_per_table: int = None) -> dict:
     """
     Sample distinct values from each column in a database.
 
     Strategy:
     - For enum-like columns (<=enum_threshold distinct): get ALL values
     - For high-cardinality columns: get only max_sample values
+    - Limit columns per table to max_columns_per_table (for tables with 1000s of columns)
     """
+    if enum_threshold is None:
+        enum_threshold = _SCHEMA_CONFIG.get('enum_threshold', 100)
+    if max_sample is None:
+        max_sample = _SCHEMA_CONFIG.get('max_sample', 20)
+    if max_columns_per_table is None:
+        max_columns_per_table = _SCHEMA_CONFIG.get('max_columns_per_table', 0)
+
     db_values_dict = {}
     try:
         conn = sqlite3.connect(db_file, timeout=10)
@@ -29,7 +43,27 @@ def _sample_table_values(db_file: str, table_names: list,
             try:
                 cursor.execute(f"PRAGMA table_info(`{table_name}`);")
                 columns = cursor.fetchall()
-                column_names = [col[1] for col in columns]
+                all_column_names = [col[1] for col in columns]
+
+                # Get PK columns
+                pk_columns = {col[1] for col in columns if col[5] > 0}  # col[5] is pk flag
+
+                # Get FK columns
+                fk_columns = set()
+                try:
+                    cursor.execute(f"PRAGMA foreign_key_list(`{table_name}`);")
+                    fk_columns = {row[3] for row in cursor.fetchall()}  # row[3] is 'from' column
+                except:
+                    pass
+
+                # Prioritize: PK/FK first, then others
+                key_columns = [c for c in all_column_names if c in pk_columns or c in fk_columns]
+                other_columns = [c for c in all_column_names if c not in pk_columns and c not in fk_columns]
+                column_names = key_columns + other_columns
+
+                # Limit columns if specified (but always keep all PK/FK)
+                if max_columns_per_table > 0 and len(column_names) > max_columns_per_table:
+                    column_names = column_names[:max_columns_per_table]
 
                 for column_name in column_names:
                     try:

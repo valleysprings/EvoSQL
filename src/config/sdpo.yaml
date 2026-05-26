@@ -1,9 +1,85 @@
 sdpo:
+  runtime:
+    project_name: tts2-sdpo
+    wandb_entity: personal-agents
+    nnodes: 1
+    num_gpus_per_node: 2
+    gpu_env: 2GPU
+    run_async: false
+    delay: 0
+    parallel_enabled: true
+    parallel_gpu_groups: "0,1;2,3;4,5;6,7"
+
+  dataset:
+    default: bird
+    build:
+      sample_size: 5000
+      val_ratio: 0.05
+      seed: 42
+
+  trainer:
+    seed: 42
+    total_epochs: 5
+    save_freq: 100
+    test_freq: 15
+    val_before_train: false
+    dataloader_num_workers: 32
+    reward_manager_num_processes: 24
+    rollout_dump_async: true
+    rollout_dump_num_workers: 2
+    rollout_dump_max_pending: 8
+
+  data:
+    train_batch_size: 8
+    val_batch_size: 8
+    max_prompt_length: 4096
+    max_response_length: 2048
+
+  model:
+    enable_activation_offload: false
+
+  lora:
+    rank: 0
+    alpha: 16
+    target_modules: all-linear
+
+  actor:
+    use_dynamic_bsz: false
+    ppo_mini_batch_size: 8
+    ppo_micro_batch_size_per_gpu: 2
+    learning_rate: 1.0e-5
+    fsdp_model_dtype: bfloat16
+    enable_gradient_checkpointing: true
+    fsdp_param_offload: false
+    fsdp_optimizer_offload: false
+
+  ref:
+    fsdp_param_offload: false
+
+  rollout:
+    tensor_model_parallel_size: 1
+    prompt_length: 4096
+    response_length: 2048
+    max_model_len: 32768
+    gpu_memory_utilization: 0.65
+    max_num_batched_tokens: 16384
+    max_num_seqs: 512
+    temperature: 1.0
+    n: 8
+    enable_chunked_prefill: true
+    calculate_log_probs: true
+    disable_log_stats: false
+    log_prob_micro_batch_size: 4
+    agent_num_workers_per_gpu: 2
+    attn_implementation: flash_attention_2
+
   semantic:
     execution_feedback:
       timeout_seconds: 30
       preview_row_limit: 10
       preview_cell_limit: 160
+      max_tokens: 250
+      tokenizer: models/qwen2.5-coder-3b
 
   policy:
     loss_mode: sdpo
@@ -23,21 +99,38 @@ sdpo:
 
   stages:
     stage1:
-      prompt_key: prompt_stage1
+      stage_name: stage1
+      stage_role: deduction
+      output_dir_name: stage1_deduction
+      run_id_prefix: SDPO-Stage1-Deduction
+      main_log_prefix: SDPO_STAGE1_DEDUCTION
+      rollout_suffix: stage1_deduction
+      ray_stage_tag: s1
+      prompt_key: prompt_deduction
       custom_reward_function_name: compute_score
-      custom_reward_function_path: pkg://trainer.rewards.sdpo_exec_teacher
-      teacher_signal: rollout-conditioned execution result
+      custom_reward_function_path: pkg://trainer.rewards.sdpo_gt_exec
+      teacher_signal: privileged execution result e^d
     stage2:
-      prompt_key: prompt_stage2
+      stage_name: stage2
+      stage_role: induction
+      output_dir_name: stage2_induction
+      run_id_prefix: SDPO-Stage2-Induction
+      main_log_prefix: SDPO_STAGE2_INDUCTION
+      rollout_suffix: stage2_induction
+      ray_stage_tag: s2
+      stage1_output_dir_name: stage1_deduction
+      init_mode_default: stage1
+      prompt_key: prompt_induction
       custom_reward_function_name: compute_score
-      custom_reward_function_path: pkg://trainer.rewards.sdpo_noop
-      teacher_signal: ground-truth SQL + ground-truth execution result
+      custom_reward_function_path: pkg://trainer.rewards.sdpo_gt_exec
+      teacher_signal: privileged SQL query q
 
   distillation:
     full_logit_distillation: true
     include_environment_feedback: true
     environment_feedback_only_without_solution: true
     dont_reprompt_on_self_success: true
+    use_span_target_mask: false
     stage2_reject_clipped_responses: false
     stage2_max_non_answer_prefix_chars: -1
     stage2_max_non_answer_suffix_chars: -1
@@ -50,6 +143,6 @@ sdpo:
     distillation_add_tail: true
     alpha: 0.0
     is_clip: 2.0
-    max_reprompt_len: 28672
+    max_reprompt_len: 4096
     teacher_regularization: ema
     teacher_update_rate: 0.05

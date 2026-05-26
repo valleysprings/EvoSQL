@@ -2,10 +2,13 @@
 
 SDPO_COMMON_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SDPO_COMMON_DIR}/../../.." && pwd)"
-TRAINING_CONFIG_PATH="${PROJECT_ROOT}/src/config/training.yaml"
 SDPO_CONFIG_PATH="${PROJECT_ROOT}/src/config/sdpo.yaml"
 MODEL_TRAINING_CONFIG_PATH="${PROJECT_ROOT}/src/config/model_training.yaml"
 LOG_CONFIG_PATH="${PROJECT_ROOT}/src/config/log.yaml"
+
+# Ray 2.49 tries to inspect parent processes for `uv run` by default. In our
+# launcher environment psutil can fail on transient/missing procfs entries.
+export RAY_ENABLE_UV_RUN_RUNTIME_ENV="${RAY_ENABLE_UV_RUN_RUNTIME_ENV:-0}"
 
 load_project_env() {
   local env_file="${PROJECT_ROOT}/.env"
@@ -22,6 +25,7 @@ load_project_env() {
 log_exports() {
   python - "$LOG_CONFIG_PATH" "$PROJECT_ROOT" <<'PY'
 import shlex
+import os
 import sys
 import yaml
 
@@ -58,14 +62,15 @@ def norm(value):
 
 
 cfg = read_yaml(config_path).get("logging", {}) or {}
-project_name = get(cfg, "wandb.project_name")
+project_name = os.environ.get("WANDB_PROJECT") or get(cfg, "wandb.project_name")
+wandb_entity = os.environ.get("WANDB_ENTITY") or get(cfg, "wandb.entity")
 
 pairs = {
     "TRAINER_LOGGER": get(cfg, "trainer.logger"),
     "PROJECT_NAME": project_name,
     "WANDB_PROJECT": project_name,
     "WANDB_MODE": get(cfg, "wandb.mode"),
-    "WANDB_ENTITY": get(cfg, "wandb.entity"),
+    "WANDB_ENTITY": wandb_entity,
     "WANDB_DIR": get(cfg, "wandb.dir"),
     "WANDB_CACHE_DIR": get(cfg, "wandb.cache_dir"),
     "WANDB_CONFIG_DIR": get(cfg, "wandb.config_dir"),
@@ -141,6 +146,14 @@ sanitize_pytorch_cuda_alloc_conf() {
 
 sanitize_pytorch_cuda_alloc_conf
 
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run)
+      export DRY_RUN=1
+      ;;
+  esac
+done
+
 SUPPORTED_MODEL_SELECTORS=(
   "qwen2.5-coder-3b"
   "qwen2.5-coder-7b"
@@ -162,13 +175,12 @@ print_supported_models() {
 }
 
 yaml_exports() {
-  python - "$TRAINING_CONFIG_PATH" "$SDPO_CONFIG_PATH" <<'PY'
+  python - "$SDPO_CONFIG_PATH" <<'PY'
 import shlex
 import sys
 import yaml
 
-config_path = sys.argv[1]
-sdpo_config_path = sys.argv[2]
+sdpo_config_path = sys.argv[1]
 
 
 def read_yaml(path):
@@ -190,13 +202,11 @@ def deep_update(base, override):
     return merged
 
 
-root = read_yaml(config_path)
 sdpo_root = read_yaml(sdpo_config_path)
-base_cfg = root.get("training", {}) or root.get("sdpo", {}) or {}
 sdpo_cfg = sdpo_root.get("sdpo", {}) or sdpo_root.get("training", {}) or {}
 if "semantic" in sdpo_root and "semantic" not in sdpo_cfg:
     sdpo_cfg = deep_update({"semantic": sdpo_root["semantic"]}, sdpo_cfg)
-cfg = deep_update(base_cfg, sdpo_cfg)
+cfg = sdpo_cfg
 
 def get(path, default=None):
     cur = cfg
@@ -215,6 +225,8 @@ def norm(value):
 
 pairs = {
     "PROJECT_NAME": get("runtime.project_name"),
+    "WANDB_PROJECT": get("runtime.project_name"),
+    "WANDB_ENTITY": get("runtime.wandb_entity"),
     "NNODES": get("runtime.nnodes"),
     "NUM_GPUS_PER_NODE": get("runtime.num_gpus_per_node"),
     "GPU_ENV": get("runtime.gpu_env"),
@@ -289,6 +301,7 @@ pairs = {
     "INCLUDE_ENVIRONMENT_FEEDBACK": get("distillation.include_environment_feedback"),
     "ENVIRONMENT_FEEDBACK_ONLY_WITHOUT_SOLUTION": get("distillation.environment_feedback_only_without_solution"),
     "DONT_REPROMPT_ON_SELF_SUCCESS": get("distillation.dont_reprompt_on_self_success"),
+    "SELF_DISTILLATION_USE_SPAN_TARGET_MASK": get("distillation.use_span_target_mask"),
     "STAGE2_REJECT_CLIPPED_RESPONSES": get("distillation.stage2_reject_clipped_responses"),
     "STAGE2_MAX_NON_ANSWER_PREFIX_CHARS": get("distillation.stage2_max_non_answer_prefix_chars"),
     "STAGE2_MAX_NON_ANSWER_SUFFIX_CHARS": get("distillation.stage2_max_non_answer_suffix_chars"),
@@ -305,6 +318,34 @@ pairs = {
     "SELF_DISTILLATION_TEACHER_REG": get("distillation.teacher_regularization"),
     "SELF_DISTILLATION_TEACHER_UPDATE_RATE": get("distillation.teacher_update_rate"),
 }
+
+stage1_cfg = get("stages.stage1", {}) or {}
+stage2_cfg = get("stages.stage2", {}) or {}
+runtime_cfg = get("runtime", {}) or {}
+
+stage_pairs = {
+    "SDPO_STAGE1_STAGE_NAME": stage1_cfg.get("stage_name"),
+    "SDPO_STAGE1_STAGE_ROLE": stage1_cfg.get("stage_role"),
+    "SDPO_STAGE1_OUTPUT_DIR_NAME": stage1_cfg.get("output_dir_name"),
+    "SDPO_STAGE1_RUN_ID_PREFIX": stage1_cfg.get("run_id_prefix"),
+    "SDPO_STAGE1_MAIN_LOG_PREFIX": stage1_cfg.get("main_log_prefix"),
+    "SDPO_STAGE1_ROLLOUT_SUFFIX": stage1_cfg.get("rollout_suffix"),
+    "SDPO_STAGE1_RAY_STAGE_TAG": stage1_cfg.get("ray_stage_tag"),
+    "SDPO_STAGE2_STAGE_NAME": stage2_cfg.get("stage_name"),
+    "SDPO_STAGE2_STAGE_ROLE": stage2_cfg.get("stage_role"),
+    "SDPO_STAGE2_OUTPUT_DIR_NAME": stage2_cfg.get("output_dir_name"),
+    "SDPO_STAGE2_RUN_ID_PREFIX": stage2_cfg.get("run_id_prefix"),
+    "SDPO_STAGE2_MAIN_LOG_PREFIX": stage2_cfg.get("main_log_prefix"),
+    "SDPO_STAGE2_ROLLOUT_SUFFIX": stage2_cfg.get("rollout_suffix"),
+    "SDPO_STAGE2_RAY_STAGE_TAG": stage2_cfg.get("ray_stage_tag"),
+    "SDPO_STAGE2_INIT_MODE_DEFAULT": stage2_cfg.get("init_mode_default"),
+    "SDPO_STAGE2_STAGE1_OUTPUT_DIR_NAME": stage2_cfg.get("stage1_output_dir_name"),
+}
+
+for key, value in stage_pairs.items():
+    if value is None:
+        continue
+    pairs[key] = value
 
 for key, value in pairs.items():
     rendered = shlex.quote(norm(value))
@@ -366,6 +407,15 @@ apply_sdpo_training_flavor() {
 }
 
 eval "$(yaml_exports)"
+
+# Optional run-level overrides. These are useful for rescue runs where we want
+# to keep the shared YAML stable while changing optimizer behavior.
+LEARNING_RATE="${SDPO_LEARNING_RATE:-$LEARNING_RATE}"
+LR_WARMUP_STEPS="${SDPO_LR_WARMUP_STEPS:-${LR_WARMUP_STEPS:--1}}"
+LR_WARMUP_STEPS_RATIO="${SDPO_LR_WARMUP_STEPS_RATIO:-${LR_WARMUP_STEPS_RATIO:-0.0}}"
+LR_SCHEDULER_TYPE="${SDPO_LR_SCHEDULER_TYPE:-${LR_SCHEDULER_TYPE:-constant}}"
+export LEARNING_RATE LR_WARMUP_STEPS LR_WARMUP_STEPS_RATIO LR_SCHEDULER_TYPE
+
 apply_sdpo_training_flavor
 
 DATASET="${DATASET:-$DEFAULT_DATASET}"
@@ -532,6 +582,16 @@ apply_throughput_profile() {
   eval "$(throughput_profile_exports "$profile_name")"
 }
 
+apply_runtime_overrides() {
+  TRAIN_BATCH_SIZE="${SDPO_TRAIN_BATCH_SIZE:-$TRAIN_BATCH_SIZE}"
+  VAL_BATCH_SIZE="${SDPO_VAL_BATCH_SIZE:-$VAL_BATCH_SIZE}"
+  PPO_MINI_BATCH_SIZE="${SDPO_PPO_MINI_BATCH_SIZE:-$PPO_MINI_BATCH_SIZE}"
+  PPO_MICRO_BATCH_SIZE_PER_GPU="${SDPO_PPO_MICRO_BATCH_SIZE_PER_GPU:-$PPO_MICRO_BATCH_SIZE_PER_GPU}"
+  LOG_PROB_MICRO_BATCH_SIZE="${SDPO_LOG_PROB_MICRO_BATCH_SIZE:-$LOG_PROB_MICRO_BATCH_SIZE}"
+  SELF_DISTILLATION_TOPK="${SDPO_SELF_DISTILLATION_TOPK:-$SELF_DISTILLATION_TOPK}"
+  export TRAIN_BATCH_SIZE VAL_BATCH_SIZE PPO_MINI_BATCH_SIZE PPO_MICRO_BATCH_SIZE_PER_GPU LOG_PROB_MICRO_BATCH_SIZE SELF_DISTILLATION_TOPK
+}
+
 default_sdpo_throughput_profile() {
   local selector="$1"
   if [ -n "${SDPO_THROUGHPUT_PROFILE:-}" ]; then
@@ -608,7 +668,7 @@ resolve_model_spec() {
       MODEL_SELECTOR="$selector"
       MODEL_ENV="qwen3-4b-nothink"
       BASE_MODEL_PATH="models/qwen3-4b"
-      ENABLE_THINKING=""
+      ENABLE_THINKING="false"
       REMOVE_THINKING_FROM_DEMONSTRATION="true"
       ;;
     qwen3-8b-think)
@@ -743,26 +803,60 @@ ensure_seed_dataset() {
 import sys
 
 import pandas as pd
-from prompt.sdpo import SDPO_STAGE2_GT_EXEC_TEACHER_BLOCK_TEMPLATE
+from prompt.sdpo import DEDUCTION_TEACHER_BLOCK_TEMPLATE, INDUCTION_TEACHER_BLOCK_TEMPLATE
 
-EXEC_HEADER = SDPO_STAGE2_GT_EXEC_TEACHER_BLOCK_TEMPLATE.format(gold_execution_result="").strip()
+EXEC_HEADER = DEDUCTION_TEACHER_BLOCK_TEMPLATE.format(execution_result="").strip()
+QUERY_HEADER = INDUCTION_TEACHER_BLOCK_TEMPLATE.format(gold_sql="").strip()
+MAX_SDPO_PROMPT_CHARS = 200000
+MAX_SDPO_TEACHER_BLOCK_CHARS = 200000
+
+def prompt_text(value):
+    if hasattr(value, "tolist"):
+        value = value.tolist()
+    if isinstance(value, (list, tuple)) and len(value) > 0:
+        value = value[-1]
+    if isinstance(value, dict):
+        return str(value.get("content", ""))
+    if value is None:
+        return ""
+    return str(value)
 
 for path in sys.argv[1:]:
     df = pd.read_parquet(path)
+    if "prompt_deduction" not in df.columns or "prompt_induction" not in df.columns or "prompt_elicit" not in df.columns:
+        raise SystemExit(1)
     if "extra_info" not in df.columns:
         raise SystemExit(1)
+    for prompt_deduction, prompt_induction in zip(df["prompt_deduction"], df["prompt_induction"], strict=True):
+      if "## Gold SQL Query" not in prompt_text(prompt_deduction):
+          raise SystemExit(1)
+      if "## Execution Result" not in prompt_text(prompt_induction):
+          raise SystemExit(1)
+      if '"execution_result"' not in prompt_text(prompt_deduction):
+          raise SystemExit(1)
+      if '"sql"' not in prompt_text(prompt_induction):
+          raise SystemExit(1)
+      if len(prompt_text(prompt_deduction)) > MAX_SDPO_PROMPT_CHARS:
+          raise SystemExit(1)
+      if len(prompt_text(prompt_induction)) > MAX_SDPO_PROMPT_CHARS:
+          raise SystemExit(1)
     for extra_info in df["extra_info"]:
         if not isinstance(extra_info, dict):
             raise SystemExit(1)
-        block = str(extra_info.get("stage2_teacher_gt_exec_block", "")).strip()
-        if not block or block == EXEC_HEADER:
+        gt_block = str(extra_info.get("stage2_teacher_gt_query_block", "")).strip()
+        if not gt_block or gt_block == QUERY_HEADER:
+            raise SystemExit(1)
+        gt_exec_block = str(extra_info.get("stage1_teacher_gt_exec_block", "")).strip()
+        if not gt_exec_block or gt_exec_block == EXEC_HEADER:
+            raise SystemExit(1)
+        if len(gt_exec_block) > MAX_SDPO_TEACHER_BLOCK_CHARS:
             raise SystemExit(1)
 PY
     ); then
       return 0
     fi
 
-    echo "Existing SDPO seed dataset for ${DATASET} is missing stage2 golden execution results; rebuilding ..."
+    echo "Existing SDPO seed dataset for ${DATASET} is missing deduction/induction/elicit prompts or privileged signals; rebuilding ..."
   fi
 
   echo "Building missing SDPO seed dataset for ${DATASET} ..."
@@ -804,9 +898,16 @@ find_latest_actor_ckpt() {
     return 1
   fi
 
+  # Check if huggingface dir has actual model weights, not just tokenizer
   if [ -d "${latest_step_dir}/actor/huggingface" ]; then
-    echo "${latest_step_dir}/actor/huggingface"
-  elif [ -d "${latest_step_dir}/actor" ]; then
+    if ls "${latest_step_dir}/actor/huggingface"/*.safetensors >/dev/null 2>&1 || \
+       ls "${latest_step_dir}/actor/huggingface"/pytorch_model*.bin >/dev/null 2>&1; then
+      echo "${latest_step_dir}/actor/huggingface"
+      return 0
+    fi
+  fi
+
+  if [ -d "${latest_step_dir}/actor" ]; then
     echo "${latest_step_dir}/actor"
   elif [ -d "${latest_step_dir}/huggingface" ]; then
     echo "${latest_step_dir}/huggingface"
@@ -849,6 +950,7 @@ prepare_run_context() {
   apply_lora_profile
   default_sdpo_throughput_profile "$selector"
   apply_throughput_profile
+  apply_runtime_overrides
   apply_sdpo_training_flavor
 
   if [ -z "${SDPO_CHECKPOINT_FLAVOR:-}" ]; then
@@ -928,6 +1030,7 @@ prepare_run_context() {
   export INCLUDE_ENVIRONMENT_FEEDBACK
   export ENVIRONMENT_FEEDBACK_ONLY_WITHOUT_SOLUTION
   export DONT_REPROMPT_ON_SELF_SUCCESS
+  export SELF_DISTILLATION_USE_SPAN_TARGET_MASK
   export STAGE2_REJECT_CLIPPED_RESPONSES
   export STAGE2_MAX_NON_ANSWER_PREFIX_CHARS
   export STAGE2_MAX_NON_ANSWER_SUFFIX_CHARS
@@ -976,8 +1079,8 @@ launch_parallel_model_jobs() {
   local stage_name="$2"
   shift 2
 
-  mapfile -t requested_models < <(get_requested_model_selectors)
-  mapfile -t gpu_groups < <(get_parallel_gpu_groups)
+  requested_models=($(get_requested_model_selectors))
+  gpu_groups=($(get_parallel_gpu_groups))
 
   if [ "${#gpu_groups[@]}" -lt "${#requested_models[@]}" ]; then
     echo "Not enough parallel GPU groups for ${#requested_models[@]} models." >&2

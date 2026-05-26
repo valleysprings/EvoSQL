@@ -184,12 +184,22 @@ class ExecutionLogger:
                 pool = problem.pool if hasattr(problem, 'pool') else None
                 if not pool:
                     continue
+                problem_meta = getattr(pool, 'problem_meta', {}) or {}
+                problem_log_idx = problem_meta.get(
+                    'global_problem_idx',
+                    getattr(problem, 'global_problem_idx', prob_idx),
+                )
+                try:
+                    problem_log_idx = int(problem_log_idx)
+                except (TypeError, ValueError):
+                    problem_log_idx = prob_idx
 
                 # Export candidates created in this iteration
                 for cand_idx, cand in enumerate(pool.candidates):
                     if cand.created_iter == iteration:
                         entry = cand.to_dict()
-                        entry['problem_idx'] = prob_idx
+                        entry['problem_idx'] = problem_log_idx
+                        entry['local_problem_idx'] = prob_idx
                         entry['cand_idx'] = cand_idx
                         entry['db_id'] = problem.db_id
                         entry['question'] = problem.question

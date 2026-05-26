@@ -953,7 +953,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             )
             metrics["perf/max_memory_allocated_gb"] = get_torch_device().max_memory_allocated() / (1024**3)
             metrics["perf/max_memory_reserved_gb"] = get_torch_device().max_memory_reserved() / (1024**3)
-            metrics["perf/cpu_memory_used_gb"] = psutil.virtual_memory().used / (1024**3)
+            try:
+                metrics["perf/cpu_memory_used_gb"] = psutil.virtual_memory().used / (1024**3)
+            except (FileNotFoundError, psutil.Error):
+                metrics["perf/cpu_memory_used_gb"] = 0.0
 
             lr = self.actor_lr_scheduler.get_last_lr()[0]
             metrics["actor/lr"] = lr.item() if torch.is_tensor(lr) else lr

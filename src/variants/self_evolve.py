@@ -28,7 +28,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../..'))
 from base import generator
 from memory.pool import Pool
 from memory.selection import uniform_select, uniform_cluster_sampling
-from base.code_exec import execute_to_pool
+from base.code_exec import execute_to_pool, get_problem_log_idx
 
 class SelfEvolve:
     """
@@ -70,7 +70,7 @@ class SelfEvolve:
         self.seed = args.seed
 
         # Strategy
-        self.selection_strategy = getattr(args, 'selection_strategy', 'exec_first')
+        self.selection_strategy = args.selection_strategy
         self.markovian = getattr(args, 'markovian', False)
         self.prompt_style = getattr(args, 'prompt_style', 'no_exec')
         self.use_cluster_mode = getattr(args, 'use_cluster_mode', False)
@@ -124,13 +124,20 @@ class SelfEvolve:
         from utils.logger.llm import LLMLogger
         if self.method_tag == "single_turn":
             base_log_dir = os.path.join('logs', 'single_turn', self.limit_prefix, self.dataset, self.model_tag)
+            llm_log_dir = os.path.join(base_log_dir, 'llm') if self.debug else None
+            exec_log_dir = os.path.join(base_log_dir, 'execution') if self.debug else None
         else:
-            base_log_dir = os.path.join('logs', 'multi_turn', self.limit_prefix, self.method_tag, self.dataset, self.model_tag)
-        if self.log_suffix:
+            # Multi-turn logs are M-scoped and are assigned by grid_eval before each run.
+            base_log_dir = None
+            llm_log_dir = None
+            exec_log_dir = None
+        if base_log_dir and self.log_suffix:
             base_log_dir = os.path.join(base_log_dir, self.log_suffix)
+            llm_log_dir = os.path.join(base_log_dir, 'llm') if self.debug else None
+            exec_log_dir = os.path.join(base_log_dir, 'execution') if self.debug else None
 
         self.llm_logger = LLMLogger(
-            log_dir=os.path.join(base_log_dir, 'llm') if self.debug else None,
+            log_dir=llm_log_dir,
             model_tag=self.model_tag,
             enabled=self.debug,
             tokenizer=getattr(self, 'tokenizer', None),
@@ -138,7 +145,7 @@ class SelfEvolve:
 
         from utils.logger.execution import ExecutionLogger
         self.critic_logger = ExecutionLogger(
-            log_dir=os.path.join(base_log_dir, 'execution') if self.debug else None,
+            log_dir=exec_log_dir,
             enabled=self.debug,
             model_tag=self.model_tag,
         )
@@ -253,12 +260,16 @@ class SelfEvolve:
 
             self.logger.step(f"[LLM] Generating {K} candidates per problem (temp={temperature})...")
             from base.llm_exec import execute_with_generation_config
+            request_problem_indices = [
+                get_problem_log_idx(problem, i)
+                for i, problem in enumerate(problems)
+            ]
             outputs = execute_with_generation_config(
                 self.llm, requests, n=K, temperature=temperature, max_tokens=max_tokens,
                 time_logger=self.time_logger, phase='llm_elicit',
                 extra_metadata={'K': K, 'iteration': iteration, 'stage': 'elicit'},
                 llm_logger=self.llm_logger, llm_phase="elicit", iteration=iteration,
-                problem_indices=list(range(len(requests)))
+                problem_indices=request_problem_indices
             )
 
             all_responses = [[o.text for o in out.outputs] for out in outputs]
@@ -274,7 +285,17 @@ class SelfEvolve:
             execute_to_pool(
                 problems=problems,
                 responses_or_outputs=outputs,
-                metadata=[{'prob_idx': i, 'role': 'elicit', 'stage': 'elicit'} for i in range(len(problems))],
+                metadata=[
+                    {
+                        'prob_idx': i,
+                        'local_problem_idx': i,
+                        'problem_idx': get_problem_log_idx(problem, i),
+                        'global_problem_idx': get_problem_log_idx(problem, i),
+                        'role': 'elicit',
+                        'stage': 'elicit',
+                    }
+                    for i, problem in enumerate(problems)
+                ],
                 source="elicit",
                 iteration=iteration,
                 sql_timeout=self.sql_timeout,
@@ -351,12 +372,16 @@ class SelfEvolve:
             self.logger.step(f"[LLM] Generating {len(all_requests)} prompts × {outputs_per_prompt} outputs...")
 
             from base.llm_exec import execute_with_generation_config
+            aggregate_problem_indices = [
+                get_problem_log_idx(problems[prob_idx], prob_idx)
+                for prob_idx in request_metadata
+            ]
             outputs = execute_with_generation_config(
                 self.llm, all_requests, n=outputs_per_prompt, temperature=temperature, max_tokens=max_tokens,
                 time_logger=self.time_logger, phase='llm_aggregate',
-                extra_metadata={'iteration': iteration, 'M': outputs_per_prompt, 'stage': 'aggregate'},
+                extra_metadata={'iteration': iteration, 'M': M, 'stage': 'aggregate'},
                 llm_logger=self.llm_logger, llm_phase="aggregate", iteration=iteration,
-                problem_indices=request_metadata
+                problem_indices=aggregate_problem_indices
             )
 
             # Group outputs by problem as List[List[str]]
@@ -407,6 +432,7 @@ class SelfEvolve:
         self.logger.info(f"  Selection: {selection_mode} ({self.selection_strategy})")
         self.logger.info(f"  Prompt style: {self.prompt_style}")
         self.logger.info(f"  Temperature: {temperature}")
+        self.logger.info(f"  Top-p: {os.getenv('TTS2_TOP_P') or os.getenv('TTS2_GENERATION_TOP_P') or 1.0}")
         self.logger.info(f"  Exec timeout: {self.sql_timeout}s")
         self.logger.info(f"  Debug mode: {self.debug}")
         self.logger.info(f"  Verbose mode: {self.verbose}")

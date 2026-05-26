@@ -7,7 +7,7 @@ dataset:
   split: dev                    # dev, test
   data_dir: null                # Auto-detect if null
   database_path: null           # Auto-detect if null
-  limit: null                   # Limit samples (null = all)
+  limit: null                    # Limit samples (null = all); leaderboard tuning uses the first 200
 
 # Data sharding for parallel execution
 sharding:
@@ -17,7 +17,7 @@ sharding:
 # Model settings
 model:
   path: null                    # Required: model path (can override via CLI)
-  critic_path: null             # Separate critic model (null = same as model)
+  critic_path: models/qwen3-4b  # Separate critic model ("sync"/null = same as model)
   tp_size: 1                    # Tensor parallel size
   dtype: bfloat16
   seed: 42
@@ -26,9 +26,9 @@ model:
 evolve:
   method: co-evolve             # single, self-evolve, co-evolve
   K: 16                          # Rollouts per iteration
-  M: 4                          # Samples for aggregation
-  M_list: "1,2,4"               # e.g., "1,2,4" for batch runs
-  T: 5                          # Number of iterations
+  M: 1                          # Best public same-policy setting from the 200-question BIRD+Spider sweep
+  M_list: "1"                   # Public same-policy rerun; use profiles below for dataset/model-specific sweeps
+  T: 3                          # Same-policy Pareto winner uses T=3 across BIRD and Spider
 
 # SQL execution settings
 sql_execution:
@@ -49,27 +49,93 @@ self_evolve:
 
 # Co-evolve specific
 co_evolve:
-  no_skip_consistent: false     # Don't skip consistent problems (CHANGED: false = skip consistent problems)
-  force_evolve: false           # Force evolution even when NONE
-  gamma: 0.9                    # Temporal score decay
-  consistency_weight: 0.0       # λ_cons: disabled; use critic confidence only for utility ranking
+  min_rounds: 0                 # Minimum rounds before problem-level early stop can trigger
+  gamma: 0.9                    # Same-policy winner ng1_gamma09: mild temporal decay
+  consistency_weight: 0.3       # Same-policy winner ng1_gamma09: stronger but bounded consistency signal
   add_consistency_bonus: false  # Pairwise reward add-on; uses consistency_weight when enabled
   min_active_ratio: 0.2         # Skip if active ratio < threshold
-  none_supplement_ratio: 0.5    # Supplement ratio when target is NONE
-  max_candidates_per_target: 4  # Max candidates per mutation target
-  use_group_critic: true        # One critic call per problem instead of per candidate
-  group_critic_prompt: 1_score  # 1_score or 4_score
-  tau: 5.0                      # Min confidence for consistency count (Eq. 8)
+  use_group_critic: false       # ng1_*: per-candidate critic is the best BIRD+Spider shared policy
+  group_critic_prompt: 1_score  # ng1_* uses scalar utility scoring; shell wrappers can override via CRITIC_PROMPT
+  critic_output_checklist: false # Ablation flag: add strict output-column/order checklist to critic prompts
+  tau: 8.0                     # Min confidence for consistency count (Eq. 8)
+  early_stop_tau: null         # null = reuse tau; ablation can decouple early-stop confidence threshold
   use_cluster_mode: false       # Cluster-based critic+aggregation (execution equivalence clustering)
+
+# Reference profiles from the 200-question ablation sweep.
+# These are documentation/launcher hints; src/run.py does not auto-select them.
+co_evolve_profiles:
+  public_balanced:
+    # Best same-policy Pareto point across BIRD/Spider and qwen3-4b/sql-r1-7b on the 200-question sweep:
+    # avg greedy/pass16 = 0.7175/0.8588.
+    critic_mode: no-group
+    group_critic_prompt: 1_score
+    consistency_weight: 0.3
+    tau: 8.0
+    gamma: 0.9
+    topk_tiebreak: newer
+    M_list: "1"
+    T_bird: 3
+    T_spider: 3
+  bird_qwen3_4b:
+    critic_mode: no-group
+    group_critic_prompt: 1_score
+    consistency_weight: 0.1
+    tau: 8.0
+    gamma: 1.0
+    M_list: "1"
+    T: 3
+  bird_sql_r1_7b:
+    critic_mode: group
+    group_critic_prompt: 1_score
+    consistency_weight: 0.3
+    tau: 8.0
+    gamma: 1.0
+    topk_tiebreak: older
+    M_list: "1"
+    T: 3
+  spider_qwen3_4b:
+    critic_mode: no-group
+    group_critic_prompt: 4_score
+    consistency_weight: 0.3
+    tau: 8.0
+    gamma: 1.0
+    M_list: "4"
+    T: 1
+  spider_sql_r1_7b:
+    critic_mode: no-group
+    group_critic_prompt: 1_score
+    consistency_weight: 0.0
+    tau: 8.0
+    gamma: 1.0
+    M_list: "4"
+    T: 2
 
 # Critic parsing/error handling
 critic:
   parse_retry_attempts: 1       # Retry malformed critic JSON this many times before assigning parse_failure_score
-  parse_failure_score: -100.0   # Default score for critic JSON parse failures after retries
+  parse_failure_score: -1.0   # Default score for critic JSON parse failures after retries
+  missing_eval_score: -1.0    # Score-mode critic omitted/unparseable candidate evaluation
+  confidence_normalization_scale: 1.0  # Valid non-empty confidence divisor for utility
+  valid_confidence_normalization_min: 0.0  # Lower clamp for normalized valid non-empty confidence
+  valid_confidence_normalization_max: 10.0  # Upper clamp for normalized valid non-empty confidence
   execution_hard_caps:
     error: -1                   # Execution errors are unusable but repairable in later rounds
     timeout: 0                  # Timeouts should be regenerated with simpler/safer SQL
     valid_empty: 0              # Empty results should preserve repair signal instead of being skipped
+
+# Cluster prompt budget controls
+cluster_critic:
+  max_clusters: 16              # Compare at most this many execution-result clusters per prompt (<=0 = no cap)
+  max_sql_variants: 1           # Show at most this many SQL variants per cluster (<=0 = all)
+  max_schema_chars: 0       # Truncate very large schema text in cluster critic prompts (<=0 = no cap)
+  max_prior_summary_chars: 0    # Truncate carried summary text in cluster critic prompts (<=0 = no cap)
+  max_tokens: 2048               # JSON elimination output budget for cluster critic
+  min_error_clusters: 2         # Reserve display slots for error/timeout clusters when prompt cluster count is capped
+
+cluster_aggregation:
+  max_sql_variants: 1           # Show at most this many SQL variants per cluster in aggregation prompts (<=0 = all)
+  max_schema_chars: 12000       # Truncate very large schema text in cluster aggregation prompts (<=0 = no cap)
+  max_tokens: 2048              # Cluster aggregation should return one SQL only; cap long reasoning/output
 
 # Reward model reranker
 pairwise_reward:
@@ -80,6 +146,7 @@ pairwise_reward:
 experience:
   use_experience: false         # Enable experience accumulation
   experience_top_k: 3           # Max experience entries in aggregation prompt
+  router_max_tokens: 1024       # JSON output budget for next-round routing
 
 # Candidate selection settings
 selection:
@@ -97,14 +164,36 @@ selection:
   softmax_temperature_end: 1.0
   softmax_temperature_default: 1.0
   softmax_score_offset: 1.0         # Score offset for numerical stability
+  topk_tiebreak: newer              # sql-r1/BIRD profile prefers older; keep public default newer
 
 # Evaluation settings
 evaluation:
+  best_of_k_rerank: false
   K_values: "4,8,16"            # Grid search K values
+  best_of_k_context_k: 4        # Best-of-K rerank compares the first N distinct execution outcomes from top-K
+  best_of_k_temperature: 0.0    # Deterministic selector by default
+  best_of_k_max_tokens: 8192    # JSON selector only
+  best_of_k_exact_heuristic: true
+  best_of_k_exact_heuristic_max_rank: 3
+  best_of_k_require_candidate_1_fatal_error: false  # If true, only switch when critic marks candidate 1 fatally wrong
+  best_of_k_no_schema_ablation: true  # Also run best-of-K prompts with Schema removed
+
+# Schema linking settings
+schema_linking:
+  # Token budget for schema + question + hint combined
+  # When exceeded, triggers compression: reduce examples → remove comments → select relevant tables
+  approx_prompt_token_budget: 24000
+  max_examples: 3                    # Max example values per column in prompts (0 = no examples)
+  value_char_limit: 64               # Max chars for example values (truncate longer strings)
+  # Cache generation parameters (for schema_cache.py)
+  enum_threshold: 100                # Columns with ≤N distinct values are enums (capture ALL values)
+  max_sample: 20                     # For non-enum columns, sample at most N values
+  max_columns_per_table: 200         # Max columns to sample per table (0 = no limit, for tables with 1000s of columns)
+  # Note: SQL_RESERVED_WORDS (223 keywords) and common question terms (24 words) are code constants
 
 # Control flags
 control:
-  resume: false
+  resume_from_elicit: false
   skip_inference: false
   inference_only: false
   eval_only: false

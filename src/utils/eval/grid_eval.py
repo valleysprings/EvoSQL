@@ -29,6 +29,11 @@ from utils.eval.sql_execution import (
     DEFAULT_TIMEOUT,
 )
 from memory.pool import Pool
+from utils.parser.args import (
+    load_yaml_config,
+    require_config_float,
+    require_config_int,
+)
 
 csv.field_size_limit(sys.maxsize)
 
@@ -297,10 +302,12 @@ def resolve_single_turn_pred_file(output_dir: str, dataset: str) -> str:
 def _run_evolve_on_data(
     args, evolve, data, M, output_dir, m_suffix,
     time_logger, logger, print_config=True,
-    initial_problems=None, start_iter_override=None,
+    initial_problems=None, start_iter_override=None, candidate_file_suffix="",
 ):
     """Run evolution loop on a (possibly chunked) subset of data for a single M value."""
     evolve.m_suffix = m_suffix
+    m_tag = _m_tag(M)
+    _set_evolve_m_log_dir(evolve, m_tag)
 
     problems = initial_problems if initial_problems is not None else Pool.initialize_problems(data)
     os.makedirs(output_dir, exist_ok=True)
@@ -308,12 +315,21 @@ def _run_evolve_on_data(
     os.makedirs(checkpoint_dir, exist_ok=True)
 
     start_iter = 0 if start_iter_override is None else start_iter_override
-    if args.resume and start_iter_override is None and initial_problems is None:
-        loaded, last_iter = Pool.load_latest(checkpoint_dir)
-        if loaded is not None:
-            problems = loaded
-            start_iter = last_iter + 1
-            logger.info(f"Resuming from iteration {start_iter}")
+    if getattr(args, 'resume_from_elicit', False) and start_iter_override is None and initial_problems is None:
+        elicit_checkpoint = os.path.join(checkpoint_dir, 'problems_iter_0.pkl')
+        if os.path.exists(elicit_checkpoint):
+            with open(elicit_checkpoint, 'rb') as f:
+                problems = pickle.load(f)
+            start_iter = 1
+            logger.info(
+                f"Resume-from-elicit: loaded {elicit_checkpoint}; "
+                "checking early stop before iteration 1"
+            )
+        else:
+            logger.info(
+                f"Resume-from-elicit: missing {elicit_checkpoint}; "
+                "rerunning elicit from iteration 0"
+            )
 
     if print_config:
         evolve.print_config(args.K, M, args.T, args.temperature, args.max_tokens)
@@ -340,15 +356,18 @@ def _run_evolve_on_data(
         if evolve.method_tag == "single_turn":
             log_dir = os.path.join('logs', 'single_turn', evolve.limit_prefix, evolve.dataset, evolve.model_tag)
         else:
-            log_dir = os.path.join('logs', 'multi_turn', evolve.limit_prefix, evolve.method_tag, evolve.dataset, evolve.model_tag)
-        log_suffix = getattr(evolve, 'log_suffix', '')
-        if log_suffix:
-            log_dir = os.path.join(log_dir, log_suffix)
+            log_dir = _log_dir_for_evolve(evolve, m_tag)
 
         candidate_dir = os.path.join(log_dir, 'candidate')
-        jsonl_file = os.path.join(candidate_dir, f'{evolve.model_tag}{m_suffix}_candidates.jsonl')
-        Pool.save_all_to_jsonl(problems, jsonl_file)
-        logger.info(f"Saved candidates to: {jsonl_file}")
+        jsonl_file = os.path.join(
+            candidate_dir,
+            f'{evolve.model_tag}{m_suffix}{candidate_file_suffix}_candidates.jsonl',
+        )
+        stats = Pool.save_all_to_jsonl(problems, jsonl_file)
+        logger.info(
+            f"Saved candidates to: {jsonl_file} "
+            f"({stats['problems']} problems, {stats['candidates']} candidates)"
+        )
 
     return output_dir
 
@@ -356,6 +375,200 @@ def _run_evolve_on_data(
 def _clone_problems(problems):
     """Deep-copy a problem list via pickle to isolate state across M runs."""
     return pickle.loads(pickle.dumps(problems))
+
+
+def _with_global_problem_indices(dataset, start: int = 0):
+    """Return shallow-copied records carrying their original dataset index."""
+    indexed = []
+    for offset, item in enumerate(dataset):
+        record = dict(item)
+        record.setdefault('global_problem_idx', start + offset)
+        indexed.append(record)
+    return indexed
+
+
+def _chunk_checkpoint_for_iter(output_dir: str, chunk_idx: int, target_iter: int):
+    """Return this chunk's checkpoint at target_iter, or latest <= target_iter."""
+    checkpoint_dir = os.path.join(output_dir, f'chunk_{chunk_idx}', 'checkpoints')
+    exact = os.path.join(checkpoint_dir, f'problems_iter_{target_iter}.pkl')
+    if os.path.exists(exact):
+        return exact, target_iter, False
+
+    for fallback_iter in range(target_iter - 1, -1, -1):
+        fallback = os.path.join(checkpoint_dir, f'problems_iter_{fallback_iter}.pkl')
+        if os.path.exists(fallback):
+            return fallback, fallback_iter, True
+
+    return None, None, False
+
+
+def _problem_global_idx(problem, fallback_idx: int):
+    pool = getattr(problem, 'pool', None)
+    meta = getattr(pool, 'problem_meta', {}) if pool is not None else {}
+    value = meta.get('global_problem_idx', getattr(problem, 'global_problem_idx', None))
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return fallback_idx
+
+
+def _sort_and_check_merged_problems(merged_problems, logger=None):
+    indexed = [
+        (_problem_global_idx(problem, fallback_idx), fallback_idx, problem)
+        for fallback_idx, problem in enumerate(merged_problems)
+    ]
+    indexed.sort(key=lambda item: (item[0], item[1]))
+
+    sorted_problems = [problem for _global_idx, _fallback_idx, problem in indexed]
+    global_indices = [global_idx for global_idx, _fallback_idx, _problem in indexed]
+    if logger and global_indices:
+        duplicates = len(global_indices) - len(set(global_indices))
+        expected = list(range(min(global_indices), min(global_indices) + len(global_indices)))
+        if duplicates or global_indices != expected:
+            logger.warning(
+                "Merged checkpoint problem indices are not contiguous: "
+                f"n={len(global_indices)}, min={min(global_indices)}, max={max(global_indices)}, "
+                f"duplicates={duplicates}"
+            )
+
+    return sorted_problems
+
+
+def _merge_chunk_checkpoints(
+    output_dir: str,
+    total_iterations: int,
+    logger=None,
+) -> None:
+    chunk_dirs = []
+    if not os.path.isdir(output_dir):
+        return
+    for name in os.listdir(output_dir):
+        if not name.startswith('chunk_'):
+            continue
+        try:
+            chunk_idx = int(name.split('_', 1)[1])
+        except (IndexError, ValueError):
+            continue
+        checkpoint_dir = os.path.join(output_dir, name, 'checkpoints')
+        if os.path.isdir(checkpoint_dir):
+            chunk_dirs.append(chunk_idx)
+
+    if not chunk_dirs:
+        return
+
+    chunk_dirs.sort()
+    checkpoint_dir = os.path.join(output_dir, 'checkpoints')
+    os.makedirs(checkpoint_dir, exist_ok=True)
+
+    for t in range(total_iterations):
+        merged_problems = []
+        missing_chunks = []
+        fallback_chunks = []
+        for ci in chunk_dirs:
+            chunk_ckpt, used_iter, used_fallback = _chunk_checkpoint_for_iter(output_dir, ci, t)
+            if chunk_ckpt is None:
+                missing_chunks.append(ci)
+                continue
+            if used_fallback:
+                fallback_chunks.append((ci, used_iter))
+            with open(chunk_ckpt, 'rb') as fh:
+                merged_problems.extend(pickle.load(fh))
+
+        if missing_chunks:
+            if logger:
+                logger.warning(
+                    f"  iter_{t}: missing checkpoints for chunks {missing_chunks}; "
+                    "merged checkpoint skipped"
+                )
+            continue
+        if not merged_problems:
+            continue
+
+        merged_problems = _sort_and_check_merged_problems(merged_problems, logger=logger)
+        merged_ckpt = os.path.join(checkpoint_dir, f'problems_iter_{t}.pkl')
+        with open(merged_ckpt, 'wb') as fh:
+            pickle.dump(merged_problems, fh)
+        if logger:
+            logger.info(f"  Merged checkpoint iter_{t}: {len(merged_problems)} problems")
+            if fallback_chunks:
+                logger.info(f"    carried forward early-stopped chunks for iter_{t}: {fallback_chunks}")
+
+
+def _save_merged_candidates_jsonl(
+    checkpoint_dir: str,
+    target_iter: int,
+    log_dir: str,
+    model_tag: str,
+    m_suffix: str,
+    logger=None,
+) -> None:
+    checkpoint_file = os.path.join(checkpoint_dir, f'problems_iter_{target_iter}.pkl')
+    if not os.path.exists(checkpoint_file):
+        if logger:
+            logger.warning(
+                f"  Skipped merged candidate export: missing {checkpoint_file}"
+            )
+        return
+
+    with open(checkpoint_file, 'rb') as fh:
+        problems = pickle.load(fh)
+
+    candidate_dir = os.path.join(log_dir, 'candidate')
+    jsonl_file = os.path.join(candidate_dir, f'{model_tag}{m_suffix}_candidates.jsonl')
+    stats = Pool.save_all_to_jsonl(problems, jsonl_file)
+    if logger:
+        logger.info(
+            f"  Saved merged candidates to: {jsonl_file} "
+            f"({stats['problems']} problems, {stats['candidates']} candidates)"
+        )
+
+
+def _m_tag(M: int) -> str:
+    return f"M{M}"
+
+
+def _output_dir_for_m(base_dir: str, M: int) -> str:
+    return os.path.join(base_dir, _m_tag(M))
+
+
+def _log_dir_for_evolve(evolve, m_tag: str) -> str:
+    if evolve.method_tag == "single_turn":
+        base_log_dir = os.path.join(
+            'logs', 'single_turn', evolve.limit_prefix, evolve.dataset, evolve.model_tag
+        )
+    else:
+        base_log_dir = os.path.join(
+            'logs', 'multi_turn', evolve.limit_prefix, evolve.method_tag,
+            m_tag, evolve.dataset, evolve.model_tag
+        )
+
+    log_suffix = getattr(evolve, 'log_suffix', '')
+    if log_suffix:
+        base_log_dir = os.path.join(base_log_dir, log_suffix)
+    return base_log_dir
+
+
+def _set_evolve_m_log_dir(evolve, m_tag: str) -> None:
+    if evolve.method_tag == "single_turn":
+        return
+
+    base_log_dir = _log_dir_for_evolve(evolve, m_tag)
+    for attr_name, subdir in (('llm_logger', 'llm'), ('critic_logger', 'execution')):
+        logger_obj = getattr(evolve, attr_name, None)
+        if logger_obj is not None:
+            logger_obj.log_dir = os.path.join(base_log_dir, subdir)
+
+
+def _exp_dir_for_m(base_dir: str, M_values: List[int], M: int) -> str:
+    tagged_dir = _output_dir_for_m(base_dir, M)
+    if os.path.exists(tagged_dir) or len(M_values) != 1:
+        return tagged_dir
+
+    # Backward-compatible eval-only fallback for older single-M runs.
+    legacy_checkpoint_dir = os.path.join(base_dir, "checkpoints")
+    if os.path.exists(legacy_checkpoint_dir):
+        return base_dir
+    return tagged_dir
 
 
 def _prepare_shared_round0_state(
@@ -373,6 +586,7 @@ def _prepare_shared_round0_state(
     generated candidates and execution results can be reused across multiple M
     runs that only diverge from iteration 1 onward.
     """
+    _set_evolve_m_log_dir(evolve, _m_tag(shared_M))
     problems = Pool.initialize_problems(data)
     logger.info(f"[Shared Round 0] Preparing reusable initial state for {len(problems)} problems")
     problems = evolve.run_iteration(
@@ -400,10 +614,11 @@ def run_grid_eval(
     Run evolution experiments for multiple M values.
     Supports --chunk-size for memory-efficient processing (model loaded once).
     """
+    dataset = _with_global_problem_indices(dataset, 0)
     chunk_size = getattr(args, 'chunk_size', None)
     share_round0 = (
         not args.eval_only
-        and not args.resume
+        and not getattr(args, 'resume_from_elicit', False)
         and len(M_values) > 1
         and args.T > 1
         and getattr(args, 'method', None) in {'self-evolve', 'co-evolve'}
@@ -418,8 +633,9 @@ def run_grid_eval(
             )
         shared_round0_states = {}
         for M in M_values:
-            output_dir = args.output if len(M_values) == 1 else os.path.join(args.output, f'M{M}')
-            m_suffix = f'_M{M}' if len(M_values) > 1 else ''
+            m_tag = _m_tag(M)
+            output_dir = _output_dir_for_m(args.output, M)
+            m_suffix = f'_{m_tag}'
 
             if chunk_size and len(dataset) > chunk_size:
                 num_chunks = (len(dataset) + chunk_size - 1) // chunk_size
@@ -430,7 +646,7 @@ def run_grid_eval(
                 for ci in range(num_chunks):
                     start = ci * chunk_size
                     end = min(start + chunk_size, len(dataset))
-                    chunk = dataset[start:end]
+                    chunk = _with_global_problem_indices(dataset[start:end], start)
                     chunk_dir = os.path.join(output_dir, f'chunk_{ci}')
 
                     logger.info(f"── Chunk {ci+1}/{num_chunks}: problems [{start}, {end}) ({len(chunk)} items)")
@@ -450,39 +666,43 @@ def run_grid_eval(
                             args, evolve, chunk, M, chunk_dir, m_suffix,
                             time_logger, logger, print_config=(ci == 0),
                             initial_problems=shared_initial, start_iter_override=1,
+                            candidate_file_suffix=f'_chunk{ci}',
                         )
                     else:
                         result_file = _run_evolve_on_data(
                             args, evolve, chunk, M, chunk_dir, m_suffix,
                             time_logger, logger, print_config=(ci == 0),
+                            candidate_file_suffix=f'_chunk{ci}',
                         )
                     chunk_results.append(result_file)
                     logger.info(f"── Chunk {ci+1}/{num_chunks} done")
 
-                # Merge checkpoints for all iterations
+                # Merge checkpoints for all iterations.
+                _merge_chunk_checkpoints(output_dir, args.T, logger=logger)
                 checkpoint_dir = os.path.join(output_dir, 'checkpoints')
-                os.makedirs(checkpoint_dir, exist_ok=True)
                 for t in range(args.T):
-                    merged_problems = []
-                    all_found = True
-                    for ci in range(num_chunks):
-                        chunk_ckpt = os.path.join(output_dir, f'chunk_{ci}', 'checkpoints', f'problems_iter_{t}.pkl')
-                        if os.path.exists(chunk_ckpt):
-                            with open(chunk_ckpt, 'rb') as fh:
-                                merged_problems.extend(pickle.load(fh))
-                        else:
-                            all_found = False
-                            break
-                    if all_found and merged_problems:
-                        merged_ckpt = os.path.join(checkpoint_dir, f'problems_iter_{t}.pkl')
-                        with open(merged_ckpt, 'wb') as fh:
-                            pickle.dump(merged_problems, fh)
-                        logger.info(f"  Merged checkpoint iter_{t}: {len(merged_problems)} problems")
-
-                        # Extract results for this iteration
-                        result_file = os.path.join(output_dir, f'{args.dataset}_T{t+1}_results.json')
-                        extract_checkpoint(merged_ckpt, result_file, max_candidates=args.K)
-                        logger.info(f"  Extracted T{t+1} results: {result_file}")
+                    merged_ckpt = os.path.join(checkpoint_dir, f'problems_iter_{t}.pkl')
+                    if not os.path.exists(merged_ckpt):
+                        continue
+                    result_file = os.path.join(output_dir, f'{args.dataset}_T{t+1}_results.json')
+                    extract_checkpoint(
+                        merged_ckpt,
+                        result_file,
+                        max_candidates=args.K,
+                        greedy_selection=(
+                            "first_valid" if getattr(args, "method", "") == "self-evolve" else "first"
+                        ),
+                    )
+                    logger.info(f"  Extracted T{t+1} results: {result_file}")
+                if args.debug:
+                    _save_merged_candidates_jsonl(
+                        checkpoint_dir=checkpoint_dir,
+                        target_iter=args.T - 1,
+                        log_dir=_log_dir_for_evolve(evolve, m_tag),
+                        model_tag=evolve.model_tag,
+                        m_suffix=m_suffix,
+                        logger=logger,
+                    )
             else:
                 logger.subsection(f"M={M} Experiment")
                 logger.info(f"Output: {output_dir}")
@@ -522,8 +742,9 @@ def run_grid_eval(
 
     if args.T == 1 and M_values == [1]:
         logger.subsection("Single-Turn Evaluation")
-        checkpoint_file = os.path.join(args.output, 'checkpoints', 'problems_iter_0.pkl')
-        pred_file = resolve_single_turn_pred_file(args.output, args.dataset)
+        exp_dir = _exp_dir_for_m(args.output, M_values, 1)
+        checkpoint_file = os.path.join(exp_dir, 'checkpoints', 'problems_iter_0.pkl')
+        pred_file = resolve_single_turn_pred_file(exp_dir, args.dataset)
 
         pred_missing = not os.path.exists(pred_file)
         checkpoint_exists = os.path.exists(checkpoint_file)
@@ -541,7 +762,14 @@ def run_grid_eval(
                 logger.info(
                     f"Prediction file is older than checkpoint; re-extracting: {pred_file}"
                 )
-            extract_checkpoint(checkpoint_file, pred_file, max_candidates=args.K)
+            extract_checkpoint(
+                checkpoint_file,
+                pred_file,
+                max_candidates=args.K,
+                greedy_selection=(
+                    "first_valid" if getattr(args, "method", "") == "self-evolve" else "first"
+                ),
+            )
             logger.info(f"Extracted single-turn results to: {pred_file}")
 
         with time_logger.time('evaluation'):
@@ -552,7 +780,7 @@ def run_grid_eval(
                     pred_file=pred_file,
                     db_path=args.database_path or os.path.join(args.data_dir, 'database'),
                     mode='all_metrics',
-                    save_dir=args.output,
+                    save_dir=exp_dir,
                     sampling_num=args.K,
                     limit=args.limit,
                     report_style='single_turn',
@@ -567,13 +795,26 @@ def run_grid_eval(
                     db_path=args.database_path or os.path.join(args.data_dir, 'test_database'),
                     table=table_file,
                     mode='all_metrics',
-                    save_dir=args.output,
+                    save_dir=exp_dir,
                     sampling_num=args.K,
                     limit=args.limit,
                     report_style='single_turn',
                 )
     else:
         eval_K_values = build_eval_k_values(args.K)
+        eval_config = load_yaml_config(getattr(args, 'config', None))
+        bestofk_max_tokens = require_config_int(
+            eval_config,
+            'evaluation',
+            'best_of_k_max_tokens',
+            env_name="TTS2_BESTOFK_MAX_TOKENS",
+        )
+        bestofk_temperature = require_config_float(
+            eval_config,
+            'evaluation',
+            'best_of_k_temperature',
+            env_name="TTS2_BESTOFK_TEMPERATURE",
+        )
         run_grid_search_evaluation(
             base_dir=args.output,
             dataset=args.dataset,
@@ -586,12 +827,203 @@ def run_grid_eval(
             limit=args.limit,
             num_workers=args.num_workers,
             problem_csv_dir=getattr(args, 'problem_csv_dir', None),
+            greedy_selection=(
+                "first_valid" if getattr(args, "method", "") == "self-evolve" else "first"
+            ),
+            best_of_n_context={
+                "render_prompt_fn": evolve.render_prompt,
+                "critic_llm": getattr(evolve, "critic_llm", None) or getattr(evolve, "llm", None),
+                "temperature": bestofk_temperature,
+                "max_tokens": bestofk_max_tokens,
+                "time_logger": time_logger,
+                "llm_logger": getattr(evolve, "llm_logger", None),
+            },
         )
 
     logger.section("COMPLETED")
 
 
-def extract_checkpoint(checkpoint_file: str, output_file: str, max_candidates: int = 16):
+def _candidate_diversity_key(cand) -> tuple:
+    try:
+        from memory.score import execution_cluster_key
+        key = execution_cluster_key(cand)
+        if key is not None:
+            return key
+    except Exception:
+        pass
+    sql = (getattr(cand, 'sql', '') or '').strip()
+    return ('sql', sql)
+
+
+def _append_diverse_candidates(
+    output: List[Any],
+    candidates: Optional[List[Any]],
+    max_candidates: int,
+    seen_ids: set,
+    seen_keys: set,
+    duplicate_backfill: List[Any],
+) -> None:
+    if not candidates:
+        return
+
+    for cand in candidates:
+        if cand is None:
+            continue
+        cand_id = id(cand)
+        if cand_id in seen_ids:
+            continue
+        seen_ids.add(cand_id)
+
+        key = _candidate_diversity_key(cand)
+        if key in seen_keys:
+            duplicate_backfill.append(cand)
+            continue
+
+        seen_keys.add(key)
+        output.append(cand)
+        if len(output) >= max_candidates:
+            return
+
+
+def _ranked_pool_candidates(pool: Any, current_iter: Optional[int]) -> List[Any]:
+    if hasattr(pool, 'get_by_iter_leq'):
+        try:
+            candidates = pool.get_by_iter_leq(current_iter, valid_only=False)
+        except Exception:
+            candidates = []
+    else:
+        candidates = []
+
+    if not candidates and hasattr(pool, 'candidates'):
+        candidates = [
+            c for c in list(pool.candidates)
+            if current_iter is None or getattr(c, 'created_iter', 0) <= current_iter
+        ]
+
+    candidates = list(candidates or [])
+    candidates.sort(
+        key=lambda c: (getattr(c, 'utility', float('-inf')), getattr(c, 'created_iter', 0)),
+        reverse=True,
+    )
+    return candidates
+
+
+def _extract_sqls_and_exec_infos(candidates: Optional[List[Any]]) -> tuple:
+    extracted_sqls = []
+    exec_infos = []
+    for cand in candidates or []:
+        sql = cand.sql or extract_sql_from_response(cand.raw_response or '')
+        extracted_sqls.append(sql)
+        exec_infos.append(cand.exec_info or {})
+    return extracted_sqls, exec_infos
+
+
+def _deduplicate_candidate_sequence(candidates: List[Any], max_candidates: int) -> List[Any]:
+    distinct = []
+    seen_ids = set()
+    seen_keys = set()
+    duplicate_backfill: List[Any] = []
+    _append_diverse_candidates(
+        distinct,
+        candidates,
+        max_candidates,
+        seen_ids,
+        seen_keys,
+        duplicate_backfill,
+    )
+    return distinct
+
+
+def _extend_unique_candidates(output: List[Any], candidates: List[Any], max_candidates: int) -> None:
+    """Append candidates by object identity without disturbing existing order."""
+    seen_ids = {id(c) for c in output}
+    for cand in candidates or []:
+        if cand is None:
+            continue
+        cand_id = id(cand)
+        if cand_id in seen_ids:
+            continue
+        seen_ids.add(cand_id)
+        output.append(cand)
+        if len(output) >= max_candidates:
+            return
+
+
+def _has_explicit_cluster_ranking(problem: Any) -> bool:
+    """Whether checkpoint-level ranking should override pool utility order."""
+    if bool(getattr(problem, 'use_cluster_mode', False)):
+        return True
+    if bool(getattr(problem, 'cluster_no_score', False)):
+        return True
+
+    # Backward-compatible inference for older cluster checkpoints that did not
+    # serialize use_cluster_mode. Final cluster mode stores one selected greedy
+    # candidate and a ranked top_k list whose first element is that selection.
+    top_k = list(getattr(problem, 'top_k_candidates', None) or [])
+    selected = list(getattr(problem, 'selected_candidates', None) or [])
+    return bool(
+        top_k
+        and len(selected) == 1
+        and selected[0] is top_k[0]
+        and hasattr(top_k[0], 'cluster_sqls')
+    )
+
+
+def _exec_info_has_result(exec_info: Optional[Dict[str, Any]]) -> bool:
+    if not exec_info:
+        return False
+    return (
+        bool(exec_info.get("has_result", False))
+        and not bool(exec_info.get("timeout", False))
+        and not exec_info.get("error_msg")
+        and not exec_info.get("error_message")
+    )
+
+
+def _first_valid_query(sqls: List[str], exec_infos: List[Dict[str, Any]]) -> str:
+    for sql, exec_info in zip(sqls, exec_infos):
+        if sql and _exec_info_has_result(exec_info):
+            return sql
+    return next((sql for sql in sqls if sql), "")
+
+
+def _move_first_valid_within_k(
+    pred_sqls_list: List[List[str]],
+    raw_exec_infos_list: Optional[List[List[Dict[str, Any]]]],
+    k: int,
+) -> tuple[List[List[str]], Optional[List[List[Dict[str, Any]]]]]:
+    """Move the first executable candidate inside top-k to rank 0 per problem."""
+    if raw_exec_infos_list is None:
+        return pred_sqls_list, raw_exec_infos_list
+
+    reordered_sqls_list = []
+    reordered_infos_list = []
+    for q_idx, sqls in enumerate(pred_sqls_list):
+        infos = raw_exec_infos_list[q_idx] if q_idx < len(raw_exec_infos_list) else []
+        sqls_q = list(sqls or [])
+        infos_q = list(infos or [])
+        window = min(k, len(sqls_q), len(infos_q))
+        first_valid_idx = next(
+            (idx for idx in range(window) if _exec_info_has_result(infos_q[idx])),
+            None,
+        )
+        if first_valid_idx is not None and first_valid_idx != 0:
+            sql_item = sqls_q.pop(first_valid_idx)
+            sqls_q.insert(0, sql_item)
+            info_item = infos_q.pop(first_valid_idx)
+            infos_q.insert(0, info_item)
+        reordered_sqls_list.append(sqls_q)
+        reordered_infos_list.append(infos_q)
+
+    return reordered_sqls_list, reordered_infos_list
+
+
+def extract_checkpoint(
+    checkpoint_file: str,
+    output_file: str,
+    max_candidates: int = 16,
+    greedy_selection: str = "first",
+):
     """
     Extract candidates from checkpoint to JSON (for evaluation).
 
@@ -610,43 +1042,89 @@ def extract_checkpoint(checkpoint_file: str, output_file: str, max_candidates: i
             continue
 
         # Get metadata from pool
+        problem_idx = pool.problem_meta.get('global_problem_idx', getattr(problem, 'global_problem_idx', None))
         db_id = pool.problem_meta.get('db_id', problem.db_id)
         question = pool.problem_meta.get('question', problem.question)
         gold_sql = pool.problem_meta.get('gold_sql', problem.gold_sql)
+        schema = getattr(problem, 'schema', '') or pool.problem_meta.get('schema', '')
+        hint = pool.problem_meta.get('hint', getattr(problem, 'hint', ''))
 
-        # Extract top-K candidates from pool
-        candidates = []
-        if hasattr(pool, 'get_top_k'):
-            current_iter = getattr(pool, 'current_iter', None)
+        current_iter = getattr(pool, 'current_iter', None)
+        ranked_candidates = _ranked_pool_candidates(pool, current_iter)
+        explicit_cluster_ranking = _has_explicit_cluster_ranking(problem)
+
+        # Raw top-K: strict utility order, no result/SQL deduplication.
+        raw_candidates = []
+        if explicit_cluster_ranking:
+            raw_candidates = list(getattr(problem, 'top_k_candidates', None) or [])
+            _extend_unique_candidates(raw_candidates, ranked_candidates, max_candidates)
+        elif hasattr(pool, 'get_top_k'):
             try:
-                candidates = pool.get_top_k(max_candidates, t=current_iter)
-            except:
-                candidates = []
+                raw_candidates = pool.get_top_k(
+                    max_candidates,
+                    t=current_iter,
+                    valid_only=False,
+                    deduplicate_results=False,
+                )
+            except Exception:
+                raw_candidates = []
+        if not raw_candidates:
+            raw_candidates = ranked_candidates
+        if not raw_candidates:
+            raw_candidates = list(getattr(problem, 'top_k_candidates', None) or [])
+            raw_candidates.sort(
+                key=lambda c: (getattr(c, 'utility', float('-inf')), getattr(c, 'created_iter', 0)),
+                reverse=True,
+            )
+        raw_candidates = raw_candidates[:max_candidates]
 
-        if not candidates and hasattr(pool, 'candidates'):
-            candidates = list(pool.candidates[:max_candidates])
+        # Distinct top-K must use the same ranking policy as raw top-K.  In
+        # non-cluster mode, Pool.get_top_k applies variant-specific knobs such
+        # as topk_tiebreak and new_candidate_utility_margin; using the bare
+        # utility sort here makes pass@K incomparable with greedy for those
+        # variants.
+        distinct_candidates = []
+        if explicit_cluster_ranking:
+            distinct_candidates = _deduplicate_candidate_sequence(raw_candidates, max_candidates)
+        elif hasattr(pool, 'get_top_k'):
+            try:
+                distinct_candidates = pool.get_top_k(
+                    max_candidates,
+                    t=current_iter,
+                    valid_only=False,
+                    deduplicate_results=True,
+                )
+            except Exception:
+                distinct_candidates = []
+        if not distinct_candidates:
+            distinct_candidates = _deduplicate_candidate_sequence(ranked_candidates, max_candidates)
+        if not distinct_candidates:
+            distinct_candidates = _deduplicate_candidate_sequence(raw_candidates, max_candidates)
 
-        # Extract SQL and exec_info
-        extracted_sqls = []
-        exec_infos = []
-        for cand in candidates:
-            sql = cand.sql or extract_sql_from_response(cand.raw_response or '')
-            extracted_sqls.append(sql)
-            exec_infos.append(cand.exec_info or {})
+        extracted_sqls, exec_infos = _extract_sqls_and_exec_infos(raw_candidates)
+        distinct_sqls, distinct_exec_infos = _extract_sqls_and_exec_infos(distinct_candidates)
 
-        query = next((sql for sql in extracted_sqls if sql), "")
+        if greedy_selection == "first_valid":
+            query = _first_valid_query(extracted_sqls, exec_infos)
+        else:
+            query = next((sql for sql in extracted_sqls if sql), "")
 
         results.append({
+            'problem_idx': problem_idx,
             'db_id': db_id,
             'question': question,
+            'schema': schema,
+            'hint': hint,
             'query': query,
             'pred_sqls': extracted_sqls,
             'exec_infos': exec_infos,
+            'pred_sqls_distinct': distinct_sqls,
+            'exec_infos_distinct': distinct_exec_infos,
             'gold_sql': gold_sql,
         })
 
     with open(output_file, 'w', encoding='utf-8') as f:
-        json.dump(results, f, indent=2, ensure_ascii=False)
+        json.dump(results, f, ensure_ascii=False, separators=(',', ':'))
 
 
 def _load_gold_data(dataset: str, data_dir: str, database_path: Optional[str], limit: Optional[int]):
@@ -698,10 +1176,25 @@ def _load_gold_data(dataset: str, data_dir: str, database_path: Optional[str], l
     return db_files, gold_sqls, gold_file, db_path
 
 
-def _load_pred_data(pred_file: str, limit: Optional[int]):
+def _load_pred_data(pred_file: str, limit: Optional[int], include_records: bool = False):
     """Load prediction data from JSON file."""
     with open(pred_file) as f:
         pred_results = json.load(f)
+
+    def _numeric_problem_idx(record):
+        try:
+            return int(record.get("problem_idx"))
+        except (TypeError, ValueError):
+            return None
+
+    problem_indices = [_numeric_problem_idx(record) for record in pred_results]
+    if problem_indices and all(idx is not None for idx in problem_indices):
+        pred_results = [
+            record for _idx, record in sorted(
+                zip(problem_indices, pred_results),
+                key=lambda item: item[0],
+            )
+        ]
 
     if limit is not None and limit > 0:
         pred_results = pred_results[:limit]
@@ -715,16 +1208,42 @@ def _load_pred_data(pred_file: str, limit: Optional[int]):
     exec_infos_list = None
     if pred_results and "exec_infos" in pred_results[0]:
         raw_exec_infos_list = [res.get("exec_infos", []) for res in pred_results]
-        exec_infos_list = raw_exec_infos_list
-        has_valid_cache = any(
-            infos and any(info.get('result') is not None for info in infos)
-            for infos in exec_infos_list
-        )
-        if not has_valid_cache:
-            exec_infos_list = None
+        exec_infos_list = _usable_cached_exec_infos(raw_exec_infos_list, pred_sqls_list)
 
     questions = [res.get("question", "") for res in pred_results]
+    if include_records:
+        return pred_sqls_list, exec_infos_list, raw_exec_infos_list, questions, pred_results
     return pred_sqls_list, exec_infos_list, raw_exec_infos_list, questions
+
+
+def _record_sql_exec_lists(
+    pred_records: List[Dict[str, Any]],
+    sql_key: str,
+    exec_key: str,
+) -> tuple:
+    sqls_list = [res.get(sql_key, res.get("pred_sqls", res.get("responses", []))) for res in pred_records]
+    raw_exec_infos_list = [res.get(exec_key, res.get("exec_infos", [])) for res in pred_records]
+    exec_infos_list = _usable_cached_exec_infos(raw_exec_infos_list, sqls_list)
+    return sqls_list, exec_infos_list, raw_exec_infos_list
+
+
+def _usable_cached_exec_infos(
+    exec_infos_list: Optional[List[List[Dict[str, Any]]]],
+    sqls_list: Optional[List[List[str]]] = None,
+):
+    if not exec_infos_list:
+        return None
+    if sqls_list is not None:
+        if len(exec_infos_list) != len(sqls_list):
+            return None
+        for infos, sqls in zip(exec_infos_list, sqls_list):
+            if len(infos or []) < len(sqls or []):
+                return None
+    has_valid_cache = any(
+        infos and any(info.get('result') is not None for info in infos)
+        for infos in exec_infos_list
+    )
+    return exec_infos_list if has_valid_cache else None
 
 
 def _csv_json(value: Any) -> str:
@@ -900,10 +1419,6 @@ def _select_first_correct(payload: Optional[Dict[str, Any]], q_idx: int, K: int)
     return {"index": "", "pred": "", "correct": False}
 
 
-def _exp_dir_for_m(base_dir: str, M_values: List[int], M: int) -> str:
-    return base_dir if len(M_values) == 1 else os.path.join(base_dir, f"M{M}")
-
-
 def _resolve_pred_config(
     base_dir: str,
     dataset: str,
@@ -940,14 +1455,23 @@ def _evaluate_payload(
     num_workers: int,
     cached_gold_results: List[Dict[str, Any]],
     limit: Optional[int],
+    greedy_selection: str = "first",
 ) -> Optional[Dict[str, Any]]:
     if not config:
         return None
 
-    pred_sqls_list, exec_infos_list, raw_exec_infos_list, questions = _load_pred_data(
+    pred_sqls_list, exec_infos_list, raw_exec_infos_list, questions, pred_records = _load_pred_data(
         config["pred_file"],
         limit,
+        include_records=True,
     )
+    if greedy_selection == "first_valid":
+        pred_sqls_list, raw_exec_infos_list = _move_first_valid_within_k(
+            pred_sqls_list,
+            raw_exec_infos_list,
+            K,
+        )
+        exec_infos_list = _usable_cached_exec_infos(raw_exec_infos_list, pred_sqls_list)
     results = run_all_metrics(
         db_files=db_files,
         pred_sqls_list=pred_sqls_list,
@@ -964,6 +1488,7 @@ def _evaluate_payload(
         "pred_sqls_list": pred_sqls_list,
         "raw_exec_infos_list": raw_exec_infos_list,
         "questions": questions,
+        "pred_records": pred_records,
         "results": results,
     })
     return payload
@@ -1144,35 +1669,88 @@ def _compact_existing_problem_csv(
     if not source_file or not os.path.exists(source_file):
         return False
 
-    field_map = [
-        ("problem_idx", "problem_idx"),
-        ("problem", "problem"),
-        ("gt", "gt"),
-        ("t3_m4_kmax_greedy_correct", "greedy_correct"),
-        ("t3_m4_kmax_greedy_pred", "greedy_pred"),
-        ("t1_maj16_correct", "t1_maj_correct"),
-        ("t1_maj16_pred", "t1_maj_pred"),
-        ("t1_greedy_correct", "t1_greedy_correct"),
-        ("t1_greedy_pred", "t1_greedy_pred"),
-        ("input_tokens", "input_tokens"),
-        ("output_tokens", "output_tokens"),
-        ("t1_input_tokens", "t1_input_tokens"),
-        ("t1_output_tokens", "t1_output_tokens"),
-    ]
-
     with open(source_file, newline="", encoding="utf-8") as f:
         reader = csv.DictReader(f)
-        rows = [
-            {dst: row.get(src, "") for src, dst in field_map}
-            for row in reader
-        ]
+        source_rows = list(reader)
+
+    def pick(row: Dict[str, str], *names: str) -> str:
+        for name in names:
+            value = row.get(name, "")
+            if value != "":
+                return value
+        return ""
+
+    rows = []
+    for idx, row in enumerate(source_rows):
+        rows.append({
+            "problem_idx": pick(row, "problem_idx") or str(idx),
+            "problem": pick(row, "problem", "question"),
+            "gt": pick(row, "gt", "gold_sql"),
+            "greedy_correct": pick(
+                row,
+                "greedy_correct",
+                "t3_m4_kmax_greedy_correct",
+                "greedy_correct_strict",
+            ),
+            "greedy_pred": pick(
+                row,
+                "greedy_pred",
+                "t3_m4_kmax_greedy_pred",
+            ),
+            "oracle_pass_correct": pick(
+                row,
+                "oracle_pass_correct",
+                "pass_correct_strict",
+            ),
+            "oracle_pass_first_correct_idx": pick(row, "oracle_pass_first_correct_idx"),
+            "oracle_pass_first_correct_pred": pick(
+                row,
+                "oracle_pass_first_correct_pred",
+                "pass_pred_strict",
+            ),
+            "t1_maj_correct": pick(
+                row,
+                "t1_maj_correct",
+                "t1_maj16_correct",
+                "maj_correct_strict",
+            ),
+            "t1_maj_pred": pick(
+                row,
+                "t1_maj_pred",
+                "t1_maj16_pred",
+                "maj_pred_strict",
+            ),
+            "t1_greedy_correct": pick(row, "t1_greedy_correct"),
+            "t1_greedy_pred": pick(row, "t1_greedy_pred"),
+            "input_tokens": pick(row, "input_tokens"),
+            "output_tokens": pick(row, "output_tokens"),
+            "t1_input_tokens": pick(row, "t1_input_tokens"),
+            "t1_output_tokens": pick(row, "t1_output_tokens"),
+        })
 
     deduped_files = []
     for output_file in output_files:
         if output_file and output_file not in deduped_files:
             deduped_files.append(output_file)
 
-    fields = [dst for _src, dst in field_map]
+    fields = list(rows[0].keys()) if rows else [
+        "problem_idx",
+        "problem",
+        "gt",
+        "greedy_correct",
+        "greedy_pred",
+        "oracle_pass_correct",
+        "oracle_pass_first_correct_idx",
+        "oracle_pass_first_correct_pred",
+        "t1_maj_correct",
+        "t1_maj_pred",
+        "t1_greedy_correct",
+        "t1_greedy_pred",
+        "input_tokens",
+        "output_tokens",
+        "t1_input_tokens",
+        "t1_output_tokens",
+    ]
     for output_file in deduped_files:
         os.makedirs(os.path.dirname(output_file), exist_ok=True)
         with open(output_file, "w", newline="", encoding="utf-8") as f:
@@ -1240,6 +1818,8 @@ def run_grid_search_evaluation(
     limit: Optional[int] = None,
     num_workers: int = DEFAULT_NUM_WORKERS,
     problem_csv_dir: Optional[str] = None,
+    greedy_selection: str = "first",
+    best_of_n_context: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Run grid search evaluation on all checkpoints.
@@ -1309,7 +1889,8 @@ def run_grid_search_evaluation(
     max_K = max(K_values)
 
     for M in M_values:
-        exp_dir = base_dir if len(M_values) == 1 else os.path.join(base_dir, f'M{M}')
+        exp_dir = _exp_dir_for_m(base_dir, M_values, M)
+        _merge_chunk_checkpoints(exp_dir, T, logger=logger)
         checkpoint_dir = os.path.join(exp_dir, 'checkpoints')
 
         # Find the last available checkpoint
@@ -1338,7 +1919,12 @@ def run_grid_search_evaluation(
                     continue
 
             try:
-                extract_checkpoint(checkpoint_file, output_file, max_candidates=max_K)
+                extract_checkpoint(
+                    checkpoint_file,
+                    output_file,
+                    max_candidates=max_K,
+                    greedy_selection=greedy_selection,
+                )
                 if logger and t <= last_available_iter:
                     logger.info(f"  M={M}, T={t+1}: Extracted from iter_{t}.pkl")
             except Exception as e:
@@ -1357,9 +1943,22 @@ def run_grid_search_evaluation(
         'strict': [],
         'permute': [],
     }
+    best_of_n_available = bool(
+        best_of_n_context
+        and best_of_n_context.get("render_prompt_fn")
+        and best_of_n_context.get("critic_llm")
+    )
+    if logger:
+        if best_of_n_available:
+            logger.info(
+                "  Best-of-K rerank enabled: writing greedy(utility), greedy(bestofK_topk), and greedy(bestofK_distinct)"
+            )
+            logger.info("  Best-of-K rerank scope: K=16 only, T in {1, max(T)}")
+        else:
+            logger.info("  Best-of-K rerank unavailable: greedy(bestofK_topk/distinct) will be N/A")
 
     for M in M_values:
-        exp_dir = base_dir if len(M_values) == 1 else os.path.join(base_dir, f'M{M}')
+        exp_dir = _exp_dir_for_m(base_dir, M_values, M)
 
         for t in range(1, T + 1):
             pred_file = os.path.join(exp_dir, f'{dataset}_T{t}_results.json')
@@ -1367,71 +1966,240 @@ def run_grid_search_evaluation(
             if not os.path.exists(pred_file):
                 continue
 
-            pred_sqls_list, exec_infos_list, _raw_exec_infos_list, questions = _load_pred_data(pred_file, limit)
+            pred_sqls_list, exec_infos_list, raw_exec_infos_list, questions, pred_records = _load_pred_data(
+                pred_file,
+                limit,
+                include_records=True,
+            )
+            distinct_pred_sqls_list, distinct_exec_infos_list, raw_distinct_exec_infos_list = _record_sql_exec_lists(
+                pred_records,
+                "pred_sqls_distinct",
+                "exec_infos_distinct",
+            )
 
             for K in K_values:
                 try:
-                    results = run_all_metrics(
+                    eval_pred_sqls_list = pred_sqls_list
+                    eval_raw_exec_infos_list = raw_exec_infos_list
+                    eval_distinct_pred_sqls_list = distinct_pred_sqls_list
+                    eval_raw_distinct_exec_infos_list = raw_distinct_exec_infos_list
+                    if greedy_selection == "first_valid":
+                        eval_pred_sqls_list, eval_raw_exec_infos_list = _move_first_valid_within_k(
+                            pred_sqls_list,
+                            raw_exec_infos_list,
+                            K,
+                        )
+                        eval_distinct_pred_sqls_list, eval_raw_distinct_exec_infos_list = _move_first_valid_within_k(
+                            distinct_pred_sqls_list,
+                            raw_distinct_exec_infos_list,
+                            K,
+                        )
+
+                    utility_topk_results = run_all_metrics(
                         db_files=db_files,
-                        pred_sqls_list=pred_sqls_list,
+                        pred_sqls_list=eval_pred_sqls_list,
                         gold_sqls=gold_sqls,
                         sampling_num=K,
                         num_cpus=num_workers,
                         timeout=DEFAULT_TIMEOUT,
-                        cached_exec_results=exec_infos_list,
+                        cached_exec_results=_usable_cached_exec_infos(
+                            eval_raw_exec_infos_list,
+                            eval_pred_sqls_list,
+                        ),
+                        cached_gold_results=cached_gold_results,
+                    )
+                    utility_distinct_results = run_all_metrics(
+                        db_files=db_files,
+                        pred_sqls_list=eval_distinct_pred_sqls_list,
+                        gold_sqls=gold_sqls,
+                        sampling_num=K,
+                        num_cpus=num_workers,
+                        timeout=DEFAULT_TIMEOUT,
+                        cached_exec_results=_usable_cached_exec_infos(
+                            eval_raw_distinct_exec_infos_list,
+                            eval_distinct_pred_sqls_list,
+                        ),
                         cached_gold_results=cached_gold_results,
                     )
 
-                    num_q = results.get('num_questions', len(questions))
+                    bestofk_results_by_name = {}
+                    should_rerank_bestofk = best_of_n_available and K == 16 and t in {1, T}
+                    if should_rerank_bestofk:
+                        from base.critic import rerank_best_of_n_candidates
+                        rerank_jobs = [
+                            ("topk", eval_pred_sqls_list, eval_raw_exec_infos_list, True),
+                            ("distinct", eval_distinct_pred_sqls_list, eval_raw_distinct_exec_infos_list, True),
+                        ]
+                        for rerank_name, rerank_sqls, rerank_infos, include_schema in rerank_jobs:
+                            try:
+                                reranked = rerank_best_of_n_candidates(
+                                    pred_records=pred_records,
+                                    pred_sqls_list=rerank_sqls,
+                                    raw_exec_infos_list=rerank_infos,
+                                    render_prompt_fn=best_of_n_context["render_prompt_fn"],
+                                    critic_llm=best_of_n_context["critic_llm"],
+                                    K=K,
+                                    temperature=float(best_of_n_context["temperature"]),
+                                    max_tokens=int(best_of_n_context["max_tokens"]),
+                                    logger=logger,
+                                    time_logger=best_of_n_context.get("time_logger"),
+                                    llm_logger=best_of_n_context.get("llm_logger"),
+                                    iteration=t - 1,
+                                    candidate_source=rerank_name,
+                                    include_schema=include_schema,
+                                )
+                                reranked_results = run_all_metrics(
+                                    db_files=db_files,
+                                    pred_sqls_list=reranked["pred_sqls_list"],
+                                    gold_sqls=gold_sqls,
+                                    sampling_num=K,
+                                    num_cpus=num_workers,
+                                    timeout=DEFAULT_TIMEOUT,
+                                    cached_exec_results=_usable_cached_exec_infos(reranked.get("exec_infos_list")),
+                                    cached_gold_results=cached_gold_results,
+                                )
+                                bestofk_results_by_name[rerank_name] = reranked_results
+                            except Exception as rerank_exc:
+                                if logger:
+                                    logger.warning(
+                                        f"  T={t}, M={M}, K={K}: BestOfK({rerank_name}) failed - {rerank_exc}"
+                                    )
+
+                    num_q = utility_topk_results.get('num_questions', len(questions))
 
                     for mode_name in ['strict', 'permute']:
-                        mode_metrics = get_metrics_for_mode(results, mode_name)
+                        topk_metrics = get_metrics_for_mode(utility_topk_results, mode_name)
+                        distinct_metrics = get_metrics_for_mode(utility_distinct_results, mode_name)
+                        bestofk_topk_metrics = (
+                            get_metrics_for_mode(bestofk_results_by_name.get("topk"), mode_name)
+                            if bestofk_results_by_name.get("topk") is not None else {}
+                        )
+                        bestofk_distinct_metrics = (
+                            get_metrics_for_mode(bestofk_results_by_name.get("distinct"), mode_name)
+                            if bestofk_results_by_name.get("distinct") is not None else {}
+                        )
                         result = {
                             'T': t, 'M': M, 'K': K,
-                            'greedy': mode_metrics.get('greedy', 'N/A'),
+                            'greedy(utility)': topk_metrics.get('greedy', 'N/A'),
+                            'greedy(bestofK_topk)': bestofk_topk_metrics.get('greedy', 'N/A'),
+                            'greedy(bestofK_distinct)': bestofk_distinct_metrics.get('greedy', 'N/A'),
                             'success': True,
                         }
                         for k_val in metric_ks:
-                            result[f'pass@{k_val}'] = (
-                                mode_metrics.get(f'pass_at_{k_val}', 'N/A')
+                            result[f'avg@{k_val}_topk'] = (
+                                topk_metrics.get(f'avg_at_{k_val}', 'N/A')
+                                if K >= k_val else 'N/A'
+                            )
+                            result[f'avg@{k_val}_distinct'] = (
+                                distinct_metrics.get(f'avg_at_{k_val}', 'N/A')
+                                if K >= k_val else 'N/A'
+                            )
+                            result[f'maj@{k_val}_topk'] = (
+                                topk_metrics.get(f'major_voting_{k_val}', 'N/A')
+                                if K >= k_val else 'N/A'
+                            )
+                            result[f'maj@{k_val}_distinct'] = (
+                                distinct_metrics.get(f'major_voting_{k_val}', 'N/A')
+                                if K >= k_val else 'N/A'
+                            )
+                            result[f'pass@{k_val}_topk'] = (
+                                topk_metrics.get(f'pass_at_{k_val}', 'N/A')
+                                if K >= k_val else 'N/A'
+                            )
+                            result[f'pass@{k_val}_distinct'] = (
+                                distinct_metrics.get(f'pass_at_{k_val}', 'N/A')
                                 if K >= k_val else 'N/A'
                             )
                         all_results_by_mode[mode_name].append(result)
 
                     if logger:
-                        strict_metrics = get_metrics_for_mode(results, 'strict')
-                        permute_metrics = get_metrics_for_mode(results, 'permute')
-                        strict_greedy = strict_metrics.get('greedy', 'N/A')
-                        strict_pass_k = strict_metrics.get(f'pass_at_{K}', 'N/A')
-                        permute_greedy = permute_metrics.get('greedy', 'N/A')
-                        permute_pass_k = permute_metrics.get(f'pass_at_{K}', 'N/A')
+                        strict_topk_metrics = get_metrics_for_mode(utility_topk_results, 'strict')
+                        strict_distinct_metrics = get_metrics_for_mode(utility_distinct_results, 'strict')
+                        strict_bestofk_topk_metrics = (
+                            get_metrics_for_mode(bestofk_results_by_name.get("topk"), 'strict')
+                            if bestofk_results_by_name.get("topk") is not None else {}
+                        )
+                        strict_bestofk_distinct_metrics = (
+                            get_metrics_for_mode(bestofk_results_by_name.get("distinct"), 'strict')
+                            if bestofk_results_by_name.get("distinct") is not None else {}
+                        )
+                        permute_topk_metrics = get_metrics_for_mode(utility_topk_results, 'permute')
+                        permute_distinct_metrics = get_metrics_for_mode(utility_distinct_results, 'permute')
+                        permute_bestofk_topk_metrics = (
+                            get_metrics_for_mode(bestofk_results_by_name.get("topk"), 'permute')
+                            if bestofk_results_by_name.get("topk") is not None else {}
+                        )
+                        permute_bestofk_distinct_metrics = (
+                            get_metrics_for_mode(bestofk_results_by_name.get("distinct"), 'permute')
+                            if bestofk_results_by_name.get("distinct") is not None else {}
+                        )
+
+                        strict_greedy = strict_topk_metrics.get('greedy', 'N/A')
+                        strict_bestofk_topk = strict_bestofk_topk_metrics.get('greedy', 'N/A')
+                        strict_bestofk_distinct = strict_bestofk_distinct_metrics.get('greedy', 'N/A')
+                        strict_avg_topk = strict_topk_metrics.get(f'avg_at_{K}', 'N/A')
+                        strict_avg_distinct = strict_distinct_metrics.get(f'avg_at_{K}', 'N/A')
+                        strict_pass_topk = strict_topk_metrics.get(f'pass_at_{K}', 'N/A')
+                        strict_pass_distinct = strict_distinct_metrics.get(f'pass_at_{K}', 'N/A')
+                        permute_greedy = permute_topk_metrics.get('greedy', 'N/A')
+                        permute_bestofk_topk = permute_bestofk_topk_metrics.get('greedy', 'N/A')
+                        permute_bestofk_distinct = permute_bestofk_distinct_metrics.get('greedy', 'N/A')
+                        permute_avg_topk = permute_topk_metrics.get(f'avg_at_{K}', 'N/A')
+                        permute_avg_distinct = permute_distinct_metrics.get(f'avg_at_{K}', 'N/A')
+                        permute_pass_topk = permute_topk_metrics.get(f'pass_at_{K}', 'N/A')
+                        permute_pass_distinct = permute_distinct_metrics.get(f'pass_at_{K}', 'N/A')
 
                         # Correct counts
                         strict_greedy_n = int(strict_greedy * num_q) if isinstance(strict_greedy, float) else 0
+                        strict_bestofk_topk_n = int(strict_bestofk_topk * num_q) if isinstance(strict_bestofk_topk, float) else 0
+                        strict_bestofk_distinct_n = int(strict_bestofk_distinct * num_q) if isinstance(strict_bestofk_distinct, float) else 0
                         permute_greedy_n = int(permute_greedy * num_q) if isinstance(permute_greedy, float) else 0
-                        strict_pass_n = int(strict_pass_k * num_q) if isinstance(strict_pass_k, float) else 0
-                        permute_pass_n = int(permute_pass_k * num_q) if isinstance(permute_pass_k, float) else 0
+                        permute_bestofk_topk_n = int(permute_bestofk_topk * num_q) if isinstance(permute_bestofk_topk, float) else 0
+                        permute_bestofk_distinct_n = int(permute_bestofk_distinct * num_q) if isinstance(permute_bestofk_distinct, float) else 0
 
                         strict_greedy_str = f"{strict_greedy:.4f}" if isinstance(strict_greedy, float) else str(strict_greedy)
-                        strict_pass_str = f"{strict_pass_k:.4f}" if isinstance(strict_pass_k, float) else str(strict_pass_k)
+                        strict_bestofk_topk_str = f"{strict_bestofk_topk:.4f}" if isinstance(strict_bestofk_topk, float) else str(strict_bestofk_topk)
+                        strict_bestofk_distinct_str = f"{strict_bestofk_distinct:.4f}" if isinstance(strict_bestofk_distinct, float) else str(strict_bestofk_distinct)
+                        strict_avg_topk_str = f"{strict_avg_topk:.4f}" if isinstance(strict_avg_topk, float) else str(strict_avg_topk)
+                        strict_avg_distinct_str = f"{strict_avg_distinct:.4f}" if isinstance(strict_avg_distinct, float) else str(strict_avg_distinct)
+                        strict_pass_topk_str = f"{strict_pass_topk:.4f}" if isinstance(strict_pass_topk, float) else str(strict_pass_topk)
+                        strict_pass_distinct_str = f"{strict_pass_distinct:.4f}" if isinstance(strict_pass_distinct, float) else str(strict_pass_distinct)
                         permute_greedy_str = f"{permute_greedy:.4f}" if isinstance(permute_greedy, float) else str(permute_greedy)
-                        permute_pass_str = f"{permute_pass_k:.4f}" if isinstance(permute_pass_k, float) else str(permute_pass_k)
+                        permute_bestofk_topk_str = f"{permute_bestofk_topk:.4f}" if isinstance(permute_bestofk_topk, float) else str(permute_bestofk_topk)
+                        permute_bestofk_distinct_str = f"{permute_bestofk_distinct:.4f}" if isinstance(permute_bestofk_distinct, float) else str(permute_bestofk_distinct)
+                        permute_avg_topk_str = f"{permute_avg_topk:.4f}" if isinstance(permute_avg_topk, float) else str(permute_avg_topk)
+                        permute_avg_distinct_str = f"{permute_avg_distinct:.4f}" if isinstance(permute_avg_distinct, float) else str(permute_avg_distinct)
+                        permute_pass_topk_str = f"{permute_pass_topk:.4f}" if isinstance(permute_pass_topk, float) else str(permute_pass_topk)
+                        permute_pass_distinct_str = f"{permute_pass_distinct:.4f}" if isinstance(permute_pass_distinct, float) else str(permute_pass_distinct)
 
                         logger.info(
                             f"  T={t}, M={M}, K={K}: "
-                            f"strict(greedy={strict_greedy_str}({strict_greedy_n}), pass@{K}={strict_pass_str}({strict_pass_n})) | "
-                            f"permute(greedy={permute_greedy_str}({permute_greedy_n}), pass@{K}={permute_pass_str}({permute_pass_n}))"
+                            f"strict(greedy(utility)={strict_greedy_str}({strict_greedy_n}), "
+                            f"bestofK_topk={strict_bestofk_topk_str}({strict_bestofk_topk_n}), "
+                            f"bestofK_distinct={strict_bestofk_distinct_str}({strict_bestofk_distinct_n}), "
+                            f"avg_topk@{K}={strict_avg_topk_str}, avg_distinct@{K}={strict_avg_distinct_str}, "
+                            f"pass_topk@{K}={strict_pass_topk_str}, pass_distinct@{K}={strict_pass_distinct_str}) | "
+                            f"permute(greedy(utility)={permute_greedy_str}({permute_greedy_n}), "
+                            f"bestofK_topk={permute_bestofk_topk_str}({permute_bestofk_topk_n}), "
+                            f"bestofK_distinct={permute_bestofk_distinct_str}({permute_bestofk_distinct_n}), "
+                            f"avg_topk@{K}={permute_avg_topk_str}, avg_distinct@{K}={permute_avg_distinct_str}, "
+                            f"pass_topk@{K}={permute_pass_topk_str}, pass_distinct@{K}={permute_pass_distinct_str})"
                         )
 
                 except Exception as e:
                     for mode_name in ['strict', 'permute']:
                         failed_result = {
                             'T': t, 'M': M, 'K': K,
-                            'greedy': 'N/A',
+                            'greedy(utility)': 'N/A',
+                            'greedy(bestofK_topk)': 'N/A',
+                            'greedy(bestofK_distinct)': 'N/A',
                             'success': False, 'error': str(e),
                         }
                         for k_val in metric_ks:
-                            failed_result[f'pass@{k_val}'] = 'N/A'
+                            failed_result[f'avg@{k_val}_topk'] = 'N/A'
+                            failed_result[f'avg@{k_val}_distinct'] = 'N/A'
+                            failed_result[f'pass@{k_val}_topk'] = 'N/A'
+                            failed_result[f'pass@{k_val}_distinct'] = 'N/A'
                         all_results_by_mode[mode_name].append(failed_result)
                     if logger:
                         logger.warning(f"  T={t}, M={M}, K={K}: Failed - {e}")
@@ -1465,6 +2233,7 @@ def run_grid_search_evaluation(
             num_workers=num_workers,
             cached_gold_results=cached_gold_results,
             limit=limit,
+            greedy_selection=greedy_selection,
         )
         t1_payload = _evaluate_payload(
             t1_config,
@@ -1474,6 +2243,7 @@ def run_grid_search_evaluation(
             num_workers=num_workers,
             cached_gold_results=cached_gold_results,
             limit=limit,
+            greedy_selection=greedy_selection,
         )
 
         filename_source = target_payload or t1_payload
@@ -1504,9 +2274,21 @@ def run_grid_search_evaluation(
         mode_results.sort(key=lambda x: (x['M'], x['T'], x['K']))
 
         if mode_results:
-            csv_fields = ['M', 'T', 'K', 'greedy']
+            csv_fields = [
+                'M', 'T', 'K',
+                'greedy(utility)',
+                'greedy(bestofK_topk)',
+                'greedy(bestofK_distinct)',
+            ]
             for k_val in metric_ks:
-                csv_fields.append(f'pass@{k_val}')
+                csv_fields.append(f'avg@{k_val}_topk')
+                csv_fields.append(f'avg@{k_val}_distinct')
+            for k_val in metric_ks:
+                csv_fields.append(f'maj@{k_val}_topk')
+                csv_fields.append(f'maj@{k_val}_distinct')
+            for k_val in metric_ks:
+                csv_fields.append(f'pass@{k_val}_topk')
+                csv_fields.append(f'pass@{k_val}_distinct')
             csv_rows = [{k: r.get(k, 'N/A') for k in csv_fields} for r in mode_results]
 
             with open(results_csv_map[mode_name], 'w', newline='') as f:
@@ -1539,14 +2321,23 @@ def print_grid_search_results(
     if metric_ks is None:
         metric_ks = [16, 8, 4]
 
-    headers = ['M', 'T', 'K', 'greedy']
-    headers.extend([f'pass@{k}' for k in metric_ks])
+    headers = [
+        'M', 'T', 'K',
+        'greedy(utility)',
+        'bestofK_topk',
+        'bestofK_distinct',
+    ]
+    for k in metric_ks:
+        headers.extend([f'avg@{k}_topk', f'avg@{k}_distinct'])
+    for k in metric_ks:
+        headers.extend([f'pass@{k}_topk', f'pass@{k}_distinct'])
 
-    print("\n" + "=" * 120)
+    table_width = max(120, len(headers) * 16)
+    print("\n" + "=" * table_width)
     print(title)
-    print("=" * 120)
-    print(" ".join(f"{header:<10}" for header in headers))
-    print("-" * 120)
+    print("=" * table_width)
+    print(" ".join(f"{header:<16}" for header in headers))
+    print("-" * table_width)
 
     def fmt(v):
         if isinstance(v, float):
@@ -1558,9 +2349,20 @@ def print_grid_search_results(
             f"{row['M']:<10}",
             f"{row['T']:<10}",
             f"{row['K']:<10}",
-            f"{fmt(row['greedy']):<10}",
+            f"{fmt(row.get('greedy(utility)', row.get('greedy', 'N/A'))):<16}",
+            f"{fmt(row.get('greedy(bestofK_topk)', row.get('greedy(bestofK)', 'N/A'))):<16}",
+            f"{fmt(row.get('greedy(bestofK_distinct)', 'N/A')):<16}",
         ]
-        values.extend(f"{fmt(row.get(f'pass@{k}', 'N/A')):<10}" for k in metric_ks)
+        for k in metric_ks:
+            values.extend([
+                f"{fmt(row.get(f'avg@{k}_topk', row.get(f'avg@{k}', 'N/A'))):<16}",
+                f"{fmt(row.get(f'avg@{k}_distinct', 'N/A')):<16}",
+            ])
+        for k in metric_ks:
+            values.extend([
+                f"{fmt(row.get(f'pass@{k}_topk', row.get(f'pass@{k}', 'N/A'))):<16}",
+                f"{fmt(row.get(f'pass@{k}_distinct', 'N/A')):<16}",
+            ])
         print(" ".join(values))
 
-    print("=" * 120)
+    print("=" * table_width)

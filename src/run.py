@@ -35,7 +35,12 @@ from variants.co_evolve import CoEvolve
 from utils.preprocess.dataloader import get_dataset_loader
 
 # Import argument parser
-from utils.parser.args import parse_args
+from utils.parser.args import (
+    parse_args,
+    load_yaml_config,
+    require_config_float,
+    require_config_int,
+)
 
 # Import centralized config
 from config import get_effective_model_name
@@ -55,6 +60,22 @@ def _env_flag(name: str, default: bool = False) -> bool:
     if value is None:
         return default
     return value.strip().lower() not in {"0", "false", "no", "off", ""}
+
+
+def _co_evolve_critic_type(args):
+    env_suffix = os.environ.get("CRITIC_LOG_SUFFIX")
+    if env_suffix:
+        return env_suffix
+
+    critic_mode = os.environ.get("CRITIC_MODE") or getattr(args, "critic_mode", None) or "group"
+    if critic_mode in {"group-cluster-no-score", "pairwise-reward"}:
+        return critic_mode
+
+    critic_prompt = getattr(args, "group_critic_prompt", None) or os.environ.get("CRITIC_PROMPT")
+    if critic_prompt and str(critic_prompt).strip():
+        return f"{critic_mode}-{critic_prompt}"
+
+    return critic_mode
 
 
 def _flatten_timing_summary(summary, prefix="timing", numeric_only=False):
@@ -102,12 +123,18 @@ def _multi_turn_run_label(args):
 
     if args.method == "self-evolve":
         prompt_style = getattr(args, "prompt_style", "exec")
-        return f"self-evolve_{prompt_style}" if prompt_style else "self-evolve"
+        label = f"self-evolve_{prompt_style}" if prompt_style else "self-evolve"
+        if getattr(args, "use_cluster_mode", False):
+            label = f"{label}_cluster"
+        return label
 
     if args.method == "co-evolve":
         # Experience/router/auxiliary-SQL branch is disabled; keep outputs under
         # the standard co-evolve label even if --use-experience is passed.
-        label = "co-evolve"
+        if _env_flag("CO_EVOLVE_CRITIC_IN_RUN_LABEL", default=False):
+            label = f"co-evolve_{_co_evolve_critic_type(args)}"
+        else:
+            label = "co-evolve"
         if getattr(args, "use_gold_answer_for_teacher", False):
             label = f"{label}-gold"
         return label
@@ -116,8 +143,17 @@ def _multi_turn_run_label(args):
 
 
 def _multi_turn_problem_csv_suffix(args):
+    if getattr(args, "method", "") == "co-evolve" and _env_flag("CO_EVOLVE_CRITIC_IN_RUN_LABEL", default=False):
+        explicit_suffix = getattr(args, "log_suffix", "")
+        if explicit_suffix and explicit_suffix != _co_evolve_critic_type(args):
+            return explicit_suffix
+        return ""
+
     if getattr(args, "log_suffix", ""):
         return args.log_suffix
+
+    if getattr(args, "method", "") == "self-evolve":
+        return os.environ.get("LOG_SUFFIX", "")
 
     for env_name in ("LOG_SUFFIX", "CRITIC_LOG_SUFFIX", "CRITIC_MODE"):
         value = os.environ.get(env_name)
@@ -137,7 +173,7 @@ def _multi_turn_problem_csv_suffix(args):
     return critic_mode
 
 
-def _build_problem_csv_dir(args, limit_prefix, model_tag):
+def _build_problem_csv_dir(args, limit_prefix, model_tag, m_value=None):
     if args.method == "single" or getattr(args, "single_turn_log_root", False):
         path_parts = ["logs", "single_turn", limit_prefix, args.dataset, model_tag]
         if getattr(args, "log_suffix", ""):
@@ -149,9 +185,10 @@ def _build_problem_csv_dir(args, limit_prefix, model_tag):
         "multi_turn",
         limit_prefix,
         _multi_turn_run_label(args),
-        args.dataset,
-        model_tag,
     ]
+    if m_value is not None:
+        path_parts.append(f"M{m_value}")
+    path_parts.extend([args.dataset, model_tag])
     log_suffix = _multi_turn_problem_csv_suffix(args)
     if log_suffix:
         path_parts.append(log_suffix)
@@ -161,8 +198,8 @@ def _build_problem_csv_dir(args, limit_prefix, model_tag):
 def _load_inference_wandb_config():
     path = os.path.abspath(os.path.join(project_root, "src", "config", "log.yaml"))
     defaults = {
-        "project_name": "tts2-inference",
-        "entity": "personal-agents",
+        "project_name": os.environ.get("WANDB_INFERENCE_PROJECT") or os.environ.get("WANDB_PROJECT"),
+        "entity": os.environ.get("WANDB_INFERENCE_ENTITY") or os.environ.get("WANDB_ENTITY"),
         "mode": "offline",
         "log_config_path": path,
     }
@@ -445,8 +482,8 @@ def maybe_log_inference_wandb(args, time_logger, model_tag, limit_prefix):
         return
 
     inference_wandb_config = _load_inference_wandb_config()
-    project = os.environ.get("WANDB_INFERENCE_PROJECT", inference_wandb_config.get("project_name", "tts2-inference"))
-    entity = os.environ.get("WANDB_INFERENCE_ENTITY", inference_wandb_config.get("entity", "personal-agents"))
+    project = os.environ.get("WANDB_INFERENCE_PROJECT", inference_wandb_config.get("project_name"))
+    entity = os.environ.get("WANDB_INFERENCE_ENTITY", inference_wandb_config.get("entity"))
     mode = os.environ.get("WANDB_INFERENCE_MODE") or (
         "online" if args.debug else inference_wandb_config.get("mode", "offline")
     )
@@ -564,7 +601,12 @@ def main():
     # Build path components for logging
     limit_prefix = f"limit{args.limit}" if args.limit else "full"
     model_tag = args.model_tag or os.path.basename((args.model or "openai-model").rstrip('/'))
-    args.problem_csv_dir = _build_problem_csv_dir(args, limit_prefix, model_tag)
+    preferred_problem_csv_M = None
+    if args.method != "single" and not getattr(args, "single_turn_log_root", False):
+        preferred_problem_csv_M = 4 if 4 in M_values else M_values[-1]
+    args.problem_csv_dir = _build_problem_csv_dir(
+        args, limit_prefix, model_tag, preferred_problem_csv_M
+    )
 
     # Helper function to apply sharding
     def apply_sharding(dataset, shard_id, num_shards, logger):
@@ -595,7 +637,57 @@ def main():
 
     # Early exit for eval-only mode
     if args.eval_only:
-        logger.info("Eval-only mode: skipping model loading and inference")
+        best_of_n_context = None
+        if getattr(args, "best_of_k_rerank", False):
+            logger.info("Eval-only mode: loading model for best-of-K rerank; skipping inference")
+            if args.method == "co-evolve":
+                evolve = CoEvolve(
+                    args=args,
+                    logger=logger,
+                    time_logger=time_logger,
+                    limit_prefix=limit_prefix,
+                    model_tag=model_tag,
+                    method_tag=_multi_turn_run_label(args),
+                )
+            else:
+                method_tag = "single_turn" if args.method == "single" else _multi_turn_run_label(args)
+                evolve = SelfEvolve(
+                    args=args,
+                    logger=logger,
+                    time_logger=time_logger,
+                    limit_prefix=limit_prefix,
+                    model_tag=model_tag,
+                    method_tag=method_tag,
+                )
+            with time_logger.time('model_load'):
+                evolve.setup()
+            eval_config = load_yaml_config(getattr(args, "config", None))
+            bestofk_max_tokens = require_config_int(
+                eval_config,
+                "evaluation",
+                "best_of_k_max_tokens",
+                env_name="TTS2_BESTOFK_MAX_TOKENS",
+            )
+            bestofk_temperature = require_config_float(
+                eval_config,
+                "evaluation",
+                "best_of_k_temperature",
+                env_name="TTS2_BESTOFK_TEMPERATURE",
+            )
+            best_of_n_context = {
+                "render_prompt_fn": evolve.render_prompt,
+                "critic_llm": getattr(evolve, "llm", None) or getattr(evolve, "critic_llm", None),
+                "temperature": bestofk_temperature,
+                "max_tokens": bestofk_max_tokens,
+                "time_logger": time_logger,
+                "llm_logger": getattr(evolve, "llm_logger", None),
+            }
+            logger.info(
+                "Best-of-K config: "
+                f"max_tokens={bestofk_max_tokens}"
+            )
+        else:
+            logger.info("Eval-only mode: skipping model loading and inference")
         from utils.eval.grid_eval import build_eval_k_values, run_grid_search_evaluation
         eval_K_values = build_eval_k_values(args.K)
         run_grid_search_evaluation(
@@ -610,6 +702,10 @@ def main():
             limit=args.limit,
             num_workers=args.num_workers,
             problem_csv_dir=args.problem_csv_dir,
+            greedy_selection=(
+                "first_valid" if getattr(args, "method", "") == "self-evolve" else "first"
+            ),
+            best_of_n_context=best_of_n_context,
         )
         logger.section("COMPLETED")
         return
@@ -649,6 +745,7 @@ def main():
 
         # Infer selection strategy from prompt style
         selection_strategy = "random" if args.prompt_style == "no_exec" else "exec_first"
+        args.selection_strategy = selection_strategy
         agg_mode = "Markovian (last round)" if args.markovian else "Full history"
 
         logger.section("Self-Evolve")
@@ -662,6 +759,8 @@ def main():
             method_tag = "single_turn"
         else:
             method_tag = f"self-evolve_{prompt_style}" if prompt_style else "self-evolve"
+            if getattr(args, "use_cluster_mode", False):
+                method_tag = f"{method_tag}_cluster"
 
         evolve = SelfEvolve(
             args=args,
@@ -697,7 +796,7 @@ def main():
         if len(M_values) > 1:
             logger.info(f"Multi-M mode: M = {M_values}")
 
-        co_evolve_method_tag = "co-evolve-gold" if args.use_gold_answer_for_teacher else "co-evolve"
+        co_evolve_method_tag = _multi_turn_run_label(args)
         evolve = CoEvolve(
             args=args,
             logger=logger,
