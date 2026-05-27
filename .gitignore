@@ -22,6 +22,8 @@ baseline/
 *.out
 core
 test_all.ipynb
+CLAUDE.md
+fix_flashinfer.sh
 
 
 # Python
