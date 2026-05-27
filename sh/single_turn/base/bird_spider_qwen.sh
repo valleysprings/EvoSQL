@@ -10,9 +10,9 @@
 # ============================================================================
 set -euo pipefail
 
-LIMIT=${LIMIT:-200}
-K=${K:-16}
-CHUNK_SIZE=${CHUNK_SIZE:-400}
+LIMIT=${LIMIT:-0}
+K=${K:-48}
+CHUNK_SIZE=${CHUNK_SIZE:-200}
 DEBUG=${DEBUG:-1}
 DELAY=${DELAY:-0}
 DATASET=${DATASET:-}
@@ -49,8 +49,8 @@ if [ -n "$DATASET" ]; then
     DATASETS=("$DATASET")
 else
     # DATASETS=("bird" "spider-dev" "spider-test")
-    DATASETS=("bird")
-    # DATASETS=("spider-dev" "spider-test")
+    # DATASETS=("bird")
+    DATASETS=("spider-dev" "spider-test")
 fi
 
 echo "========================================================================"
@@ -69,8 +69,8 @@ echo "========================================================================"
 trap '' HUP
 CHILD_PIDS=()
 
-# GPU_IDS=("0" "1" "2" "3")
-GPU_IDS=("4" "5" "6" "7")
+GPU_IDS=("0" "1" "2" "3")
+# GPU_IDS=("4" "5" "6" "7")
 CASES=(
     "qwen25-coder-3b|models/qwen2.5-coder-3b|"
     "qwen25-coder-7b|models/qwen2.5-coder-7b|"

@@ -24,6 +24,7 @@ from utils.eval.sql_execution import (
     execute_sqls_parallel,
     print_all_metrics,
     get_metrics_for_mode,
+    build_metric_k_values,
     compare_results,
     DEFAULT_NUM_WORKERS,
     DEFAULT_TIMEOUT,
@@ -270,26 +271,10 @@ def load_or_execute_gold_results(
 
 
 def build_eval_k_values(max_k: int) -> List[int]:
-    """Build evaluation K values as descending halving steps down to 4."""
+    """Build evaluation K values from the requested K plus power-of-two cutoffs."""
     if max_k <= 0:
         return []
-
-    values = []
-    current = max_k
-    while current >= 4:
-        values.append(current)
-        if current == 4:
-            break
-        current //= 2
-
-    if not values:
-        values.append(max_k)
-
-    deduped = []
-    for value in values:
-        if value not in deduped:
-            deduped.append(value)
-    return deduped
+    return build_metric_k_values(max_k)
 
 
 def resolve_single_turn_pred_file(output_dir: str, dataset: str) -> str:

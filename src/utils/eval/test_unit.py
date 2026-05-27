@@ -986,6 +986,24 @@ class TestResultComparison(unittest.TestCase):
 class TestPassAtK(unittest.TestCase):
     """Test pass@K metric computation."""
 
+    def test_metric_k_values_include_standard_cutoffs(self):
+        """Non-power-of-two sampling sizes prefer nearby power-of-two metrics."""
+        from utils.eval.sql_execution import build_metric_k_values
+        from utils.eval.grid_eval import build_eval_k_values
+
+        expected = [48, 32, 16, 8, 4]
+        self.assertEqual(build_metric_k_values(48), expected)
+        self.assertEqual(build_eval_k_values(48), expected)
+
+    def test_metric_k_values_keep_power_of_two_behavior(self):
+        """Power-of-two sampling sizes keep the existing K grid."""
+        from utils.eval.sql_execution import build_metric_k_values
+        from utils.eval.grid_eval import build_eval_k_values
+
+        expected = [16, 8, 4]
+        self.assertEqual(build_metric_k_values(16), expected)
+        self.assertEqual(build_eval_k_values(16), expected)
+
     def test_pass_at_1(self):
         """Test pass@1 (greedy)."""
         candidates = [True, False, False, False]

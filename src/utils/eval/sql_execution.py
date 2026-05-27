@@ -102,26 +102,20 @@ def stable_result_hash(rows: Any, order_matters: bool = False) -> int:
 
 
 def build_metric_k_values(sampling_num: Optional[int]) -> List[int]:
-    """Build metric K values as descending halving steps down to 4."""
+    """Build metric K values from the requested K plus power-of-two cutoffs."""
     if sampling_num is None or sampling_num <= 0:
         return [16, 8, 4]
 
-    values = []
-    current = sampling_num
-    while current >= 4:
-        values.append(current)
-        if current == 4:
-            break
-        current //= 2
+    values = {sampling_num}
+    cutoff = 1
+    while cutoff * 2 <= sampling_num:
+        cutoff *= 2
 
-    if not values:
-        values.append(sampling_num)
+    while cutoff >= 4:
+        values.add(cutoff)
+        cutoff //= 2
 
-    deduped = []
-    for value in values:
-        if value not in deduped:
-            deduped.append(value)
-    return deduped
+    return sorted(values, reverse=True)
 
 
 def _group_exec_results_by_equivalence(
